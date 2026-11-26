@@ -72,6 +72,8 @@ North is the edge with the USB and Ethernet sockets.
 
 ## Putting it together
 
+The [assembly guide](ASSEMBLY.md) shows each step with pictures. In short:
+
 1. Set the inserts: six in each end of the body's columns, four in the baffle from inside.
 2. Seat the driver on the baffle from inside the chamber, cone down, with tape under the flange.
 3. Solder a lead to the driver and pass it through the hole in the deck floor.
@@ -103,6 +105,8 @@ Each part is designed to print without supports, standing as it stands in the fi
 This writes `base`, `body` and `deck` as STEP and STL, and `assembly.step` with simple
 stand-ins for the board, the driver and the screws. It also reports any two parts that overlap and the
 volume of the chamber. Every dimension is a named constant at the top of the script.
+
+`assembly_guide.py` draws the pictures of the assembly guide from the same model.
 
 ## Where the dimensions come from
 

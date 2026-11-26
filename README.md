@@ -31,6 +31,7 @@ Status: works on one board. Not yet rebuilt from scratch end to end; see "Known 
 | `newos/overlay/`, `newos/debug-initrd/` | Boot safety net and bring-up tools |
 | `newos/cross/` | Docker cross toolchain (Debian 13 armhf), the ODAS build with patches, and the `rsp-aec` build |
 | `newos/vendor-4.4/` | Vendor kernel config and Seeed's kernel patches, for reference |
+| `enclosure/` | Printed case for the board and a Dayton ND65 driver: CAD source, print files and an [assembly guide](enclosure/ASSEMBLY.md) |
 | `tools/bin/rsp-serial` | Run a command on the vendor image's USB serial console |
 | `tests/` | Host test suite: `mise run test`, or `python3 -m pytest tests` (needs pytest and numpy; some tests skip without `dtc`, a static busybox or the upstream sources) |
 

@@ -146,7 +146,7 @@ def base():
     profile = Polygon((0, 0), (DRIVER_CUTOUT / 2 + 1, 0), (4, CONE_HEIGHT), (0, CONE_HEIGHT),
                       align=None)
     solid += Pos(0, 0, BASE_PLATE) * revolve(Plane.XZ * profile, Axis.Z)
-    # M3 x 16 from below into the body, heads sunk into the pillars
+    # M3 x 14 from below into the body, heads sunk into the pillars
     solid -= ring(BOSS_AT, 6, Cylinder(M3_CLEAR / 2, total, align=LOW))
     solid -= ring(BOSS_AT, 6, Cylinder(3.2, total - 9, align=LOW))
     # three stick-on feet
