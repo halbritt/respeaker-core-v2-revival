@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 import vtk
-from build123d import Axis, Box, Compound, Cylinder, GeomType, Pos, fillet
+from build123d import Box, Compound, Cylinder, GeomType, Pos
 from OCP.BRep import BRep_Tool
 from PIL import Image, ImageDraw, ImageFont
 from vtk.util.numpy_support import vtk_to_numpy
@@ -89,18 +89,6 @@ def soft_washers(z):
 
 def feet(z):
     return Compound(children=E.ring(30, 3, Pos(0, 0, z) * Cylinder(5, 2.5, align=LOW), start=30))
-
-
-def deck_seal():
-    """Foam tape on the top face of the body: the wall and the six columns."""
-    return Pos(0, 0, -E.BODY_H + 0.5) * (E.body() & Pos(0, 0, E.BODY_H - 0.5) * Box(200, 200, 1, align=LOW))
-
-
-def driver_seal():
-    """Foam tape under the driver's flange."""
-    flange = Box(64, 64, 1, align=LOW)
-    flange = fillet(flange.edges().filter_by(Axis.Z), 9) - Cylinder(E.DRIVER_CUTOUT / 2, 1, align=LOW)
-    return flange - [Pos(x, y, 0) * Cylinder(2.15, 1, align=LOW) for x, y in DRIVER_AT]
 
 
 def opened(shape, y=-35.0):
@@ -399,8 +387,8 @@ def main(out):
     base, body, deck = placed["base"], placed["body"], placed["deck"]
     board, driver = placed["board"], placed["driver"]
     flange = Z_BODY + E.BAFFLE                  # underside of the driver's flange
-    seal_top = Pos(0, 0, Z_DECK) * deck_seal()
-    seal_driver = Pos(0, 0, flange) * driver_seal()
+    seal_top = Pos(0, 0, Z_DECK) * E.deck_gasket()
+    seal_driver = Pos(0, 0, flange) * E.driver_gasket()
     cord_inside = [(0, 31, flange + 10), (6, 30, flange + 40), (16, -10, flange + 75), (*E.LEAD_HOLE, Z_DECK - 6)]
 
     # 1. the finished case
@@ -437,7 +425,7 @@ def main(out):
         ("corner column", (-E.BOSS_AT, 0, Z_BODY + 60), "L"),
         ("insert, foot of column", (-E.BOSS_AT - 2, 0, Z_BODY + 2), "L"),
         ("M3 x 14, base to body,\nhead sunk in the pillar", (-E.BOSS_AT, 0, 10), "L"),
-        ("foam tape", (E.INNER_FLATS / 2 + 1.5, 0, Z_DECK), "R"),
+        ("gasket", (E.INNER_FLATS / 2 + 1.5, 0, Z_DECK), "R"),
         ("chamber, 0.59 litre,\nloosely filled with wadding", (20, 0, Z_BODY + 80), "R"),
         ("driver magnet", (10, 0, flange + 35), "R"),
         ("M3 x 6 and washer,\ninto an insert in the baffle", (H, H, flange + 2.5), "R"),
@@ -472,10 +460,10 @@ def main(out):
         ("4 x soft washer", (E.BOARD_HOLES[2][0], E.BOARD_HOLES[2][1], Z_BOARD + 268), "L"),
         ("6 x M3 x 8", (-E.BOSS_AT / 2, -E.BOSS_AT * 0.866, Z_DECK + 262 + 5), "L"),
         ("deck", (-40, -43, Z_DECK + 223 + 10), "L"),
-        ("foam tape", (-30, -46, Z_DECK + 205 + 0.5), "L"),
+        ("gasket", (-30, -46, Z_DECK + 205 + 0.5), "L"),
         ("4 x M3 x 6 with washer", (-H, -H, flange + 280 + 3), "L"),
         ("driver, Dayton ND65-4", (-22, -22, flange + 215 + 14), "L"),
-        ("foam tape under the flange", (-28, -28, flange + 200 + 1), "L"),
+        ("gasket under the flange", (-28, -28, flange + 200 + 1), "L"),
         ("4 x insert, in the baffle", (-H, -H, flange + 185 - 2), "L"),
         ("6 x insert, top of the columns", (-E.BOSS_AT / 2, -E.BOSS_AT * 0.866, Z_DECK + 48), "R"),
         ("body", (30, -46, Z_BODY + 34 + 55), "R"),
@@ -533,7 +521,7 @@ def main(out):
         labels=[("lead, soldered on\nbefore the driver goes in", (10, 20, Z_DECK + 10), "L"),
                 ("4 x M3 x 6 with washer", (-H, -H, flange + lift + 19), "L"),
                 ("driver, cone down", (-25, -25, flange + lift + 8), "L"),
-                ("foam tape under the flange", (-28, -28, flange + 13), "L"),
+                ("gasket under the flange", (-28, -28, flange + 13), "L"),
                 ("insert", (H, -H, flange), "R"),
                 ("baffle", (36, -30, flange), "R")])
 
@@ -551,10 +539,10 @@ def main(out):
         arrows=[((x, y, z + lift - 3), (x, y, z + 18)) for x, y, z in (corners[3], corners[5])],
         labels=[("6 x M3 x 8", (corners[4][0], corners[4][1], Z_DECK + E.DECK_FLOOR + lift + 36), "L"),
                 ("deck,\nUSB opening to the north", (-40, -43, Z_DECK + lift + 10), "L"),
-                ("foam tape on the top face", (corners[4][0], corners[4][1], Z_DECK + 14.5), "L"),
+                ("gasket on the top face", (corners[4][0], corners[4][1], Z_DECK + 14.5), "L"),
                 ("wadding goes in here", (-10, -30, Z_BODY + 80), "L"),
                 ("lead through its hole,\nthen sealed with glue", (*E.LEAD_HOLE, Z_DECK + lift + 5), "R"),
-                ("insert", (corners[5][0], corners[5][1], Z_DECK), "R"),
+                ("insert", (corners[0][0], corners[0][1], Z_DECK), "R"),
                 ("driver", (15, -20, flange + 30), "R")])
 
     # 8. step 5: base, with the case upside down

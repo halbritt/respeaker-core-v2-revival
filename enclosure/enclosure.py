@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Enclosure for the ReSpeaker Core v2.0 and a Dayton ND65 driver.
 
-Three printed parts, stacked:
+Three printed parts, stacked, and two optional gaskets in soft TPU:
 
   deck  board bay; its floor is the lid of the speaker chamber
   body  sealed speaker chamber, driver on the baffle at its lower end, firing down
@@ -53,6 +53,7 @@ BOSS_AT = INNER_FLATS / math.sqrt(3) - 5.2
 INSERT = 4.0                  # hole for an M3 heat-set insert (5 mm outside, 4 mm long)
 INSERT_DEPTH = 6.0
 M3_CLEAR = 3.4
+GASKET = 1.0                  # printed TPU gaskets; the same thickness as the foam tape
 LEAD_HOLE = (19.0, -24.0)     # where the speaker lead comes up through the deck floor
 
 BODY_H = BAFFLE + CHAMBER
@@ -154,6 +155,24 @@ def base():
     return solid
 
 
+def deck_gasket():
+    """Seal between deck and body: the top face of the body, with holes for the six screws.
+    It stops 0.3 mm short of the outside so that it does not show when pressed."""
+    solid = prism(OUTER_FLATS - 0.6, GASKET, EDGE_RADIUS - 0.3) - inner(GASKET)
+    solid += columns(BOSS / 2, GASKET)
+    solid -= ring(BOSS_AT, 6, Cylinder(M3_CLEAR / 2, GASKET, align=LOW))
+    return solid
+
+
+def driver_gasket():
+    """Seal under the driver's flange, on the baffle inside the chamber."""
+    h = DRIVER_HOLES / 2
+    solid = fillet(Box(64, 64, GASKET, align=LOW).edges().filter_by(Axis.Z), 9)
+    solid -= Cylinder(DRIVER_CUTOUT / 2, GASKET, align=LOW)
+    solid -= [Pos(x, y, 0) * Cylinder(M3_CLEAR / 2, GASKET, align=LOW) for x in (-h, h) for y in (-h, h)]
+    return solid
+
+
 def board_stand_in():
     """The board as a plate with its tall sockets, to check the fit. Not for printing."""
     solid = prism(BOARD_FLATS, BOARD_THICK, 5)
@@ -229,7 +248,8 @@ def chamber_litres(placed):
 def main(out):
     out.mkdir(parents=True, exist_ok=True)
     placed = parts()
-    printed = {"base": base(), "body": body(), "deck": deck()}
+    printed = {"base": base(), "body": body(), "deck": deck(),
+               "deck-gasket": deck_gasket(), "driver-gasket": driver_gasket()}
     for name, part in printed.items():
         export_step(part, str(out / f"{name}.step"))
         export_stl(part, str(out / f"{name}.stl"), tolerance=0.02, angular_tolerance=0.2)
@@ -248,7 +268,7 @@ def main(out):
     print(f"overall {box.size.X:.1f} x {box.size.Y:.1f} x {box.size.Z:.1f} mm")
     print(f"chamber {chamber_litres(placed):.3f} litres")
     for name, part in printed.items():
-        print(f"{name}: {part.volume / 1000:.0f} cm3 of plastic, one solid: {len(part.solids()) == 1}")
+        print(f"{name}: {part.volume / 1000:.1f} cm3 of plastic, one solid: {len(part.solids()) == 1}")
 
 
 if __name__ == "__main__":

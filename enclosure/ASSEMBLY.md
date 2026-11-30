@@ -18,7 +18,8 @@ and the board sits on top of the deck.
 
 ![Every part, pulled apart along the centre line](assembly/exploded.png)
 
-Printed parts: `base`, `body` and `deck`. See [Printing](README.md#printing).
+Printed parts: `base`, `body` and `deck`, and the two TPU gaskets if you use them. See
+[Printing](README.md#printing).
 
 Bought parts:
 
@@ -34,7 +35,8 @@ Bought parts:
 | 3 | stick-on foot, 10 mm | 5 |
 | 1 | Dayton Audio ND65-4 driver | 2 |
 | 1 | two-core lead, about 300 mm, with a JST PH 2.0 plug for the board | 2, 3, 6 |
-| | 1 mm foam tape or sealant, a little glue, polyester wadding | 2, 3, 4 |
+| 2 | printed TPU gasket, one for the driver and one for the deck; or 1 mm foam tape or sealant | 2, 4 |
+| | a little glue, polyester wadding | 3, 4 |
 
 Tools:
 
@@ -88,8 +90,8 @@ Turn the body upright again. Four go in the baffle, from inside the chamber:
 
 1. Solder the lead to the driver's terminals now, outside the case. Note which wire is on the
    positive terminal.
-2. Put foam tape on the baffle around the opening, or under the driver's flange. Do not cover
-   the four insert holes.
+2. Lay the driver gasket on the baffle with its four holes over the inserts. If you use foam
+   tape, put it round the opening and do not cover the insert holes.
 3. Lower the driver into the chamber from the top, cone down, with the lead trailing up. Keep
    it level and do not turn it on the way down. The flange passes the columns with little room.
 4. Set the four flange holes over the inserts. Fit the four M3 x 6 screws with their washers.
@@ -113,11 +115,11 @@ step 2. The deck then hangs on the lead while you fit the driver, which is why t
 ## Step 4: close the chamber with the deck
 
 1. Fill the chamber loosely with wadding. Keep it off the back of the cone.
-2. Put foam tape on the top face of the body, round the wall and the six columns. Make holes
-   in it for the screws.
+2. Lay the deck gasket on the top face of the body with its six holes over the inserts. If you
+   use foam tape, put it round the wall and the six columns and make holes for the screws.
 3. Lower the deck onto the body. Pull the slack of the lead up through its hole as you go.
 4. Fit the six M3 x 8 screws through the deck floor into the columns. Tighten them evenly,
-   and only until the tape is pressed down. The inserts hold in plastic.
+   and only until the gasket is pressed down. The inserts hold in plastic.
 5. Seal the lead hole with glue, from above. Let it set.
 
 ![The deck going onto the body](assembly/step4-deck.png)

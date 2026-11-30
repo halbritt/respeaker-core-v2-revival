@@ -68,16 +68,16 @@ North is the edge with the USB and Ethernet sockets.
 | 4 | M3 x 6 screw with washer | driver to baffle, from inside the chamber |
 | 4 | M3 x 8 screw, 4 soft washers | board to posts; the screw cuts its own thread |
 | 3 | stick-on foot, 10 mm | under the base |
-| | 1 mm foam tape or a bead of sealant | between deck and body, and under the driver flange |
+| | two printed TPU gaskets, or 1 mm foam tape, or a bead of sealant | between deck and body, and under the driver flange |
 
 ## Putting it together
 
 The [assembly guide](ASSEMBLY.md) shows each step with pictures. In short:
 
 1. Set the inserts: six in each end of the body's columns, four in the baffle from inside.
-2. Seat the driver on the baffle from inside the chamber, cone down, with tape under the flange.
+2. Seat the driver on the baffle from inside the chamber, cone down, with a gasket or tape under the flange.
 3. Solder a lead to the driver and pass it through the hole in the deck floor.
-4. Screw the deck to the body with tape between them. Seal the lead hole with glue.
+4. Screw the deck to the body with a gasket or tape between them. Seal the lead hole with glue.
 5. Screw the base on from below.
 6. Plug the lead into the board's speaker socket and screw the board to its posts.
 
@@ -92,6 +92,8 @@ Bambu Studio projects for the H2S with a 0.4 mm nozzle and textured PEI plate:
 | TPU suspension | [PETG enclosure and TPU mounts](print/ReSpeaker-Core-v2-TPU-Isolated-H2S.3mf) | PETG socket gauge, five TPU mounts, deck and baffle fit test, body and base |
 | Screw posts | [All-PETG enclosure](print/ReSpeaker-Core-v2-H2S-PETG.3mf) | Deck and baffle fit test, body and base |
 
+The two gaskets are not in these projects. Print [the deck gasket](out/deck-gasket.stl) and [the driver gasket](out/driver-gasket.stl) flat in soft TPU, 90A or softer if you have it. Each is 1 mm thick, which is five layers of 0.2 mm, and together they use 3 cm³. They have not been printed or tested for a seal. TPU is much stiffer than foam, so both faces must be flat and clean. If the chamber leaks, add a thin bead of sealant to the gasket.
+
 Both projects include an [8 mm baffle section](out/baffle-fit.stl) for checking the driver and heat-set inserts. The [OpenSCAD source](baffle-fit.scad) cuts it from the existing body mesh.
 
 Each part is designed to print without supports, standing as it stands in the finished case. The walls are
@@ -102,7 +104,7 @@ Each part is designed to print without supports, standing as it stands in the fi
     pip install build123d
     python3 enclosure.py out/
 
-This writes `base`, `body` and `deck` as STEP and STL, and `assembly.step` with simple
+This writes `base`, `body`, `deck` and the two gaskets as STEP and STL, and `assembly.step` with simple
 stand-ins for the board, the driver and the screws. It also reports any two parts that overlap and the
 volume of the chamber. Every dimension is a named constant at the top of the script.
 
