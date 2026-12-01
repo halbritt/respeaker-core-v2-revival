@@ -67,6 +67,8 @@ def write_wav(path, rate, channels, data):
 
 
 class Probe:
+    APPEND = "session.input_audio.append"       # client event that carries one input frame
+
     def __init__(self, args, clips):
         self.args = args
         self.clips = clips
@@ -90,7 +92,8 @@ class Probe:
 
     def record(self, direction, event):
         shown = dict(event)
-        key = {"session.input_audio.append": "audio", "session.output_audio.delta": "delta"}.get(shown.get("type"))
+        key = {"session.input_audio.append": "audio", "input_audio_buffer.append": "audio",
+               "session.output_audio.delta": "delta", "response.audio.delta": "delta"}.get(shown.get("type"))
         if key in shown:
             shown[key] = f"<{len(shown[key])} base64 chars>"
         self.log.write(json.dumps({"t": round(self.now(), 3), "dir": direction, "event": shown}) + "\n")
@@ -117,8 +120,7 @@ class Probe:
                 chunk = silence
             self.sent += chunk
             # audio frames are not logged one by one; input.wav holds them
-            await ws.send(json.dumps({"type": "session.input_audio.append",
-                                      "audio": base64.b64encode(chunk).decode()}))
+            await ws.send(json.dumps({"type": self.APPEND, "audio": base64.b64encode(chunk).decode()}))
             frame_no += 1
             delay = start + frame_no * 0.02 - time.monotonic()
             if delay > 0:
@@ -183,18 +185,7 @@ class Probe:
                 self.subtitles.append(self.now())
                 self.say(f"<< says: {event.get('delta', '')}")
             elif kind == "session.output_audio.delta":
-                pcm = base64.b64decode(event.get("delta", ""))
-                arrived = self.now()
-                play_at = max(arrived, self.play_end)
-                self.reply.append((play_at, pcm))
-                self.play_end = play_at + len(pcm) / (2 * OUT_RATE)
-                self.last_audio = arrived
-                if turn and turn["during"] is None and turn["start"] <= arrived < turn["end"]:
-                    turn["during"] = arrived
-                    self.say("<< reply audio while the clip is still playing")
-                if turn and turn["first_reply"] is None and arrived >= turn["end"]:
-                    turn["first_reply"] = play_at
-                    self.say(f"<< first reply audio after the clip, {play_at - turn['end']:+.2f} s after it ended")
+                self.reply_audio(base64.b64decode(event.get("delta", "")))
             elif kind == "session.delegation.created":
                 did = event.get("delegation_id") or event.get("task_id")
                 self.say(f"<< hand-off {did}: {event.get('summary', '')}")
@@ -209,6 +200,35 @@ class Probe:
                 self.say(f"<< ERROR {json.dumps(event.get('error', event))}")
             elif kind not in ("session.commentary.appended", "session.thinking.appended"):
                 self.say(f"<< {kind} {json.dumps(event)[:200]}")
+
+    def reply_audio(self, pcm):
+        """Queue a reply chunk on the simulated speaker, which plays chunks one after another."""
+        turn = self.turns[-1] if self.turns else None
+        arrived = self.now()
+        play_at = max(arrived, self.play_end)
+        self.reply.append((play_at, pcm))
+        self.play_end = play_at + len(pcm) / (2 * OUT_RATE)
+        self.last_audio = arrived
+        if turn and turn["during"] is None and turn["start"] <= arrived < turn["end"]:
+            turn["during"] = arrived
+            self.say("<< reply audio while the clip is still playing")
+        if turn and turn["first_reply"] is None and arrived >= turn["end"]:
+            turn["first_reply"] = play_at
+            self.say(f"<< first reply audio after the clip, {play_at - turn['end']:+.2f} s after it ended")
+
+    def stop_playback(self):
+        """Drop the reply audio not yet played, as a client does when the person interrupts."""
+        now = self.now()
+        kept = []
+        for play_at, pcm in self.reply:
+            if play_at >= now:
+                continue
+            keep = int((now - play_at) * OUT_RATE) * 2
+            kept.append((play_at, pcm[:keep]))
+        dropped = self.play_end - now
+        self.reply = kept
+        self.play_end = min(self.play_end, now)
+        return max(dropped, 0.0)
 
     # ---- the background model ------------------------------------------------------------
     def ask_backend(self, task):

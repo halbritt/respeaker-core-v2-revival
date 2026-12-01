@@ -3,7 +3,24 @@
 A real-time voice assistant: a fast voice model holds the conversation and hands anything that
 needs real reasoning to a frontier model in the background.
 
-## Test 1: Qwen-Audio-Live with a frontier model behind it
+## Test 1: two ways to put a Qwen voice in front of a frontier model
+
+- `qwen_live_probe.py` uses Qwen's live service (`qwen-audio-3.1-live`). It holds the
+  conversation and hands tasks to us. True two-way talk there needs its preview voice model,
+  `qwen-audio-4.0-realtime-preview`, which can change or be retired at short notice.
+- `qwen_realtime_probe.py` calls the standalone voice model (`qwen-audio-3.1-realtime-plus`)
+  directly and does the hand-off itself. The voice model gets one tool, `ask_background`. The
+  script answers the tool call at once, so the voice model can say it is working on it, then asks
+  the background model. When the answer comes back, the script adds it to the conversation and
+  asks the voice model to speak it. When the person talks over a reply, the script stops playback
+  and cancels the response, as Qwen's own client does. Turn-taking uses `smart_turn_v2`, which
+  judges the end of a turn from meaning as well as silence. This approach uses no preview model,
+  and its protocol is close to other providers' real-time APIs.
+
+Both take the same clips and options and write the same files, so their results compare
+directly. The rest of this section uses the live script; the realtime script runs the same way.
+
+### The live service
 
 `qwen_live_probe.py` streams WAV clips into Qwen Cloud's live service at real-time speed and
 times the replies. The voice model can hand off a task (`session.delegation.created`). The script
@@ -46,7 +63,7 @@ Each run writes the following files:
 - `events.jsonl`: every event with its time.
 - `mix.wav`: the input on the left and the reply on the right, as a speaker would play it.
 
-The service is billed per second of session (USD 0.00071 in Singapore). A run takes about a minute.
+The live service is billed per second of session (USD 0.00071 in Singapore). The standalone model is billed separately; see its model page. A run takes about a minute.
 
 Not known before the first run: whether English is supported well (all the voice IDs are
 Chinese), the latency from the US west coast to Singapore, and how interruption behaves.
