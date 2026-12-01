@@ -68,6 +68,7 @@ North is the edge with the USB and Ethernet sockets.
 | 4 | M3 x 6 screw with washer | driver to baffle, from inside the chamber |
 | 4 | M3 x 8 screw, 4 soft washers | board to posts; the screw cuts its own thread |
 | 3 | stick-on foot, 10 mm | under the base |
+| 4 | M3 x 10 screw, if you fit the top cover | cover and board to the posts, in place of the M3 x 8 |
 | | two printed TPU gaskets, or 1 mm foam tape, or a bead of sealant | between deck and body, and under the driver flange |
 
 ## Putting it together
@@ -96,7 +97,11 @@ The two gaskets are not in these projects. Print [the deck gasket](out/deck-gask
 
 Both projects include an [8 mm baffle section](out/baffle-fit.stl) for checking the driver and heat-set inserts. The [OpenSCAD source](baffle-fit.scad) cuts it from the existing body mesh.
 
-Each part is designed to print without supports, standing as it stands in the finished case. The walls are
+The [top cover](out/cover.stl) is not in these projects either. Print it in PETG, grille down on
+the plate, with no supports; it takes 7 cm³. Its 1 mm ribs are two lines of a 0.4 mm nozzle.
+The [assembly guide](ASSEMBLY.md#step-7-if-you-want-it-the-top-cover) shows how to cover it with cloth.
+
+The other parts are designed to print without supports, standing as they stand in the finished case. The walls are
 3.2 mm. The body is the largest part at 110 x 97 x 106 mm and takes about 180 cm³ of plastic.
 
 ## Building the models
@@ -104,7 +109,7 @@ Each part is designed to print without supports, standing as it stands in the fi
     pip install build123d
     python3 enclosure.py out/
 
-This writes `base`, `body`, `deck` and the two gaskets as STEP and STL, and `assembly.step` with simple
+This writes `base`, `body`, `deck`, the two gaskets and the top cover as STEP and STL, and `assembly.step` with simple
 stand-ins for the board, the driver and the screws. It also reports any two parts that overlap and the
 volume of the chamber. Every dimension is a named constant at the top of the script.
 

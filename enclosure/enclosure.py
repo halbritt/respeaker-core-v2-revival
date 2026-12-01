@@ -55,6 +55,17 @@ INSERT_DEPTH = 6.0
 M3_CLEAR = 3.4
 GASKET = 1.0                  # printed TPU gaskets; the same thickness as the foam tape
 LEAD_HOLE = (19.0, -24.0)     # where the speaker lead comes up through the deck floor
+MIC_RADIUS = 46.3             # the six microphones, one towards each corner (ODAS config)
+
+# ---- the top cover: an open grille over the board, to be covered with cloth --------------
+COVER_CLEAR = 6.0             # top of the board to the underside of the grille
+GRILLE = 2.0                  # thickness of the grille
+RIB = 1.0                     # width of the grille's ribs; two lines of a 0.4 mm nozzle
+CELL_PITCH = MIC_RADIUS / (3 * math.sqrt(3))   # puts a microphone under the middle of a cell
+SKIRT = 1.6                   # wall round the edge of the grille, for the cloth to wrap round
+SKIRT_GAP = 2.0               # between the bottom of the skirt and the rim of the deck
+CLOTH = 0.8                   # allowance each side so the covered cover is flush with the case
+LEG_FLOOR = 2.0               # under the screw head, on the board
 
 BODY_H = BAFFLE + CHAMBER
 DECK_H = DECK_FLOOR + UNDER_BOARD + BOARD_THICK   # rim level with the top of the board
@@ -173,6 +184,41 @@ def driver_gasket():
     return solid
 
 
+def cover():
+    """Open grille over the board, held on four legs that take the board's own screws.
+    z = 0 is the top of the board. Each leg's foot stands on the board round one of its
+    holes; an M3 x 10 goes down the leg, through the board and into the deck's post.
+    Honeycomb cells, flat-topped, with one centred on the middle of the board: the six
+    microphones each sit under the middle of a cell. Print it grille down."""
+    top = COVER_CLEAR + GRILLE
+    flats = OUTER_FLATS - 2 * CLOTH
+    radius = EDGE_RADIUS - CLOTH
+    shell = Pos(0, 0, SKIRT_GAP) * prism(flats, top - SKIRT_GAP, radius)
+    shell -= Pos(0, 0, SKIRT_GAP) * prism(flats - 2 * SKIRT, top - SKIRT_GAP, radius - SKIRT)
+    plate = Pos(0, 0, COVER_CLEAR) * prism(flats - 2 * SKIRT, GRILLE, radius - SKIRT)
+    p = CELL_PITCH
+    hole = RegularPolygon((p - RIB) / math.sqrt(3), 6)
+    reach = int(flats / p) + 2
+    cells = [Pos(i * p * math.sqrt(3) / 2, j * p + (i % 2) * p / 2, COVER_CLEAR)
+             * extrude(hole, amount=GRILLE)
+             for i in range(-reach, reach + 1) for j in range(-reach, reach + 1)
+             if math.hypot(i * p * math.sqrt(3) / 2, j * p) < flats / math.sqrt(3) + p]
+    plate -= cells
+    solid = shell + plate
+    for x, y in BOARD_HOLES:
+        leg = Pos(x, y, 0) * Cylinder(3.5, LEG_FLOOR, align=LOW)
+        leg += Pos(x, y, LEG_FLOOR) * Cylinder(4.5, top - LEG_FLOOR, align=LOW)
+        solid += leg
+        solid -= Pos(x, y, 0) * Cylinder(M3_CLEAR / 2, LEG_FLOOR, align=LOW)
+        solid -= Pos(x, y, LEG_FLOOR) * Cylinder(3.2, top - LEG_FLOOR, align=LOW)
+    return solid
+
+
+def cover_screws():
+    """The four M3 x 10 that hold the cover and the board, in the cover's own frame."""
+    return Compound(children=[Pos(x, y, LEG_FLOOR) * screw(10) for x, y in BOARD_HOLES])
+
+
 def board_stand_in():
     """The board as a plate with its tall sockets, to check the fit. Not for printing."""
     solid = prism(BOARD_FLATS, BOARD_THICK, 5)
@@ -221,7 +267,8 @@ def screws():
              for x in (-h, h) for y in (-h, h)]
     found += ring(BOSS_AT, 6, Pos(0, 0, z_deck + DECK_FLOOR) * screw(8))       # deck to body
     found += ring(BOSS_AT, 6, Pos(0, 0, z_body - 9) * screw(14, down=False))   # base to body
-    found += [Pos(x, y, z_deck + DECK_H) * screw(8) for x, y in BOARD_HOLES]   # board to posts
+    # cover and board to the posts; without the cover these are M3 x 8 on the board
+    found += [Pos(x, y, z_deck + DECK_H + LEG_FLOOR) * screw(10) for x, y in BOARD_HOLES]
     return Compound(children=found)
 
 
@@ -235,6 +282,7 @@ def parts():
         "deck": Pos(0, 0, z_deck) * deck(),
         "board": Pos(0, 0, z_deck + DECK_FLOOR + UNDER_BOARD) * board_stand_in(),
         "driver": Pos(0, 0, z_body + BAFFLE) * driver_stand_in(),
+        "cover": Pos(0, 0, z_deck + DECK_H) * cover(),
     }
 
 
@@ -249,7 +297,7 @@ def main(out):
     out.mkdir(parents=True, exist_ok=True)
     placed = parts()
     printed = {"base": base(), "body": body(), "deck": deck(),
-               "deck-gasket": deck_gasket(), "driver-gasket": driver_gasket()}
+               "deck-gasket": deck_gasket(), "driver-gasket": driver_gasket(), "cover": cover()}
     for name, part in printed.items():
         export_step(part, str(out / f"{name}.step"))
         export_stl(part, str(out / f"{name}.stl"), tolerance=0.02, angular_tolerance=0.2)

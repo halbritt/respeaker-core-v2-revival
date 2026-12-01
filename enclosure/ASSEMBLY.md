@@ -19,8 +19,8 @@ and the board sits on top of the deck.
 
 ![Every part, pulled apart along the centre line](assembly/exploded.png)
 
-Printed parts: `base`, `body` and `deck`, and the two TPU gaskets if you use them. See
-[Printing](README.md#printing).
+Printed parts: `base`, `body` and `deck`, the two TPU gaskets if you use them, and the top
+`cover` if you want one. See [Printing](README.md#printing).
 
 Bought parts:
 
@@ -38,6 +38,8 @@ Bought parts:
 | 1 | two-core lead, about 300 mm, with a JST PH 2.0 plug for the board | 2, 3, 6 |
 | 2 | printed TPU gasket, one for the driver and one for the deck; or 1 mm foam tape or sealant | 2, 4 |
 | | a little glue, polyester wadding | 3, 4 |
+| 4 | M3 x 10 screw, in place of the four M3 x 8 in the board, if you fit the cover | 7 |
+| | open-weave cloth, about 140 mm square, and contact adhesive, for the cover | 7 |
 
 Tools:
 
@@ -161,6 +163,35 @@ down, until each collar sits on its socket. Then press the board down beside eac
 the split tip comes through and catches.
 
 ![The TPU mounts and the board](assembly/tpu-mounts.png)
+
+## Step 7, if you want it: the top cover
+
+The cover is an open grille over the board, held up on four legs that take the board's own
+screws. Cloth stretched over it hides the board and lets the sound through. Its underside is
+6 mm above the board and its skirt stops 2 mm above the rim of the deck, so it touches only
+the board. It fits the screw-post deck only: the TPU mounts take the board's holes.
+
+The grille is 2 mm thick with 1 mm ribs and is 77% open. The cells are 7.9 mm across, so it
+does not change sound at speech frequencies. Each of the six microphones is under the middle
+of a cell. Use a cloth that you can easily blow through when you hold it to your mouth, such
+as speaker grille cloth or a thin knit. Felt and tight weaves take off the high frequencies.
+
+![The cover going on over the board](assembly/cover.png)
+
+1. Cover the grille before you fit it. Lay the cloth face down, put the cover on it grille
+   down, and pull the cloth round the skirt. Glue it to the inside of the skirt, a little at
+   a time, opposite sides in turn, so that it is tight and flat on the grille. Keep glue off
+   the grille. Then cut a small cross in the cloth over each of the four legs, so that a screw
+   and a screwdriver go through.
+2. Remove the four M3 x 8 screws from the board.
+3. Put the cover on the board, with its legs over the board's holes. It goes on one way only.
+4. Fit an M3 x 10 down each leg, through the board and into the post. Tighten until the leg
+   is firm on the board, no more: the screw holds in the plastic thread that the M3 x 8 cut.
+
+![The cover in place, from above](assembly/cover-plan.png)
+
+The cover is clamped to the board, so it can carry vibration from the case to the
+microphones. If it buzzes when the speaker plays, fit a thin soft washer under each leg.
 
 ## When it is together
 

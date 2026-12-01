@@ -611,6 +611,38 @@ def main(out):
                         ("socket in the deck", (sockets[2][0], sockets[2][1], Z_DECK + 12), "L"),
                         ("split tip catches\nthe top of the board", (sockets[3][0], sockets[3][1], Z_DECK + mount_z + 16 + 16), "R")])
 
+    # 12. the top cover, going on over the board
+    z_top = Z_BOARD + E.BOARD_THICK             # top of the board, where the legs stand
+    mics = Compound(children=[Pos(E.MIC_RADIUS * math.cos(math.radians(60 * k)),
+                                  E.MIC_RADIUS * math.sin(math.radians(60 * k)), z_top)
+                              * Cylinder(1.6, 0.6, align=LOW) for k in range(6)])
+    lift = 34
+    legs = [(x, y, z_top) for x, y in E.BOARD_HOLES]
+    picture(out, "cover", [
+        solid(stub, IVORY), solid(deck, IVORY), solid(deck_screws(Z_DECK + E.DECK_FLOOR), STEEL),
+        solid(board, BOARD), solid(mics, RUBBER),
+        solid(up(Pos(0, 0, z_top) * E.cover(), lift), IVORY),
+        solid(up(Pos(0, 0, z_top) * E.cover_screws(), lift + 24), STEEL),
+    ], (-100, -300, 260), width=900, height=1000,
+        arrows=[((x, y, z + lift - 3), (x, y, z + 3)) for x, y, z in (legs[2], legs[3])],
+        labels=[("4 x M3 x 10, down the legs\nand through the board", (legs[2][0], legs[2][1], z_top + lift + 30), "L"),
+                ("cover, grille up", (-40, -20, z_top + lift + E.COVER_CLEAR + E.GRILLE), "L"),
+                ("leg, one over each\nhole in the board", (legs[2][0], legs[2][1], z_top + lift + 1), "L"),
+                ("microphone (6)", (E.MIC_RADIUS * 0.5, -E.MIC_RADIUS * 0.866, z_top), "R"),
+                ("board on its posts", (30, -20, z_top), "R")])
+
+    # 13. the cover from above, in place over the board
+    picture(out, "cover-plan", [
+        solid(Pos(0, 0, -Z_DECK) * deck, IVORY), solid(Pos(0, 0, -Z_DECK) * board, BOARD),
+        solid(Pos(0, 0, -Z_DECK) * mics, RUBBER),
+        solid(Pos(0, 0, E.DECK_H) * E.cover(), IVORY),
+        solid(Pos(0, 0, E.DECK_H) * E.cover_screws(), STEEL),
+    ], (0, 0, 400), up=(0, 1, 0), flat=True, width=820, height=820,
+        labels=[("microphone under the\nmiddle of a cell (6)", (-E.MIC_RADIUS, 0, E.DECK_H), "L"),
+                ("screw down a leg (4)", (E.BOARD_HOLES[2][0], E.BOARD_HOLES[2][1], E.DECK_H + 8), "L"),
+                ("skirt: wrap the cloth\nround it and glue inside", (E.OUTER_FLATS / 2 - 1, 0, E.DECK_H + 8), "R"),
+                ("north: USB and Ethernet", (0, E.OUTER_FLATS / 2 - 1, E.DECK_H + 8), "R")])
+
 
 if __name__ == "__main__":
     main(Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "assembly")
