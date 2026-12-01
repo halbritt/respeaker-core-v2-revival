@@ -2,10 +2,11 @@
 
 How to build the [enclosure](README.md) from the printed parts, the board and the driver.
 
-Status: the case has not been built yet. This guide and its pictures come from the CAD model,
-not from a finished unit. Lengths, counts and positions are the model's. The advice about
-tools and technique is general practice and has not been tried on this case. The board and the
-driver in the pictures are plain stand-ins.
+Status: one case has been built (2026-11-30) with the printed TPU gaskets and the board on the
+screw posts. It works and the sound is good. No seal or frequency measurement was made. One
+change was needed: the lead hole in the deck was too small for the plug (see step 3). The
+pictures come from the CAD model, not from the finished unit, and the board and the driver in
+them are plain stand-ins.
 
 ![The finished case](assembly/overview.png)
 
@@ -107,10 +108,10 @@ face. From now on, do not stand the body on a surface that can touch the cone.
 Pass the free end of the lead up through the 5 mm hole in the deck floor. Leave enough slack
 inside the chamber for the deck to lift 50 mm clear of the body.
 
-A JST PH plug may be too large for the hole. This has not been checked. If your lead comes
-with the plug on, pass its bare ends down through the deck first, before you solder them in
-step 2. The deck then hangs on the lead while you fit the driver, which is why the lead is
-300 mm long.
+The JST PH plug does not go through the 5 mm hole. In the first build the hole was drilled out
+until the plug passed, and then sealed with hot glue in step 4. Alternatively, pass the bare
+ends of the lead down through the deck first, before you solder them in step 2. The deck then
+hangs on the lead while you fit the driver, which is why the lead is 300 mm long.
 
 ## Step 4: close the chamber with the deck
 
@@ -120,7 +121,7 @@ step 2. The deck then hangs on the lead while you fit the driver, which is why t
 3. Lower the deck onto the body. Pull the slack of the lead up through its hole as you go.
 4. Fit the six M3 x 8 screws through the deck floor into the columns. Tighten them evenly,
    and only until the gasket is pressed down. The inserts hold in plastic.
-5. Seal the lead hole with glue, from above. Let it set.
+5. Seal the lead hole with glue, from above. Hot glue works. Let it set.
 
 ![The deck going onto the body](assembly/step4-deck.png)
 
