@@ -3,7 +3,8 @@
 How to build the [enclosure](README.md) from the printed parts, the board and the driver.
 
 Status: one case has been built (2026-11-30) with the printed TPU gaskets and the board on the
-screw posts. It works and the sound is good. No seal or frequency measurement was made. One
+screw posts. In-room frequency response, amplifier clipping and microphone coupling have been
+measured ([README](README.md#measured)); the gasket seal was not pressure-tested. One
 change was needed: the lead hole in the deck was too small for the plug (see step 3). The
 pictures come from the CAD model, not from the finished unit, and the board and the driver in
 them are plain stand-ins.

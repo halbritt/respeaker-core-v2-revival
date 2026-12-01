@@ -3,7 +3,7 @@
 A printed case that holds the ReSpeaker Core v2.0 and a Dayton Audio ND65-4 driver as one
 table-top unit: 110 mm across its corners, 97 mm across its flats, 151 mm tall.
 
-Status: one case with the screw-post deck and the printed TPU gaskets has been built (2026-11-30). It works and the sound is good. The lead hole had to be drilled out for the plug. Nothing has been measured.
+Status: one case with the screw-post deck and the printed 90A TPU gaskets has been built (2026-11-30) and measured in a room at 2.5 m (2026-12-01; see [Measured](#measured)). The lead hole had to be drilled out for the plug.
 
 The [TPU board mount variant](PCB-ISOLATION.md) adds a screw-free suspension for the microphone board, with a revised deck and a small fit gauge.
 
@@ -44,6 +44,47 @@ The chamber holds 0.59 litres behind the driver. With Dayton's figures for the N
 
 So the small chamber costs almost nothing at the low end; it has a rise of under 1 dB near
 130 Hz. `CHAMBER` in the script sets the inside height: every 15 mm adds about 0.1 litre.
+
+## Measured
+
+Measured on the first build (screw-post deck, 90A TPU gaskets, no wadding, 2026-12-01) across a
+furnished room at 2.5 m with an Apogee HypeMiC at 48 kHz / 24-bit, and on the board's own six
+microphones at 16 kHz (`hw:0,0`, 14 dB ADC gain):
+
+- **Passband in the room.** An exponential sweep (`40 Hz` to `18 kHz` at `-6 dBFS`, `Master 26`,
+  `Speaker 0 dB`) holds within 3 dB of the `300-2000 Hz` mean from about `142 Hz` to `11 kHz`. A
+  room null sits around `115-123 Hz` at `2.5 m` with a boundary rise near `95 Hz`, matching the
+  `0.59 l` closed-box figure above (`Fc 123 Hz`, free-field `-3 dB` at `107 Hz`). No panel or
+  gasket buzz appeared on the sweep or steady tones (`1 kHz` rub-and-buzz floor `-69 dB` at
+  `Master 23`). High-passing music around `75 Hz` avoids wasted cone travel below the box cutoff.
+- **Amplifier ceiling and `Master` vs `Speaker`.** `Master` (`0..31`) sets the RK3228 codec's
+  analogue output from `-39.0 dB` to `+7.5 dB` in `1.5 dB` steps (`24 = -3.0 dB` default,
+  `26 = 0.0 dB`, `31 = +7.5 dB`). `Speaker` (`0..255` in `/etc/asound.conf`, `200 = 0.0 dB`) is
+  ALSA `softvol` and clips `S16_LE` PCM digitally whenever `(PCM peak dBFS) + (Speaker dB) > 0`.
+  Into the `4 ohm` ND65-4, the board's 5 V speaker amplifier reaches its rail at
+  `(PCM peak dBFS) + (Master dB) ≈ -4.5 dB` (for example `-1.5 dBFS` at `Master 23`, or about
+  `-5 dBFS` at `Master 26`):
+
+| `Master` | Gain | `Speaker` | PCM peak | `1 kHz` level at 2.5 m | `1 kHz` THD (odd) | Behaviour |
+|---|---:|---|---:|---:|---:|---|
+| `23` | `-4.5 dB` | `0 dB` (`200`) | `-1.5 dBFS` | `-27.8 dBFS` | `0.30%` (`0.25%`) | Linear |
+| `26` | `0.0 dB` | `0 dB` (`200`) | `-6.0 dBFS` | sweep | `H3 -35 to -50 dB` | Linear (`0.2-6 kHz`) |
+| `26` | `0.0 dB` | `0 dB` (`200`) | `-1.5 dBFS` | `-24.8 dBFS` | `5.97%` (`5.97%`) | `1.5 dB` rail compression |
+| `26` | `0.0 dB` | `0 dB` (`200`) | `-0.1 dBFS` | `-24.5 dBFS` | `7.72%` (`7.71%`) | Rail clipping |
+| `28` | `+3.0 dB` | `0 dB` (`200`) | `-1.5 dBFS` | `-24.2 dBFS` | `10.7%` (`10.7%`) | Saturated |
+| `29..31` | `+4.5..+7.5 dB` | `0 dB` (`200`) | `-1.5 dBFS` | `-24.2..-24.1 dBFS` | `13.1..15.2%` | `< 0.2 dB` extra output |
+| `26` | `0.0 dB` | `+3.1 dB` (`216`) | `-1.5 dBFS` | `-24.3 dBFS` | `10.6%` (`10.6%`) | Digital + rail clipping |
+| `26` | `0.0 dB` | `+6.3 dB` (`232`) | `-1.5 dBFS` | `-24.1 dBFS` | `15.9%` (`15.9%`) | Digital + rail clipping |
+
+  Keep `Speaker` at `0 dB` (`200`) for normalised audio; raise it only for quiet sources whose
+  peaks stay well below `0 dBFS`. For loud music without rail square-waving, high-pass at `75 Hz`
+  and limit peaks before the output stage.
+- **Coupling into the six microphones.** Playing a `180-3600 Hz` speech-band multitone at `-3 dBFS`
+  peak (`16 kHz` capture, `14 dB` ADC gain), the six microphones peaked at `0.37-0.48` of full
+  scale at `Master 26` (`2.2 dB` peak spread, `3.0 dB` RMS spread; narrower than `0.34-0.63` on
+  the open speaker) and `0.46-0.69` at `Master 29`, with no ADC clipping. A `96 ms` (`1536`-tap)
+  linear FIR echo canceller from the loopback channel removed `19.2-19.7 dB` across all six
+  microphones at `Master 26` and `18.5-19.0 dB` at `Master 29`.
 
 ## Openings in the deck
 

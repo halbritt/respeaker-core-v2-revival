@@ -193,15 +193,18 @@ patch `0002`; the Armbian driver alone fixes it at step 24), `Speaker` is a soft
 
 ```
 aplay sound.wav                       # any rate or format
-amixer sset Master 26                 # codec output stage: 0..31, 26 = 0 dB, 31 = about +6 dB, default 24
-amixer sset Speaker -- 0dB            # software gain on top: -40 to +12 dB, clips above 0 dB
+amixer sset Master 26                 # codec output stage: 0..31, 1.5 dB/step, 26 = 0 dB, 31 = +7.5 dB, default 24 (-3 dB)
+amixer sset Speaker -- 0dB            # software gain on top: -40 to +12 dB (step 200 = 0 dB), clips above 0 dB
 sudo alsactl store                    # keep both across reboots
 ```
 
 The codec shares its I2S controller with the microphones, so while they are recording,
-playback runs at 16 kHz and ALSA converts. The codec driver is an Armbian kernel patch, not
-mainline. Tested by playing a tone and finding it in the microphone capture, which carried on
-without a gap.
+playback runs at 16 kHz and ALSA converts; with capture closed it runs natively at 48 kHz.
+Into the 4 ohm ND65-4 in the [enclosure](enclosure/README.md#measured), the board's 5 V
+speaker amplifier stays linear (`< 1%` THD) up to `(PCM peak dBFS) + (Master dB) ≈ -4.5 dB`
+(about `-5 dBFS` at `Master 26`) and clips at the supply rail above that, adding under `0.7 dB`
+of fundamental output from `Master 26` to `31`. The codec driver is an Armbian kernel patch,
+not mainline.
 
 ### Not hearing itself
 
