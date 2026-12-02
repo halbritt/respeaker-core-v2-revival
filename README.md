@@ -192,11 +192,17 @@ default output. Two volume controls: `Master` is the codec's analogue output sta
 patch `0002`; the Armbian driver alone fixes it at step 24), `Speaker` is a software gain:
 
 ```
-aplay sound.wav                       # any rate or format
+aplay sound.wav                       # any rate or format (90 Hz 24 dB/oct high-pass via speaker)
+aplay -D jack sound.wav               # unfiltered playback for the 3.5 mm jack or test sweeps
 amixer sset Master 26                 # codec output stage: 0..31, 1.5 dB/step, 26 = 0 dB, 31 = +7.5 dB, default 24 (-3 dB)
 amixer sset Speaker -- 0dB            # software gain on top: -40 to +12 dB (step 200 = 0 dB), clips above 0 dB
 sudo alsactl store                    # keep both across reboots
 ```
+
+Default playback (`default` / `speaker`) runs through `swh-plugins` `highpass_iir`
+(`controls [ 90 2 ]`, 4-pole `24 dB/oct` Butterworth: `-3.0 dB` at `90 Hz`, `-18.5 dB` at
+`60 Hz`, `-34.1 dB` at `40 Hz`) ahead of `Speaker`, so sub-bass below the `0.59 l` box cutoff
+is stripped before the 5 V amplifier or the hardware loopback (`pcm.jack` bypasses it).
 
 The codec shares its I2S controller with the microphones, so while they are recording,
 playback runs at 16 kHz and ALSA converts; with capture closed it runs natively at 48 kHz.

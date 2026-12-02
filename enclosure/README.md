@@ -51,12 +51,14 @@ Measured on the first build (screw-post deck, 90A TPU gaskets, no wadding, 2026-
 furnished room at 2.5 m with an Apogee HypeMiC at 48 kHz / 24-bit, and on the board's own six
 microphones at 16 kHz (`hw:0,0`, 14 dB ADC gain):
 
-- **Passband in the room.** An exponential sweep (`40 Hz` to `18 kHz` at `-6 dBFS`, `Master 26`,
+- **Passband in the room.** An unfiltered exponential sweep (`40 Hz` to `18 kHz` at `-6 dBFS`, `Master 26`,
   `Speaker 0 dB`) holds within 3 dB of the `300-2000 Hz` mean from about `142 Hz` to `11 kHz`. A
   room null sits around `115-123 Hz` at `2.5 m` with a boundary rise near `95 Hz`, matching the
   `0.59 l` closed-box figure above (`Fc 123 Hz`, free-field `-3 dB` at `107 Hz`). No panel or
   gasket buzz appeared on the sweep or steady tones (`1 kHz` rub-and-buzz floor `-69 dB` at
-  `Master 23`). High-passing music around `75 Hz` avoids wasted cone travel below the box cutoff.
+  `Master 23`). Because output below `100 Hz` drops away in the box, `/etc/asound.conf` applies a
+  permanent 4-pole (`24 dB/oct`) `90 Hz` Butterworth high-pass (`highpass_iir`, `-3.0 dB` at `90 Hz`,
+  `-34.1 dB` at `40 Hz`) on `default`/`speaker` (`aplay -D jack` bypasses it).
 - **Amplifier ceiling and `Master` vs `Speaker`.** `Master` (`0..31`) sets the RK3228 codec's
   analogue output from `-39.0 dB` to `+7.5 dB` in `1.5 dB` steps (`24 = -3.0 dB` default,
   `26 = 0.0 dB`, `31 = +7.5 dB`). `Speaker` (`0..255` in `/etc/asound.conf`, `200 = 0.0 dB`) is
@@ -77,8 +79,8 @@ microphones at 16 kHz (`hw:0,0`, 14 dB ADC gain):
 | `26` | `0.0 dB` | `+6.3 dB` (`232`) | `-1.5 dBFS` | `-24.1 dBFS` | `15.9%` (`15.9%`) | Digital + rail clipping |
 
   Keep `Speaker` at `0 dB` (`200`) for normalised audio; raise it only for quiet sources whose
-  peaks stay well below `0 dBFS`. For loud music without rail square-waving, high-pass at `75 Hz`
-  and limit peaks before the output stage.
+  peaks stay well below `0 dBFS`. For loud full-scale music without rail square-waving, limit
+  peaks before the output stage (default ALSA playback already high-passes at `90 Hz`).
 - **Coupling into the six microphones.** Playing a `180-3600 Hz` speech-band multitone at `-3 dBFS`
   peak (`16 kHz` capture, `14 dB` ADC gain), the six microphones peaked at `0.37-0.48` of full
   scale at `Master 26` (`2.2 dB` peak spread, `3.0 dB` RMS spread; narrower than `0.34-0.63` on

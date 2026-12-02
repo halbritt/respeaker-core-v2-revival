@@ -514,3 +514,27 @@ def test_codec_gain_patch_adds_a_control_and_keeps_the_drivers_default() -> None
     assert "Signed-off-by" not in patch, "sign-off is the human submitter's to add"
     firstboot = (NEWOS_DIR / "mk-sd-image.sh").read_text(encoding="utf-8")
     assert "sset Master 26" in firstboot, "alsactl would otherwise start an unknown Master at -21 dB"
+
+
+def test_board_asound_conf_highpasses_speaker_and_keeps_unfiltered_jack() -> None:
+    """Default speaker playback applies the 90 Hz LADSPA high-pass ahead of Speaker softvol; jack bypasses it."""
+    asound = (REPO_ROOT / "board" / "asound.conf").read_text(encoding="utf-8")
+    for needle in (
+        "pcm.speaker_vol",
+        "type softvol",
+        'control { name "Speaker"; card 0 }',
+        "pcm.jack",
+        "pcm.hp_s16",
+        "type lfloat",
+        "pcm.speaker_hp",
+        "type ladspa",
+        "label highpass_iir",
+        "controls [ 90 2 ]",
+        "pcm.speaker",
+        "pcm.!default",
+    ):
+        assert needle in asound, f"missing {needle!r} in board/asound.conf"
+    firstboot = (NEWOS_DIR / "mk-sd-image.sh").read_text(encoding="utf-8")
+    pkg_pos = firstboot.find("swh-plugins")
+    aplay_pos = firstboot.find("aplay -q -D speaker")
+    assert 0 < pkg_pos < aplay_pos, "swh-plugins must install before firstboot initializes Speaker via speaker"
