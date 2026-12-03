@@ -37,7 +37,7 @@ You have a tool, ask_background, that reaches a background assistant that is muc
 reasoning, arithmetic, planning and facts. Use it for any question that needs working out, a
 calculation, or knowledge you are not sure of. After calling it, tell the person in a few words
 that you are working on it. When its result arrives, say that answer to the person in your own
-words. Answer small talk yourself."""
+words. Answer small talk, stories and well-known facts yourself."""
 TOOL = {
     "name": "ask_background",
     "description": "Hand a question to the background assistant, which reasons carefully and knows more.",
@@ -103,11 +103,16 @@ class GeminiProbe(live.Probe):
             if "usageMetadata" in event:
                 self.usage = event["usageMetadata"]
                 self.usage_log.append(self.usage)
+            if "voiceActivity" in event:
+                kind = event["voiceActivity"].get("type")
+                self.say(f"<< voice activity {kind}")
+                if kind == "ACTIVITY_END" and turn and turn.get("speech_end") is None:
+                    turn["speech_end"] = self.now()
             if "goAway" in event:
                 self.say(f"<< goAway {json.dumps(event['goAway'])}")
             known = {"setupComplete", "serverContent", "toolCall", "toolCallCancellation", "usageMetadata",
                      "goAway", "sessionResumptionUpdate", "voiceActivity"}
-            if not known & event.keys():
+            if event and not known & event.keys():      # the server also sends empty messages
                 self.say(f"<< {json.dumps(event)[:200]}")
 
     async def content(self, content, turn):
@@ -159,6 +164,11 @@ class GeminiProbe(live.Probe):
     def summary(self):
         super().summary()
         extra = []
+        for turn in self.turns:
+            end, first = turn.get("speech_end"), turn["first_reply"]
+            if end is not None:
+                extra.append(f"{turn['clip']:22} end of speech detected {end - turn['end']:+.2f} s after the clip, "
+                             + (f"first reply audio {first - end:+.2f} s after that" if first is not None else "no reply"))
         if self.interruptions:
             extra.append("interrupted the reply at " + ", ".join(f"{t:.2f}" for t in self.interruptions))
         if self.cancelled:
