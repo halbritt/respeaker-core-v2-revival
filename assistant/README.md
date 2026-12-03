@@ -3,8 +3,18 @@
 A real-time voice assistant: a fast voice model holds the conversation and hands anything that
 needs real reasoning to a frontier model in the background.
 
-## Test 1: two ways to put a Qwen voice in front of a frontier model
+## Test 1: three voice models in front of a frontier model
 
+- `gemini_live_probe.py` uses Google's Live API with `gemini-4-live` (in preview since
+  2026-12-02). The hand-off is part of the API: the tool `ask_background` is declared
+  `NON_BLOCKING`, so the voice model keeps talking while the script asks the background model,
+  and the answer goes back as the tool result with `scheduling: WHEN_IDLE`, so the voice model
+  speaks it when it has finished what it is saying. The server detects when the person talks
+  over a reply and stops it. The key is a Google AI Studio API key in `~/.config/gemini/api-key`
+  (or `GEMINI_API_KEY`), with no region requirement. The free tier costs nothing, but Google may
+  use free-tier data to improve its products. The paid tier is USD 3 per million audio tokens in
+  and 12 out, about USD 0.005 and 0.018 a minute. Scheduling works only at the default
+  (`MINIMAL`) thinking level; `--thinking LOW|MEDIUM|HIGH` needs `--scheduling ''`.
 - `qwen_live_probe.py` uses Qwen's live service (`qwen-audio-3.1-live`). It holds the
   conversation and hands tasks to us. True two-way talk there needs its preview voice model,
   `qwen-audio-4.0-realtime-preview`, which can change or be retired at short notice.
@@ -17,8 +27,8 @@ needs real reasoning to a frontier model in the background.
   judges the end of a turn from meaning as well as silence. This approach uses no preview model,
   and its protocol is close to other providers' real-time APIs.
 
-Both take the same clips and options and write the same files, so their results compare
-directly. The rest of this section uses the live script; the realtime script runs the same way.
+All three take the same clips and options and write the same files, so their results compare
+directly. The rest of this section uses the Qwen live script; the others run the same way.
 
 ### The live service
 

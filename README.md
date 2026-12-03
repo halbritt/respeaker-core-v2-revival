@@ -32,7 +32,7 @@ Status: works on one board. Not yet rebuilt from scratch end to end; see "Known 
 | `newos/cross/` | Docker cross toolchain (Debian 13 armhf), the ODAS build with patches, and the `rsp-aec` build |
 | `newos/vendor-4.4/` | Vendor kernel config and Seeed's kernel patches, for reference |
 | `enclosure/` | Printed case for the board and a Dayton ND65 driver: CAD source, print files and an [assembly guide](enclosure/ASSEMBLY.md) |
-| `assistant/` | Voice assistant experiments: Qwen-Audio-Live as the voice, with a frontier model for reasoning ([test 1](assistant/README.md)) |
+| `assistant/` | Voice assistant experiments: a real-time voice model (Gemini 4 Live or Qwen) in front, with a frontier model for reasoning ([test 1](assistant/README.md)) |
 | `tools/bin/rsp-serial` | Run a command on the vendor image's USB serial console |
 | `tests/` | Host test suite: `mise run test`, or `python3 -m pytest tests` (needs pytest and numpy; some tests skip without `dtc`, a static busybox or the upstream sources) |
 

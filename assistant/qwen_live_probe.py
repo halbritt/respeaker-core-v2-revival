@@ -120,11 +120,15 @@ class Probe:
                 chunk = silence
             self.sent += chunk
             # audio frames are not logged one by one; input.wav holds them
-            await ws.send(json.dumps({"type": self.APPEND, "audio": base64.b64encode(chunk).decode()}))
+            await ws.send(json.dumps(self.audio_message(base64.b64encode(chunk).decode())))
             frame_no += 1
             delay = start + frame_no * 0.02 - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
+
+    def audio_message(self, data):
+        """The client event that carries one base64 input frame."""
+        return {"type": self.APPEND, "audio": data}
 
     def speak(self, i):
         """Queue clip i; it reaches the service over the next len/32000 seconds."""
