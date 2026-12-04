@@ -1299,15 +1299,17 @@ def test_bridge_falls_back_to_cairn_before_accepted(monkeypatch, tmp_path, capsy
         if fb:
             assert await until(lambda: len(fb.requests) == 1 and (script[-1] == "close" or fb.closed))
             await fb.stop()
-        return sent, took
+        return sent, took, fb
 
-    sent, took = asyncio.run(main())
+    sent, took, fb = asyncio.run(main())
+    # The bridge's short id is on the line whenever the bridge saw the request.
+    seen = "bridge %s %s" % (fb.requests[0]["id"][:8], why) if fb else "bridge " + why
     assert sent == [{"type": "frank_reply", "id": "r1", "text": CAIRN_ANSWER["text"]}]
     assert len(dot.prompts) == 1 and json.dumps(BRIDGE_WORDS) in dot.prompts[0]   # the Cairn path keeps frank_prompt
     assert took < 2                                              # at once, not after the deadline
     err = capsys.readouterr().err
     lines = frank_lines(err)
-    assert re.fullmatch(r"Frank r1 ask: bridge %s; asking through Cairn instead, which keeps the words \((9\.\d|10\.0) s left\)" % why, lines[1])
+    assert re.fullmatch(r"Frank r1 ask: %s; asking through Cairn instead, which keeps the words \((9\.\d|10\.0) s left\)" % seen, lines[1])
     assert re.fullmatch(r"Frank r1 ask: answered in \d\.\d s \(cairn after bridge %s\); reply kind answer, accepted" % why, lines[-1])
     assert_private(err)
 
@@ -1439,9 +1441,9 @@ def test_one_deadline_covers_the_bridge_and_the_fallback(monkeypatch, tmp_path, 
         sent = await bridge_ask(hub)
         took = time.monotonic() - started
         await fb.stop()
-        return sent, took, started
+        return sent, took, started, fb.requests[0]["id"][:8]
 
-    sent, took, started = asyncio.run(main())
+    sent, took, started, seen = asyncio.run(main())
     assert sent == [{"type": "frank_reply", "id": "r1", "error": "Frank did not answer in time."}]
     assert 1.45 < took < 1.8
     (at, expires), = asked
@@ -1449,7 +1451,7 @@ def test_one_deadline_covers_the_bridge_and_the_fallback(monkeypatch, tmp_path, 
     left = (expires - datetime.datetime.now(datetime.timezone.utc)).total_seconds() + (time.monotonic() - at)
     assert 0.5 < left < 0.8                                         # Cairn's deadline is what was left
     lines = frank_lines(capsys.readouterr().err)
-    assert lines[1] == "Frank r1 ask: bridge refused callback_failed; asking through Cairn instead, which keeps the words (0.7 s left)"
+    assert lines[1] == "Frank r1 ask: bridge %s refused callback_failed; asking through Cairn instead, which keeps the words (0.7 s left)" % seen
     # a stand-in Dot publishes nothing; a real one would show its Cairn stages after the path
     assert lines[-1] == "Frank r1 ask: did not answer within 2 s, not published (cairn after bridge refused callback_failed)"
 
@@ -1508,7 +1510,8 @@ def test_a_bridge_silent_past_the_first_line_limit_counts_as_down(monkeypatch, t
     if fallback == "1":
         assert sent == [{"type": "frank_reply", "id": "r1", "text": CAIRN_ANSWER["text"]}]
         assert len(dot.prompts) == 1 and 0.3 <= took < 1.5
-        assert re.fullmatch(r"Frank r1 ask: bridge silent; asking through Cairn instead, which keeps the words \(9\.\d s left\)", lines[1])
+        assert re.fullmatch(r"Frank r1 ask: bridge %s silent; asking through Cairn instead, which keeps the words \(9\.\d s left\)"
+                            % fb.requests[0]["id"][:8], lines[1])
         assert re.fullmatch(r"Frank r1 ask: answered in 0\.\d s \(cairn after bridge silent\); reply kind answer, accepted", lines[-1])
     else:
         assert sent == [{"type": "frank_reply", "id": "r1", "error": "Frank could not be reached."}]
@@ -1631,7 +1634,7 @@ def test_a_line_may_be_8192_bytes_with_its_newline(monkeypatch, tmp_path, capsys
         assert sent == [{"type": "frank_reply", "id": "r1", "text": BRIDGE_ANSWER}] and dot.prompts == []
     else:
         assert sent == [{"type": "frank_reply", "id": "r1", "text": CAIRN_ANSWER["text"]}]
-        assert "bridge protocol error; asking through Cairn" in capsys.readouterr().err
+        assert re.search(r"bridge [0-9a-f]{8} protocol error; asking through Cairn", capsys.readouterr().err)
 
 
 class GoneClient(FakeClient):
@@ -1884,9 +1887,14 @@ def test_end_to_end_through_the_real_bridge_then_cairn(monkeypatch, tmp_path, ca
         assert m, lines[rid]
         ids.append(m.group(1))
     for rid, why in (("b3", "refused no_subscription"), ("b4", "not reachable")):
-        assert re.fullmatch(r"Frank %s ask: bridge %s; asking through Cairn instead, which keeps the words "
-                            r"\(\d+\.\d s left\)" % (rid, why), lines[rid][1]), lines[rid]
+        m = re.fullmatch(r"Frank %s ask: bridge (?:([0-9a-f]{8}) )?%s; asking through Cairn instead, which keeps the words "
+                         r"\(\d+\.\d s left\)" % (rid, why), lines[rid][1])
+        assert m, lines[rid]
         assert "(cairn after bridge %s" % why in lines[rid][-1], lines[rid]
+        if rid == "b3":                                   # the bridge refused it under the same id
+            assert m.group(1) and "request %s refused: no_subscription" % m.group(1) in got["bridge log"]
+        else:                                             # it never reached the bridge: no id
+            assert m.group(1) is None
     assert all(i in got["bridge log"] for i in ids)      # the bridge logs the same short ids
     assert_private(err)
     assert_private(got["bridge log"])

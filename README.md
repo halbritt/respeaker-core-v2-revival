@@ -312,7 +312,9 @@ spoken.
   another user, a protocol error, no first line within 15 s, or a refusal before it accepted),
   the hub asks through Cairn with the time that is left, if the Dot is configured and
   `HUB_FRANK_FALLBACK=1` (the default). Each fallback is logged, because it puts the words into
-  Cairn.
+  Cairn: `bridge <id> refused busy; asking through Cairn instead, which keeps the words (… s left)`.
+  The `<id>` is there when the request reached the bridge, so that line and the bridge's own
+  line for the request can be joined; it is missing for `bridge not reachable`.
   `HUB_FRANK_FALLBACK=0` never falls back; it changes nothing while `HUB_FRANK_BRIDGE` is empty.
   Once the bridge has accepted, there is no second attempt.
 

@@ -25,8 +25,9 @@ client dials out; there is no inbound or public endpoint.
   and verification times. The callback URL and the secrets never reach a log line.
 - Log lines carry the first 8 characters of the hub's request id, the mode, the word count,
   the outcome and times.
-- The Cairn path in rsp-hub is the fallback when the bridge cannot take a request. That path
-  keeps the person's words as a shared Cairn note, and the hub logs each fallback.
+- The Cairn path in rsp-hub is the fallback when the bridge cannot take a request (unless
+  `HUB_FRANK_FALLBACK=0`). That path keeps the person's words as a shared Cairn note, and the
+  hub logs each fallback.
 
 ## What ChatGPT sees
 
@@ -91,8 +92,8 @@ client dials out; there is no inbound or public endpoint.
   once a callback returned 2xx.
 - The first line comes within 12 s of the request line in every case; the bridge stops trying
   the callbacks after 11 s (or after `ttl_s`, when that is shorter) and refuses with
-  `callback_failed`. The hub closes the connection and falls back if nothing has come after
-  15 s, and the bridge then cancels the request as below.
+  `callback_failed`. The hub closes the connection and counts the bridge as down if nothing has
+  come after 15 s, and the bridge then cancels the request as below.
 - After `accepted`, exactly one of `{"type":"answer","id":…,"text":…}`, `{"type":"none","id":…}`
   (Frank answered with empty text) or `{"type":"expired","id":…}` (`ttl_s` passed), then close.
 - The hub closing the connection cancels the request: the bridge forgets it at once and a later
@@ -167,9 +168,10 @@ stdio child ends the tunnel, so a bridge that refuses to start shows in the serv
 ## Turning it off
 
 - **For the hub:** empty `HUB_FRANK_BRIDGE` in the hub's settings and restart rsp-hub. Requests
-  then take the Cairn path, or none when `HUB_FRANK_FALLBACK=0`.
+  then take the Cairn path, as before (none when `HUB_DOT=0`).
 - **The bridge:** stop and disable the tunnel profile's service. The hub's status check then
-  logs `Frank bridge: not reachable` and falls back.
+  logs `Frank bridge: not reachable`, and requests fall back to Cairn unless
+  `HUB_FRANK_FALLBACK=0`.
 - **The subscription:** ask Frank to stop the voice.requested subscription, or delete
   `subscriptions.json` while the bridge is stopped.
 

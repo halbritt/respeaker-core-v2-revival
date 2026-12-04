@@ -586,6 +586,7 @@ class FrankBridge:
             reader, writer = await self.connect()
             opened.append(writer)
             await self.send(writer, {"type": "request", "id": rid, "mode": mode, "text": text, "ttl_s": ttl_s})
+            trace.bridge_saw = True
             return reader, await self.receive(reader, rid)
 
         try:
@@ -728,6 +729,7 @@ class FrankTrace:
         # With a bridge configured: cairn after bridge <why> | bridge | bridge <why>, no fallback
         # (or no Cairn Dot). None without a bridge, where every request goes through Cairn.
         self.path = self.bridge_id = self.accepted = self.end = None
+        self.bridge_saw = False             # the request line reached the bridge, which logs it by id
 
     @property
     def cairn(self):
@@ -890,7 +892,9 @@ class Hub:
                     raise asyncio.TimeoutError from None
                 trace.path = "cairn after bridge " + e.why
                 # Cairn keeps the words as a shared note: the log shows every time it happens.
-                trace.log("bridge %s; asking through Cairn instead, which keeps the words (%.1f s left)" % (e.why, left))
+                # With the bridge's short id when it saw the request, so its own line for it joins this one.
+                seen = " " + trace.bridge_id[:8] if trace.bridge_saw else ""
+                trace.log("bridge%s %s; asking through Cairn instead, which keeps the words (%.1f s left)" % (seen, e.why, left))
         left = deadline - time.monotonic()
         if left <= 0:
             raise asyncio.TimeoutError
