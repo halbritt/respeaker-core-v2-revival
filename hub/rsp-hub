@@ -22,7 +22,7 @@ and the tips that are spoken. Settings come from the environment (see rsp-hub.en
   rsp-hub                 # the service
   rsp-hub --show          # gather once and print what a session would be given
 """
-import argparse, asyncio, contextvars, datetime, hmac, json, math, os, re, stat, sys, time, urllib.error, urllib.request, uuid
+import argparse, asyncio, contextvars, datetime, hmac, json, math, os, re, socket, stat, struct, sys, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
 def env(name, default, cast=str):
@@ -478,16 +478,16 @@ def configured_wake(dot):
 # back from one tool call; nothing about a request outlives it. The hub talks to it over a Unix
 # socket: one JSON object per line, one request per connection; closing the connection cancels
 # the request. Only the id, the mode and the words go to it, never frank_prompt.
-BRIDGE_LINE_MAX = 8 * 1024
+BRIDGE_LINE_MAX = 8 * 1024          # bytes in one line, its newline included
 BRIDGE_REASONS = ("no_subscription", "callback_failed", "busy", "bad_request")
 BRIDGE_TTL = (5, 120)               # the ttl_s the bridge takes
 BRIDGE_CHECK = 60.0                 # how often to ask the bridge for its status (seconds)
 BRIDGE_STATUS_WAIT = 5.0            # how long one status question may take
 BRIDGE_ENDS = {"expired": "expired at the bridge", "lost connection": "lost connection after accepted",
                "protocol error": "protocol error after accepted", "the board had gone": "the board had gone"}
-# How long the bridge may take to send its first line (accepted or refused) after the request:
-# one callback POST with a 5 s timeout and one retry fits. A silent bridge is a failure before
-# accepted. When less of the deadline is left, the deadline applies instead.
+# How long the bridge may take, from before the hub connects, to send its first line (accepted
+# or refused): one callback POST with a 5 s timeout and one retry fits. A silent or frozen bridge
+# is a failure before accepted. When less of the deadline is left, the deadline applies instead.
 BRIDGE_FIRST_LINE = 15.0
 
 class BridgeError(Exception):
@@ -518,6 +518,11 @@ def aware_time(value):
     except (ValueError, OverflowError):
         return None
 
+def peer_uid(sock):
+    """The user id of the process at the other end of a Unix socket (SO_PEERCRED)."""
+    creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+    return struct.unpack("iII", creds)[1]
+
 class FrankBridge:
     """The hub's side of the bridge's socket."""
 
@@ -525,10 +530,20 @@ class FrankBridge:
         self.path = path
 
     async def connect(self):
+        """A connection to the bridge, kept only when the process at the other end runs as this
+        user: the bridge checks the hub the same way. Anything else is "not reachable"."""
         try:
-            return await asyncio.open_unix_connection(self.path, limit=BRIDGE_LINE_MAX + 1)
+            reader, writer = await asyncio.open_unix_connection(self.path, limit=BRIDGE_LINE_MAX)
         except (OSError, ValueError):
             raise BridgeDown("not reachable") from None
+        try:
+            ours = peer_uid(writer.get_extra_info("socket")) == os.getuid()
+        except (OSError, AttributeError, TypeError, struct.error):
+            ours = False
+        if not ours:
+            writer.transport.abort()
+            raise BridgeDown("not reachable")
+        return reader, writer
 
     @staticmethod
     async def send(writer, msg):
@@ -543,7 +558,9 @@ class FrankBridge:
         """The next line: an object with a string type and, when `rid` is given, that id. A line
         that is longer than BRIDGE_LINE_MAX, cut short or not that is a protocol error."""
         try:
-            raw = await reader.readuntil(b"\n")
+            raw = await reader.readuntil(b"\n")          # the reader's limit lets one byte more through
+            if len(raw) > BRIDGE_LINE_MAX:
+                raise ValueError("line too long")
         except asyncio.IncompleteReadError as e:
             raise BridgeDown("protocol error" if e.partial else "closed") from None
         except OSError:
@@ -563,11 +580,17 @@ class FrankBridge:
         "none"}. Before "accepted": BridgeDown. After it: TimeoutError when the bridge says the
         request expired, BridgeLost when the answer does not come back. The connection is closed
         on every way out, cancellation included, so the bridge forgets the request."""
-        reader, writer = await self.connect()
-        try:
+        opened = []
+
+        async def first_line():
+            reader, writer = await self.connect()
+            opened.append(writer)
             await self.send(writer, {"type": "request", "id": rid, "mode": mode, "text": text, "ttl_s": ttl_s})
+            return reader, await self.receive(reader, rid)
+
+        try:
             try:
-                first = await asyncio.wait_for(self.receive(reader, rid), BRIDGE_FIRST_LINE)
+                reader, first = await asyncio.wait_for(first_line(), BRIDGE_FIRST_LINE)
             except asyncio.TimeoutError:
                 # Closing cancels it at the bridge; if its callback did reach the Dot, the Dot may
                 # also get the Cairn request: the bridge refuses the late answer, Cairn's is spoken.
@@ -589,7 +612,8 @@ class FrankBridge:
             trace.end = last["type"] if last["type"] in ("expired", "lost connection") else "protocol error"
             raise asyncio.TimeoutError if trace.end == "expired" else BridgeLost(trace.end)
         finally:
-            writer.transport.abort()
+            for writer in opened:
+                writer.transport.abort()
 
     async def status(self):
         """(subscribed, expires or None) from the bridge; BridgeDown when it cannot say."""
@@ -860,10 +884,13 @@ class Hub:
                 if self.dot is None or not FRANK_FALLBACK:
                     trace.path = "bridge %s, %s" % (e.why, "no Cairn Dot" if self.dot is None else "no fallback")
                     raise
+                left = deadline - time.monotonic()
+                if left <= 0:                   # nothing goes to Cairn, and the log does not say it did
+                    trace.path = "bridge %s, no time left" % e.why
+                    raise asyncio.TimeoutError from None
                 trace.path = "cairn after bridge " + e.why
                 # Cairn keeps the words as a shared note: the log shows every time it happens.
-                trace.log("bridge %s; asking through Cairn instead, which keeps the words (%.1f s left)" % (
-                    e.why, max(0.0, deadline - time.monotonic())))
+                trace.log("bridge %s; asking through Cairn instead, which keeps the words (%.1f s left)" % (e.why, left))
         left = deadline - time.monotonic()
         if left <= 0:
             raise asyncio.TimeoutError
