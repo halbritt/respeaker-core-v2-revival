@@ -710,6 +710,19 @@ def frank_answer(result):
     """The spoken answer from Frank's completion, or None."""
     return judge_reply(result)[0]
 
+# What the board is sent when "ask Frank" gets no answer: one of these fixed sentences, which the
+# assistant may say. Never an exception's text; the hub log keeps the reason.
+FRANK_NOT_CONNECTED = "Frank is not connected to the hub"       # tools/bin/rsp-frank-trial knows it
+FRANK_NO_WORDS = "There was nothing to pass on to Frank."
+FRANK_NOTHING_TO_SAY = "Frank had nothing to say about that."
+FRANK_LATE = "Frank did not answer in time."
+FRANK_LATE_ASLEEP = "Frank did not answer in time; Frank is not being woken right now."
+FRANK_UNREACHABLE = "Frank could not be reached."
+FRANK_ERRORS = (FRANK_NOT_CONNECTED, FRANK_NO_WORDS, FRANK_NOTHING_TO_SAY, FRANK_LATE, FRANK_LATE_ASLEEP, FRANK_UNREACHABLE)
+
+class FrankNotSent(Exception):
+    """Nothing was sent to Frank; the argument is the board's sentence, one of FRANK_ERRORS."""
+
 # The trace of the direct request being made in this task; CairnDot.request fills it in. A
 # context variable, so stand-in Dots (tests, tools) keep the plain request(prompt, expires_at).
 FRANK_TRACE = contextvars.ContextVar("frank_trace", default=None)
@@ -1006,10 +1019,10 @@ class Hub:
         try:
             if not self.frank_on():
                 trace.log("not sent (no Dot configured)")
-                raise LookupError("Frank is not connected to the hub")
+                raise FrankNotSent(FRANK_NOT_CONNECTED)
             if not text:
                 trace.log("not sent (nothing to pass on)")
-                raise ValueError("nothing to pass on")
+                raise FrankNotSent(FRANK_NO_WORDS)
             trace.log("%d words" % len(text.split()))
             bound = FRANK_TRACE.set(trace)      # unbound in finally, on every path, the bridge's too
             trace.sent = True
@@ -1022,22 +1035,26 @@ class Hub:
             if answer:
                 reply["text"] = answer
             else:
-                reply["error"] = "Frank had nothing to say about that."
+                reply["error"] = FRANK_NOTHING_TO_SAY
         except asyncio.TimeoutError:
             # The request went out anyway: a Dot in an open chat answers without being woken.
             asleep = trace.cairn and self.wake_status() == "none"
             trace.log("did not answer within %.0f s, %s%s" % (FRANK_TTL, trace.reached(in_time=True),
                                                              "; no active wake subscription" if asleep else ""))
-            if asleep:
-                reply["error"] = "Frank did not answer in time; Frank is not being woken right now."
-            else:
-                reply["error"] = "Frank did not answer in time."
+            reply["error"] = FRANK_LATE_ASLEEP if asleep else FRANK_LATE
+        except FrankNotSent as e:
+            reply["error"] = e.args[0]
         except Exception as e:
+            # Only the exception's type goes to the log, and only a fixed sentence to the board.
             if trace.not_json:
                 trace.log("answered in %.1f s%s; reply refused: not JSON" % (trace.since(), trace.stages()))
-            elif trace.sent:
-                trace.log("request failed (%s), %s" % (type(e).__name__, trace.reached()))
-            reply["error"] = str(e) if isinstance(e, (LookupError, ValueError)) else "Frank could not be reached."
+                reply["error"] = FRANK_NOTHING_TO_SAY        # as for every other reply the hub refuses
+            else:
+                if trace.sent:
+                    trace.log("request failed (%s), %s" % (type(e).__name__, trace.reached()))
+                else:
+                    trace.log("not sent (%s)" % type(e).__name__)
+                reply["error"] = FRANK_UNREACHABLE
         finally:
             if bound is not None:
                 FRANK_TRACE.reset(bound)

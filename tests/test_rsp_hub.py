@@ -756,6 +756,9 @@ def answer(data=None, status=None):
     sys.exit(1 if status else 0)
 
 time.sleep(plan.get("slow", {}).get(step, 0))
+if step in plan.get("raw", {}):                            # exactly these bytes, whatever they are
+    sys.stdout.buffer.write(plan["raw"][step].replace("@TARGET@", plan["target"]).encode("latin-1"))
+    sys.exit(0)
 if step in plan.get("fail", {}):
     answer(status=plan["fail"][step])
 event = {"event_id": plan["event"]}
@@ -830,7 +833,7 @@ def times_add_up(m):
     (json.dumps({"kind": "nudge", "text": REPLY, "topics": ["ride"]}),
      "reply kind nudge, accepted (not the answer format)", {"text": REPLY}),
     (json.dumps({"kind": "none", "text": REPLY}), "reply kind none", NOTHING),
-    ("Not JSON: " + REPLY, "reply refused: not JSON", {"error": "Expecting value: line 1 column 1 (char 0)"}),
+    ("Not JSON: " + REPLY, "reply refused: not JSON", NOTHING),        # not the parser's message
     (json.dumps([REPLY]), "reply refused: not an object", NOTHING),
     ("null", "reply refused: not an object", NOTHING),
     (json.dumps({"kind": "canary kind", "text": REPLY}), "reply refused: unknown kind", NOTHING),
@@ -859,7 +862,7 @@ def test_frank_result_line_tells_each_reply_apart(monkeypatch, tmp_path, capsys,
      r"finished in %s s %s; delivery handled without a result" % (TOTAL, STAGES), NOTHING),
     ({"writer": "agent/someone-else"},
      r"request failed \(ValueError\), handled but the result could not be read %s" % STAGES,
-     {"error": "unrelated result"}),
+     {"error": "Frank could not be reached."}),
 ])
 def test_frank_delivery_without_a_usable_result(monkeypatch, tmp_path, capsys, plan, line, sent):
     H, hub = real_dot(monkeypatch, tmp_path, plan)
@@ -909,7 +912,107 @@ def test_frank_not_sent_and_board_gone(monkeypatch, tmp_path, capsys):
     peer = FakeClient()
     asyncio.run(hub.ask_frank(peer, {"type": "frank", "id": "ab12cd34ef", "mode": "ask", "text": " "}))
     assert capsys.readouterr().err.splitlines() == ["Frank ab12cd34 ask: not sent (nothing to pass on)"]
-    assert peer.sent == [{"type": "frank_reply", "id": "ab12cd34ef", "error": "nothing to pass on"}]
+    assert peer.sent == [{"type": "frank_reply", "id": "ab12cd34ef", "error": "There was nothing to pass on to Frank."}]
+
+
+# ---- whatever goes wrong, the board gets a fixed sentence and the log the reason -------------
+def envelope(data):
+    return json.dumps({"ok": True, "data": data})
+
+
+RESULT = {"record_id": "result-record", "versions": [{"version": 1, "payload_available": True, "observed_writer": "@TARGET@"}]}
+BROKEN_CAIRN = [
+    ("not JSON", "remember", "Traceback (most recent call last): canary", "JSONDecodeError", "not published"),
+    ("not UTF-8", "remember", "\x80canary", "UnicodeDecodeError", "not published"),
+    ("a list", "remember", "[]", "TypeError", "not published"),
+    ("no ok", "remember", '{"status": "canary"}', "KeyError", "not published"),
+    ("no data", "remember", '{"ok": true}', "KeyError", "not published"),
+    ("no event id", "publish", envelope({"canary": 1}), "KeyError", "not published"),
+    ("no delivery", "event-status", envelope({"event": {"event_id": EVENT}, "deliveries": []}), "ValueError",
+     "published but not handled"),
+    ("unrelated delivery", "event-status", envelope({"event": {"event_id": EVENT}, "deliveries": [
+        {"event": {"event_id": EVENT}, "consumer": "agent/canary", "state": "handled"}]}), "ValueError",
+     "published but not handled"),
+    ("no version", "history", envelope({"record_id": "result-record", "versions": []}), "ValueError",
+     "handled but the result could not be read"),
+    ("no body", "history", envelope(RESULT), "KeyError", "handled but the result could not be read"),
+    ("body not text", "history", envelope({**RESULT, "versions": [{**RESULT["versions"][0], "body": 7}]}), "TypeError",
+     "handled but the result could not be read"),
+]
+
+
+@pytest.mark.parametrize("case,step,raw,error,reached", BROKEN_CAIRN, ids=[c[0] for c in BROKEN_CAIRN])
+def test_a_broken_cairn_answer_is_a_fixed_sentence(monkeypatch, tmp_path, capsys, case, step, raw, error, reached):
+    """The real CairnDot over a cairn CLI that prints something unusable at one step: the board
+    gets "Frank could not be reached.", never the exception's text; the log gets its type and how
+    far the request got, and nothing of what cairn printed."""
+    H, hub = real_dot(monkeypatch, tmp_path, {"raw": {step: raw}})
+    lid, lines, board = ask(hub, capsys)                  # (ask() also checks that "canary" is not logged)
+    assert board == [{"type": "frank_reply", "id": board[0]["id"], "error": H.FRANK_UNREACHABLE}]
+    assert lines[-1].startswith("Frank %s ask: request failed (%s), %s" % (lid, error, reached)), lines
+
+
+ODD = [ValueError("canary"), LookupError("canary"), KeyError("canary"), IndexError("canary"),
+       json.JSONDecodeError("canary", "canary", 0), UnicodeDecodeError("utf-8", b"\x80", 0, 1, "canary"),
+       OSError("canary"), FileNotFoundError(2, "canary", "cairn"), RuntimeError("canary"), TypeError("canary"),
+       AttributeError("canary"), RecursionError("canary"), ZeroDivisionError("canary"), Exception("canary")]
+
+
+@pytest.mark.parametrize("path", ["cairn", "bridge", "cairn after bridge"])
+@pytest.mark.parametrize("error", ODD, ids=[type(e).__name__ for e in ODD])
+def test_any_exception_on_either_path_is_a_fixed_sentence(monkeypatch, tmp_path, capsys, bridge_path, path, error):
+    """Whatever the Dot or the bridge raises, the board gets "Frank could not be reached." and the
+    log the exception's type, never its text."""
+    class RaisingDot:
+        async def request(self, prompt, expires_at):
+            raise error
+
+    async def raising_request(*args):
+        raise error
+
+    if path == "cairn":
+        H = load_hub(monkeypatch, tmp_path)
+        hub = H.Hub(ha=None, agents=[], tips=lambda f: [], dot=RaisingDot())
+    else:
+        H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, dot=RaisingDot() if path != "bridge" else None)
+        if path == "bridge":
+            monkeypatch.setattr(hub.bridge, "request", raising_request)
+
+    async def main():
+        fb = await FakeBridge(bridge_path, [refused("busy"), "close"]).start() if path == "cairn after bridge" else None
+        sent = await bridge_ask(hub)
+        if fb:
+            await fb.stop()
+        return sent
+
+    sent = asyncio.run(main())
+    assert sent == [{"type": "frank_reply", "id": "r1", "error": H.FRANK_UNREACHABLE}]
+    err = capsys.readouterr().err
+    assert re.fullmatch(r"Frank r1 ask: request failed \(%s\), .*" % type(error).__name__, frank_lines(err)[-1])
+    assert "canary" not in err
+    assert_private(err)
+
+
+def test_a_failure_before_sending_is_a_fixed_sentence(monkeypatch, tmp_path, capsys):
+    H = load_hub(monkeypatch, tmp_path)
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [], dot=FrankDot(CAIRN_ANSWER))
+
+    def broken():
+        raise RuntimeError("canary")
+
+    monkeypatch.setattr(hub, "frank_on", broken)
+    assert asyncio.run(bridge_ask(hub)) == [{"type": "frank_reply", "id": "r1", "error": H.FRANK_UNREACHABLE}]
+    assert capsys.readouterr().err.splitlines() == ["Frank r1 ask: not sent (RuntimeError)"]
+
+
+def test_the_boards_sentences_are_a_fixed_set(monkeypatch, tmp_path):
+    """Each is a plain sentence the assistant can say; the trial tool knows the "not connected" one."""
+    H = load_hub(monkeypatch, tmp_path)
+    assert len(set(H.FRANK_ERRORS)) == 6
+    for sentence in H.FRANK_ERRORS:
+        assert sentence.startswith(("Frank ", "There ")) and sentence.isprintable() and len(sentence) < 80, sentence
+    trial = (HUB.parents[1] / "tools" / "bin" / "rsp-frank-trial").read_text()
+    assert 'NO_FRANK = "%s"' % H.FRANK_NOT_CONNECTED in trial
 
 
 def test_the_board_spoke_line_belongs_to_one_reply_and_one_board(monkeypatch, tmp_path, capsys):
