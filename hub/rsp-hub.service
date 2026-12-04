@@ -1,0 +1,12 @@
+[Unit]
+Description=rsp-hub: enrichment for the ReSpeaker voice assistant (location, forecast, agenda, suggestions)
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/rsp-hub/env
+ExecStart=/usr/bin/python3 -u %h/.local/bin/rsp-hub
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

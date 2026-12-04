@@ -26,6 +26,7 @@ Status: works on one board. Not yet rebuilt from scratch end to end; see "Known 
 | Path | Contents |
 |---|---|
 | `board/` | Runtime: `rsp-stt.py`, its settings and unit, the ODAS config, `rsp-aec.cc` (echo canceller), `rsp-record`, `rsp-replay`, `rsp-listen`, `rsp-leds`, `rsp-assistant` (voice assistant) |
+| `hub/` | `rsp-hub`: enrichment for the voice assistant (location, forecast, agenda, suggestions), runs on the workstation |
 | `newos/port/` | Board device tree, kernel patches (`0001` AC108 driver port, `0002` output gain control for the SoC codec), reference sources |
 | `newos/mk-sd-image.sh` | Assembles the SD image from an Armbian rootfs plus our kernel, dtb and services |
 | `newos/overlay/`, `newos/debug-initrd/` | Boot safety net and bring-up tools |
@@ -229,6 +230,37 @@ fastest, Gemini and Grok slowest). The first version woke on the final transcrip
 silence, then Whisper's 0.6 s) and connected on waking: about 4 s from the end of "computer,
 ..." to the first sound. The journal now logs each reply's wait (`reply N: first sound ...
 after the person stopped`).
+
+### Enrichment: rsp-hub
+
+`rsp-hub` runs on the workstation and feeds what the person's own agents know into the
+conversation. Gemini stays the only voice. The agents read Home Assistant through its MCP server:
+where the person is (a person entity and its zone), the forecast at home, and the calendars in
+`HUB_CALENDARS`. A local model (the llama server) reads those facts and writes a few practical
+suggestions, each with the topic words that make it worth saying. Calendars and that model stay
+on the workstation. What reaches Google is the background text and the suggestions that are
+spoken.
+
+- **Background (prefetch).** Every session starts with the current facts, sent with the time of
+  day as context that gets no reply of its own. "How's the weather tomorrow" is then answered for
+  where the person is, without asking.
+- **Suggestions (nudges).** `rsp-assistant` sends the hub what Gemini hears and says. When at
+  least two of a suggestion's topics come up, the hub offers it. `rsp-assistant` says it once
+  the board is quiet: no reply playing or due, nobody talking, no hand-off pending. At most one
+  suggestion per turn and two per conversation; one not said within 25 s is dropped. It goes in
+  as a labelled note, which Gemini speaks in its own words. A silent note does not make Gemini
+  volunteer anything (tested 2026-12-04).
+- **Connection.** The board connects to `ASSIST_HUB` (a WebSocket) with `ASSIST_HUB_TOKEN`, both
+  in `/etc/default/rsp-assistant.local`. Without the hub the conversation works as before.
+
+```
+rsp-hub --show                          # gather once; print the background and the suggestions
+systemctl --user status rsp-hub         # the service (hub/rsp-hub.service, settings ~/.config/rsp-hub/env)
+journalctl --user -u rsp-hub -f         # facts, suggestions, nudges and what became of them
+```
+
+Measured 2026-12-04: one gather (location, forecast, 36 h of two calendars, suggestions from
+the local model) takes 2.7 s and is repeated every 5 minutes, so sessions never wait for it.
 
 ### LED ring
 

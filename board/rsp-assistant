@@ -57,6 +57,9 @@ MAX_SESSION = env("ASSIST_MAX_SESSION", 600.0, float)
 BARGE = env("ASSIST_BARGE", "person")          # while the board speaks: person / 1 (always) / 0 (never)
 BARGE_BACK = env("ASSIST_BARGE_BACK_MS", 800, int) / 1000.0   # sound sent from before rsp-stt heard them
 TAIL = env("ASSIST_TAIL_MS", 400, int) / 1000.0  # the microphone stays silent this long after the board stops
+HUB = env("ASSIST_HUB", "")                    # ws://host:8913 of rsp-hub (enrichment); empty = none
+HUB_TOKEN = env("ASSIST_HUB_TOKEN", "")
+NUDGE_GAP = env("ASSIST_NUDGE_GAP_MS", 500, int) / 1000.0   # quiet after the board stops before a nudge
 WARM = env("ASSIST_WARM_S", 100.0, float)       # keep a session open and ready, renewed this often (0 = off); Google closes idle ones at 120 s
 SILENCE_MS = env("ASSIST_SILENCE_MS", 0, int)   # end-of-speech silence for Gemini's VAD (0 = its default)
 SEARCH = env("ASSIST_SEARCH", "1") == "1"
@@ -446,6 +449,63 @@ class Warm:
     def release(self):
         self.busy = False
 
+# ---- enrichment ---------------------------------------------------------------------------
+class HubLink:
+    """The connection to rsp-hub, which gathers what the person's own agents know (where they
+    are, the forecast, the agenda) and suggestions worth making. It sends background text for
+    each session (prefetch) and nudges: suggestions to say once the board is quiet. This side
+    reports what is heard and said. The conversation goes on without it when it is away."""
+
+    def __init__(self, url=None, token=None):
+        self.url, self.token = url or HUB, token if token is not None else HUB_TOKEN
+        self.prefetch = ""
+        self.ws = None
+        self.session = None
+
+    async def run(self):
+        import websockets
+        fails = 0
+        while True:
+            try:
+                async with websockets.connect(self.url, open_timeout=10, max_size=2**20) as ws:
+                    await ws.send(json.dumps({"type": "hello", "token": self.token, "client": "rsp-assistant"}))
+                    self.ws = ws
+                    if fails:
+                        log("hub: connected again")
+                    fails = 0
+                    async for raw in ws:
+                        m = json.loads(raw)
+                        if m.get("type") == "prefetch":
+                            self.prefetch = m.get("text", "")
+                        elif m.get("type") in ("nudge", "whisper"):
+                            if self.session is not None:
+                                self.session.offer(m)
+                            else:
+                                self.send({"type": "delivered", "id": m.get("id"), "channel": m.get("type"),
+                                           "outcome": "no conversation"})
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if fails == 0:
+                    log("hub: %s unreachable (%s); retrying" % (self.url, e))
+                fails += 1
+            finally:
+                self.ws = None
+            await asyncio.sleep(min(30, 2 * fails))
+
+    def send(self, msg):
+        """Fire and forget: the hub is advice, and never holds up the conversation."""
+        ws = self.ws
+        if ws is None:
+            return
+
+        async def go():
+            try:
+                await ws.send(json.dumps(msg))
+            except Exception:
+                pass
+        asyncio.get_running_loop().create_task(go())
+
 def ask(model_name, task, history):
     model = MODELS[model_name]
     if model.startswith("local:"):
@@ -510,10 +570,14 @@ TOOLS = [{"functionDeclarations": [
 ]}]
 
 class Session:
-    def __init__(self, first_text, heard_at=None, mic=None, warm=None):
+    def __init__(self, first_text, heard_at=None, mic=None, warm=None, hub=None):
         self.first_text = first_text
         self.heard_at = heard_at     # clock time the wake utterance ended, if rsp-stt said
-        self.mic, self.warm = mic, warm
+        self.mic, self.warm, self.hub = mic, warm, hub
+        self.ws = None
+        self.offers = []             # nudges from the hub: (expires at, message), said when quiet
+        self.awaiting = 0.0          # clock time a reply became due (person finished, text sent); 0 = none
+        self.talking = False         # Gemini hears the person speaking now
         self.player = None
         self.active = time.monotonic()
         self.started = time.monotonic()
@@ -568,10 +632,18 @@ class Session:
             now = datetime.datetime.now().astimezone()
             text = self.first_text or ("(The person said your name and nothing else; "
                                        "answer briefly, e.g. \"Yes?\")")
+            context = "(It is now %s.)" % now.strftime("%H:%M on %A %d %B %Y")
+            if self.hub is not None and self.hub.prefetch:
+                context += " " + self.hub.prefetch
             try:
-                await self.send(ws, {"clientContent": {"turns": [{"role": "user", "parts": [{"text":
-                    "(It is now %s.)" % now.strftime("%H:%M on %A %d %B %Y")}]}], "turnComplete": False}})
+                await self.send(ws, {"clientContent": {"turns": [{"role": "user", "parts": [{"text": context}]}],
+                                                       "turnComplete": False}})
                 await self.send(ws, {"realtimeInput": {"text": text}})
+                self.awaiting = time.monotonic()
+                if self.hub is not None:
+                    self.hub.send({"type": "session", "state": "open", "id": id(self)})
+                    if self.first_text:
+                        self.hub.send({"type": "heard", "text": self.first_text})
                 return ws, how
             except websockets.ConnectionClosed as e:
                 log("session: the %s session had closed (%s); opening another" % (how, e))
@@ -580,6 +652,7 @@ class Session:
 
     async def talk(self, t0):
         ws, how = await self.opening()
+        self.ws = ws
         self.sent_at = time.time()
         try:
             log("session: open in %.2f s (%s), default model %s" % (time.monotonic() - t0, how, default_model()))
@@ -590,7 +663,40 @@ class Session:
             for t in tasks + list(self.pending.values()):
                 t.cancel()
         finally:
+            if self.hub is not None:
+                self.hub.send({"type": "session", "state": "closed", "id": id(self)})
             await close_quietly(ws)
+
+    def offer(self, m):
+        """A nudge or whisper from the hub. A whisper goes in at once, silently; a nudge waits
+        for a quiet moment and is dropped when it is older than the hub allowed."""
+        if m.get("type") == "whisper" and self.ws is not None:
+            asyncio.get_running_loop().create_task(self.send(self.ws, {"clientContent": {
+                "turns": [{"role": "user", "parts": [{"text": m.get("text", "")}]}], "turnComplete": False}}))
+            self.hub.send({"type": "delivered", "id": m.get("id"), "channel": "whisper"})
+            return
+        self.offers.append((time.monotonic() + float(m.get("expires_in", 20)), m))
+
+    def quiet(self):
+        """Nothing is being said or awaited: the moment for a nudge."""
+        due = self.awaiting and time.monotonic() - self.awaiting < 8.0     # Gemini may let a noise pass
+        return not (self.player.playing() or due or self.talking or self.pending or self.barge
+                    or self.ending) and time.monotonic() - self.active >= NUDGE_GAP
+
+    async def nudge(self):
+        now = time.monotonic()
+        while self.offers and self.offers[0][0] < now:
+            _, m = self.offers.pop(0)
+            log("hub: nudge %s expired before a quiet moment" % m.get("id"))
+            self.hub.send({"type": "delivered", "id": m.get("id"), "channel": "nudge", "outcome": "expired"})
+        if not self.offers or not self.quiet() or self.ws is None:
+            return
+        _, m = self.offers.pop(0)
+        await self.send(self.ws, {"realtimeInput": {"text": m.get("text", "")}})
+        self.awaiting = time.monotonic()
+        self.touch()
+        log("hub: nudge %s from %s: %s" % (m.get("id"), m.get("from", "?"), m.get("text", "")))
+        self.hub.send({"type": "delivered", "id": m.get("id"), "channel": "nudge"})
 
     def on_event(self, kind, d):
         """rsp-stt's speech_start / speech_end, while this session runs."""
@@ -629,6 +735,8 @@ class Session:
             elif self.barge and self.barge_end is not None and now - self.barge_end > 1.5:
                 log("session: Gemini did not hear a person over the board; microphone silent again")
                 self.barge = False
+            if self.offers:
+                await self.nudge()
             if self.player.playing() or self.pending:
                 self.touch()
                 continue
@@ -719,6 +827,8 @@ class Session:
                             self.touch()
                     if "inputTranscription" in content:
                         self.heard.append(content["inputTranscription"].get("text", ""))
+                        if self.hub is not None:
+                            self.hub.send({"type": "heard", "text": content["inputTranscription"].get("text", "")})
                         self.touch()
                     if "outputTranscription" in content and not after_goodbye:
                         if self.heard:
@@ -728,14 +838,20 @@ class Session:
                         self.player.stop()
                         log("session: interrupted")
                     if content.get("turnComplete"):
+                        self.awaiting = 0.0
+                        if self.hub is not None and self.said:
+                            self.hub.send({"type": "said", "text": "".join(self.said).strip()})
                         self.flush()
                         self.turn += 1
                 if "voiceActivity" in event:
                     self.touch()
                     kind = event["voiceActivity"].get("type")
-                    if kind == "ACTIVITY_START" and (self.barge or BARGE == "1"):
-                        self.stop_reply("the person is talking")
+                    if kind == "ACTIVITY_START":
+                        self.talking = True
+                        if self.barge or BARGE == "1":
+                            self.stop_reply("the person is talking")
                     elif kind == "ACTIVITY_END":
+                        self.talking, self.awaiting = False, time.monotonic()
                         self.gemini_end = time.time()
                 if "toolCall" in event:
                     for call in event["toolCall"].get("functionCalls", []):
@@ -801,7 +917,7 @@ class Session:
             self.pending.pop(cid, None)
             self.touch()
 
-async def converse(text, heard=None, mic=None, warm=None, current=None):
+async def converse(text, heard=None, mic=None, warm=None, current=None, hub=None):
     """One conversation. heard: the rsp-stt event that woke it, if any."""
     heard = heard or {}
     how = ""
@@ -809,9 +925,11 @@ async def converse(text, heard=None, mic=None, warm=None, current=None):
         how = " (%s transcript, %.2f s after the person stopped)" % (
             "early" if heard.get("event") == "utterance_early" else "final", time.time() - heard["end_at"])
     log("session: start%s%s" % (how, ": " + text if text else ""))
-    session = Session(text, heard.get("end_at"), mic, warm)
+    session = Session(text, heard.get("end_at"), mic, warm, hub)
     if current is not None:
         current[0] = session
+    if hub is not None:
+        hub.session = session
     try:
         await session.run()
     except Exception as e:
@@ -819,6 +937,8 @@ async def converse(text, heard=None, mic=None, warm=None, current=None):
     finally:
         if current is not None:
             current[0] = None
+        if hub is not None:
+            hub.session = None
     log("session: closed")
 
 WAKE_EVENTS = ("utterance", "utterance_early")
@@ -835,6 +955,9 @@ async def serve():
     current = [None]                    # the conversation running now
     mic = Mic(TAP)
     warm = Warm() if WARM > 0 else None
+    hub = HubLink() if HUB else None
+    if hub is not None:
+        asyncio.create_task(hub.run())
     if warm is not None:
         asyncio.create_task(warm.keep())
 
@@ -855,7 +978,7 @@ async def serve():
         text, d = await wakes.get()
         if d.get("end_at") is not None and d["end_at"] <= last_end:
             continue                    # said during the last conversation (its final transcript)
-        await converse(text, d, mic, warm, current)
+        await converse(text, d, mic, warm, current, hub)
         last_end = time.time()
         while not wakes.empty():        # what was said to it during the session was heard live
             wakes.get_nowait()

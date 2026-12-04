@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""rsp-hub - enrichment for the ReSpeaker voice assistant: agents that know about the person
+feed what they know into a live Gemini conversation, which only the voice speaks in.
+
+  rsp-assistant (board) --transcript--> rsp-hub --facts and tips--> rsp-assistant --> Gemini Live
+
+The agents (v0):
+  personal   where the person is (a Home Assistant person entity and its zone)
+  weather    the forecast where they are (a Home Assistant weather entity)
+  agenda     what is coming up in the next HUB_AGENDA_HOURS (Home Assistant calendars)
+  tips       a local model (the llama server) reads the three and writes at most a few
+             practical suggestions, each with the topics that make it worth saying
+
+Channels into the conversation (rsp-assistant delivers them; see its docstring):
+  prefetch   the facts, given to every session as it starts: they cost no time
+  nudge      a tip whose topic came up in what the person said, spoken when the board is
+             quiet; at most one per turn and HUB_MAX_NUDGES per session
+
+Calendars and the tips model stay on this machine; what reaches Google is the prefetch text
+and the tips that are spoken. Settings come from the environment (see rsp-hub.env).
+
+  rsp-hub                 # the service
+  rsp-hub --show          # gather once and print what a session would be given
+"""
+import argparse, asyncio, datetime, hmac, json, os, re, sys, time, urllib.error, urllib.request
+from pathlib import Path
+
+def env(name, default, cast=str):
+    v = os.environ.get(name, "")
+    return cast(v) if v != "" else default
+
+LISTEN = env("HUB_LISTEN", "127.0.0.1:8913")
+TOKEN_FILE = os.path.expanduser(env("HUB_TOKEN_FILE", "~/.config/rsp-hub/token"))
+HA_URL_FILE = os.path.expanduser(env("HUB_HA_URL_FILE", "~/.config/agent-board/ha-mcp-url"))
+PERSON = env("HUB_PERSON", "")                    # person.<name>; empty = the first one found
+PLACES = dict(p.split("=", 1) for p in env("HUB_PLACES", "").split(";") if "=" in p)   # zone=spoken name
+WEATHER = env("HUB_WEATHER", "weather.forecast_home")
+CALENDARS = [c.strip() for c in env("HUB_CALENDARS", "").split(",") if c.strip()]
+AGENDA_HOURS = env("HUB_AGENDA_HOURS", 36.0, float)
+AGENDA_LOCATIONS = env("HUB_AGENDA_LOCATIONS", "0") == "1"   # addresses are left out unless 1
+REFRESH = env("HUB_REFRESH_S", 300.0, float)
+TIPS_URL = env("HUB_TIPS_URL", "http://127.0.0.1:8081/v1")
+TIPS_MODEL = env("HUB_TIPS_MODEL", "qwen3.8-27b")
+MAX_TIPS = env("HUB_MAX_TIPS", 3, int)
+MAX_NUDGES = env("HUB_MAX_NUDGES", 2, int)
+MIN_HITS = env("HUB_MIN_TOPIC_HITS", 2, int)       # topics of a tip that must come up before it is said
+NUDGE_TTL = env("HUB_NUDGE_TTL_S", 25.0, float)
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+# ---- Home Assistant, through its MCP server (the URL file is the credential) -------------
+class HomeAssistant:
+    def __init__(self, url_file, timeout=30):
+        self.url = Path(url_file).read_text().strip()
+        if not self.url.startswith(("http://", "https://")):
+            raise ValueError("bad Home Assistant MCP URL file")
+        self.timeout, self.session, self.n = timeout, None, 0
+
+    def request(self, method, params=None, notification=False):
+        self.n += 1
+        payload = {"jsonrpc": "2.0", "method": method}
+        if not notification:
+            payload["id"] = self.n
+        if params is not None:
+            payload["params"] = params
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if self.session:
+            headers["Mcp-Session-Id"] = self.session
+        req = urllib.request.Request(self.url, json.dumps(payload).encode(), headers)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                self.session = r.headers.get("Mcp-Session-Id", self.session)
+                raw = r.read(4_000_000).decode()
+        except urllib.error.HTTPError as e:
+            raise RuntimeError("Home Assistant MCP HTTP %d" % e.code) from None
+        if notification:
+            return None
+        msgs = [json.loads(l[5:].strip()) for l in raw.splitlines() if l.startswith("data:")] or [json.loads(raw)]
+        reply = [m for m in msgs if m.get("id") == self.n]
+        if len(reply) != 1 or "error" in reply[0]:
+            raise RuntimeError("Home Assistant MCP protocol error")
+        return reply[0]["result"]
+
+    def open(self):
+        self.session = None
+        self.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                    "clientInfo": {"name": "rsp-hub", "version": "0"}})
+        self.request("notifications/initialized", notification=True)
+
+    def call(self, name, arguments):
+        if self.session is None:
+            self.open()
+        try:
+            reply = self.request("tools/call", {"name": name, "arguments": arguments})
+        except (RuntimeError, urllib.error.URLError):
+            self.open()                         # the MCP session may have expired: once more
+            reply = self.request("tools/call", {"name": name, "arguments": arguments})
+        body = reply.get("structuredContent")
+        if body is None:
+            body = json.loads(next(p["text"] for p in reply["content"] if p["type"] == "text"))
+        if reply.get("isError") or body.get("success") is False:
+            raise RuntimeError("Home Assistant: %s failed" % name)
+        return body.get("data", body)
+
+# ---- the agents ---------------------------------------------------------------------------
+def spoken_time(dt):
+    return dt.strftime("%-I:%M %p").replace(":00 ", " ").lower()
+
+def day_name(d, today):
+    return {0: "today", 1: "tomorrow"}.get((d - today).days, d.strftime("%A"))
+
+class Personal:
+    name = "personal"
+
+    def gather(self, ha):
+        person = PERSON
+        if not person:
+            found = ha.call("ha_search", {"domain_filter": "person", "limit": 1, "result_fields": ["entity_id"]})
+            person = found["entities"][0]["entity_id"]
+        st = ha.call("ha_get_state", {"entity_id": person, "fields": ["state"]})
+        state = st.get("state") or st.get("states", {}).get(person, {}).get("state")
+        if state in (None, "unknown", "unavailable"):
+            return ["Where the person is is not known right now."]
+        if state == "not_home":
+            return ["The person is away from home; where exactly is not known."]
+        place = PLACES.get(state, state.replace("_", " "))
+        if state == "home":
+            return ["The person is at home%s." % (" in %s" % PLACES["home"] if "home" in PLACES else "")]
+        return ["The person is at %s." % place]
+
+class Weather:
+    name = "weather"
+
+    def gather(self, ha):
+        r = ha.call("ha_call_service", {"domain": "weather", "service": "get_forecasts", "entity_id": WEATHER,
+                                        "data": {"type": "daily"}, "return_response": True, "wait": False})
+        days = ((r.get("service_response") or {}).get(WEATHER) or {}).get("forecast") or []
+        unit = "°F"
+        try:
+            attrs = ha.call("ha_get_state", {"entity_id": WEATHER, "fields": ["attributes"],
+                                             "attribute_keys": ["temperature_unit"]})
+            unit = (attrs.get("attributes") or {}).get("temperature_unit") or unit
+        except Exception:
+            pass
+        out = []
+        today = datetime.datetime.now().astimezone().date()
+        for d in days[:3]:
+            when = datetime.datetime.fromisoformat(d["datetime"]).astimezone().date()
+            label = {0: "today", 1: "tomorrow"}.get((when - today).days, when.strftime("%A"))
+            line = "%s %s, high %s%s, low %s%s" % (label, d.get("condition", "?").replace("-", " "),
+                                                   round(d.get("temperature", 0)), unit, round(d.get("templow", 0)), unit)
+            if d.get("precipitation"):
+                line += ", %s precipitation" % d["precipitation"]
+            if d.get("wind_speed") and d["wind_speed"] >= 15:
+                line += ", windy (%d)" % round(d["wind_speed"])
+            out.append(line)
+        return ["Forecast at home: " + "; ".join(out) + "."] if out else []
+
+class Agenda:
+    name = "agenda"
+
+    def gather(self, ha):
+        now = datetime.datetime.now().astimezone()
+        end = now + datetime.timedelta(hours=AGENDA_HOURS)
+        items = []
+        for cal in CALENDARS:
+            try:
+                r = ha.call("ha_config_get_calendar_events", {"entity_id": cal, "start": now.isoformat(),
+                                                              "end": end.isoformat(), "max_results": 15})
+            except Exception as e:
+                log("agenda: %s: %s" % (cal, e))
+                continue
+            for ev in r.get("events", []):
+                s, e = ev.get("start", {}), ev.get("end", {})
+                if "dateTime" in s:
+                    t = datetime.datetime.fromisoformat(s["dateTime"]).astimezone()
+                    if t < now:
+                        until = datetime.datetime.fromisoformat(e["dateTime"]).astimezone() if "dateTime" in e else None
+                        if until is not None and until <= now:
+                            continue
+                        when = "now" + (" until %s" % spoken_time(until) if until else "")
+                    else:
+                        when = "%s at %s" % (day_name(t.date(), now.date()), spoken_time(t))
+                    key = t
+                else:
+                    d = datetime.date.fromisoformat(s.get("date", now.date().isoformat()))
+                    when = "%s, all day" % day_name(d, now.date())
+                    key = datetime.datetime.combine(d, datetime.time.min).astimezone()
+                text = "%s: %s" % (when, " ".join((ev.get("summary") or "(no title)").split()))
+                if AGENDA_LOCATIONS and ev.get("location"):
+                    text += " (%s)" % ev["location"]
+                items.append((key, text))
+        items.sort()
+        seen, lines = set(), []
+        for _, text in items:
+            if text not in seen:
+                seen.add(text)
+                lines.append(text)
+        return ["Coming up: " + "; ".join(lines[:12]) + "."] if lines else ["Nothing on the calendar for the next day and a half."]
+
+TIPS_PROMPT = """You prepare a voice assistant to be useful to one person. Below is what their own
+agents know right now. Write at most {n} short practical suggestions that connect these facts and
+that the person would thank you for: what to wear or bring for something on the agenda given the
+weather, when to leave, a clash between two plans. Only suggestions that follow from the facts;
+none if nothing useful follows. For each, list 2-6 lowercase topic words a person might say when
+the suggestion becomes relevant (for example: weather, ride, cold, tomorrow). Do not restate an
+event as a suggestion; a suggestion adds something the person would not get from the calendar alone.
+Reply with JSON only: {{"tips": [{{"tip": "...", "topics": ["..."]}}]}}
+
+Facts:
+{facts}"""
+
+def ask_tips(facts, url=None):
+    url = (url or TIPS_URL).rstrip("/") + "/chat/completions"
+    body = {"model": TIPS_MODEL, "max_tokens": 600, "temperature": 0.2,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [{"role": "user", "content": TIPS_PROMPT.format(n=MAX_TIPS, facts=facts)}]}
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        text = json.load(r)["choices"][0]["message"]["content"] or ""
+    m = re.search(r"\{.*\}", text, re.S)
+    tips = []
+    for t in (json.loads(m.group(0)).get("tips", []) if m else [])[:MAX_TIPS]:
+        topics = [w.lower().strip() for w in t.get("topics", []) if isinstance(w, str) and w.strip()]
+        if t.get("tip") and topics:
+            tips.append({"tip": t["tip"].strip(), "topics": topics})
+    return tips
+
+WORDS = re.compile(r"[a-z']+")
+
+def stem(w):
+    """A light stem, so "riding" meets "ride" and "jackets" meets "jacket"."""
+    for suffix in ("ing", "ed", "es", "s"):
+        if w.endswith(suffix) and len(w) - len(suffix) >= 3:
+            w = w[:-len(suffix)]
+            break
+    return w[:-1] if w.endswith("e") and len(w) > 3 else w
+
+def matches(topics, text):
+    said = {stem(w) for w in WORDS.findall(text.lower())}
+    return [t for t in topics if all(stem(w) in said for w in WORDS.findall(t))]
+
+# ---- the hub ------------------------------------------------------------------------------
+class Hub:
+    def __init__(self, ha=None, agents=None, tips=ask_tips):
+        self.ha = ha
+        self.agents = agents if agents is not None else [Personal(), Weather()] + ([Agenda()] if CALENDARS else [])
+        self.tips_fn = tips
+        self.facts, self.tips, self.version = {}, [], 0
+        self.clients = set()
+        self.sessions = {}            # client -> {"heard": text this turn, "nudged": set, "count": n}
+
+    def prefetch_text(self):
+        lines = [f for name in sorted(self.facts) for f in self.facts[name]]
+        if not lines:
+            return ""
+        return ("(Background from the person's own agents, current as of %s. Use it when it helps; "
+                "do not recite it. %s)" % (spoken_time(datetime.datetime.now().astimezone()), " ".join(lines)))
+
+    async def gather(self):
+        changed = False
+        for a in self.agents:
+            try:
+                facts = await asyncio.to_thread(a.gather, self.ha)
+            except Exception as e:
+                log("%s: %r" % (a.name, e))
+                continue
+            if facts != self.facts.get(a.name):
+                self.facts[a.name], changed = facts, True
+        if changed:
+            self.version += 1
+            try:
+                self.tips = await asyncio.to_thread(self.tips_fn, " ".join(
+                    f for n in sorted(self.facts) for f in self.facts[n]))
+            except Exception as e:
+                log("tips: %r" % e)
+            log("facts v%d: %d lines, %d tips: %s" % (self.version, sum(map(len, self.facts.values())),
+                len(self.tips), " | ".join("%s %s" % (t["tip"], t["topics"]) for t in self.tips)))
+            await self.broadcast({"type": "prefetch", "text": self.prefetch_text(), "version": self.version})
+        return changed
+
+    async def keep_gathering(self):
+        while True:
+            await self.gather()
+            await asyncio.sleep(REFRESH)
+
+    async def broadcast(self, msg):
+        for ws in list(self.clients):
+            try:
+                await ws.send(json.dumps(msg))
+            except Exception:
+                self.clients.discard(ws)
+
+    async def on_message(self, ws, m):
+        s = self.sessions.setdefault(ws, {"heard": "", "nudged": set(), "count": 0})
+        kind = m.get("type")
+        if kind == "session":
+            if m.get("state") == "open":
+                s.update(heard="", nudged=set(), count=0)
+            log("session %s %s" % (m.get("id", "?"), m.get("state")))
+        elif kind == "heard":
+            s["heard"] += " " + m.get("text", "")
+            await self.consider(ws, s)
+        elif kind == "said":
+            s["heard"], s["turn_nudged"] = "", False    # the next person turn starts after the reply
+        elif kind == "delivered":
+            log("delivered %s via %s: %s" % (m.get("id"), m.get("channel"), m.get("outcome", "ok")))
+
+    async def consider(self, ws, s):
+        """The arbiter for v0: a tip is worth saying when what the person said touches all the
+        words of one of its topics; one per turn, a few per session, each tip once."""
+        if s["count"] >= MAX_NUDGES or s.get("turn_nudged"):
+            return
+        for i, t in enumerate(self.tips):
+            key = t["tip"]
+            if key in s["nudged"]:
+                continue
+            hit = matches(t["topics"], s["heard"])
+            if len(hit) >= min(MIN_HITS, len(t["topics"])):
+                s["nudged"].add(key)
+                s["count"] += 1
+                s["turn_nudged"] = True
+                nid = "tip-%d-%d" % (self.version, i)
+                log("nudge %s (heard %s): %s" % (nid, ", ".join(hit), key))
+                await ws.send(json.dumps({"type": "nudge", "id": nid, "from": "agenda", "expires_in": NUDGE_TTL,
+                                          "text": "(Note from the person's agenda agent, not from the person: %s "
+                                                  "Mention it briefly only if it helps.)" % key}))
+                return
+
+    async def serve_client(self, ws):
+        try:
+            hello = json.loads(await asyncio.wait_for(ws.recv(), 10))
+            token = Path(TOKEN_FILE).read_text().strip()
+            if hello.get("type") != "hello" or not hmac.compare_digest(str(hello.get("token", "")), token):
+                await ws.close(1008, "bad token")
+                return
+        except Exception:
+            await ws.close(1008, "no hello")
+            return
+        self.clients.add(ws)
+        log("client %s connected" % (hello.get("client") or "?"))
+        try:
+            await ws.send(json.dumps({"type": "prefetch", "text": self.prefetch_text(), "version": self.version}))
+            async for raw in ws:
+                await self.on_message(ws, json.loads(raw))
+        except Exception as e:
+            log("client: %r" % e)
+        finally:
+            self.clients.discard(ws)
+            self.sessions.pop(ws, None)
+
+async def serve():
+    import websockets
+    hub = Hub(HomeAssistant(HA_URL_FILE))
+    host, port = LISTEN.rsplit(":", 1)
+    async with websockets.serve(hub.serve_client, host, int(port), max_size=2**20):
+        log("rsp-hub: listening on %s; agents %s; calendars %d" % (LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS)))
+        await hub.keep_gathering()
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--show", action="store_true", help="gather once and print what a session would be given")
+    a = p.parse_args()
+    if a.show:
+        hub = Hub(HomeAssistant(HA_URL_FILE))
+        asyncio.run(hub.gather())
+        print(hub.prefetch_text())
+        for t in hub.tips:
+            print("tip:", t["tip"], t["topics"])
+        return 0
+    asyncio.run(serve())
+
+if __name__ == "__main__":
+    sys.exit(main())
