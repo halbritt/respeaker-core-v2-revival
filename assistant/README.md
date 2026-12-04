@@ -50,7 +50,7 @@ The four clips in `make_clips.py` test four things:
 
 The clips are made with a local Piper voice, so no recording of a person is sent.
 
-Setup on proximal (a virtualenv, the voice and the clips, all under `~/.cache`):
+Setup on the workstation (a virtualenv, the voice and the clips, all under `~/.cache`):
 
     python3 -m venv ~/.cache/respeaker-assistant/venv
     ~/.cache/respeaker-assistant/venv/bin/pip install "websockets>=15" piper-tts
@@ -67,7 +67,7 @@ Run it:
 It needs a pay-as-you-go Qwen Cloud key, made in the Singapore region, in
 `~/.config/qwen/payg-key`. Token Plan keys (`sk-sp-...`) are for interactive use in coding tools
 only, so the script refuses them. The background model's key is read from `OPENROUTER_API_KEY`.
-To use the local model on proximal instead, pass
+To use the local model on the workstation instead, pass
 `--backend-url http://localhost:8081/v1 --backend-model qwen3.8-27b --backend-key-env ''`.
 
 Each run writes the following files:

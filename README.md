@@ -183,23 +183,30 @@ thanks, that's all                                  ends the conversation
 ```
 
 - **Waiting.** It reads the event stream and waits for an utterance with its name in it
-  (`ASSIST_NAME`, default `computer`, anywhere in the sentence). Nothing is sent to Google
-  before that. The name is matched on the transcript with a closer spelling tolerance than
-  `rsp-listen`'s (0.9: at 0.8 "counter" wakes "computer").
-- **Talking.** It opens a Gemini Live session, gives it the rest of that sentence, then streams
-  the microphone to it from `rsp-stt`'s tap (`STT_TAP`, the microphone of mic mode after the
-  echo canceller, 16-bit mono on a local TCP port) and plays the replies on the speaker. A
-  falling two-note chime marks the end: after `ASSIST_IDLE` seconds (20) with nobody speaking,
-  or when the person says goodbye.
-- **Not hearing itself.** The canceller takes only about 13 dB off this speaker, so while the
-  board speaks (and 0.4 s after) the microphone is replaced by silence. A person cannot
-  interrupt a reply and what they say over it is lost. `ASSIST_BARGE=1` sends the microphone
-  anyway.
+  (`ASSIST_NAME`, default `computer`, anywhere in the sentence). The name is matched on the
+  transcript with a closer spelling tolerance than `rsp-listen`'s (0.9: at 0.8 "counter" wakes
+  "computer"). It wakes on `rsp-stt`'s early transcripts (`STT_EARLY_MS`, 600 ms: what has been
+  said so far, sent to Whisper at a pause and published only as `utterance_early`) rather than
+  waiting for the 1.5 s that ends an utterance. A Gemini session is kept open and ready, so
+  waking costs no connection time; Google closes a session that is sent nothing after 120 s, so it is
+  renewed every `ASSIST_WARM_S` seconds (100). No sound is sent to Google before the name.
+- **Talking.** It gives the ready session the time of day and the rest of that sentence, then
+  streams the microphone to it from `rsp-stt`'s tap (`STT_TAP`, the microphone of mic mode after
+  the echo canceller, 16-bit mono on a local TCP port) and plays the replies on the speaker. The
+  last 8 s of the tap are kept in memory, so the stream starts where the wake utterance ended
+  and nothing said while the session started is lost. A falling two-note chime marks the end:
+  after `ASSIST_IDLE` seconds (20) with nobody speaking, or when the person says goodbye.
+- **Interrupting.** The canceller takes only about 13 dB off this speaker, so while the board
+  speaks (and 0.4 s after) the microphone is replaced by silence, or the assistant would hear
+  itself. When `rsp-stt` hears a person besides the board (its `speech_start` event, which the
+  board's own voice does not raise), the microphone opens again from 0.8 s before, and once
+  Gemini hears them the reply stops (`ASSIST_BARGE=person`). `1` always sends the microphone,
+  `0` never does while the board speaks.
 - **Background models.** The voice model hands a task to `ask_model` and keeps talking; the
   answer comes back as the tool's result and is spoken when the voice is free. The models are
   a list of spoken names in `ASSIST_MODELS`: Claude Sonnet, Opus, Fable and Haiku, GPT,
   Gemini, Grok, DeepSeek and Kimi through OpenRouter, and `qwen`, the local llama server on
-  proximal. The voice model also has Google Search, for news, weather and other current facts.
+  the workstation. The voice model also has Google Search, for news, weather and other current facts.
 - **Playback.** One 16 kHz stream for the whole session: while `rsp-stt` records, the codec runs
   at 16 kHz, and opening fresh 24 kHz streams one after another sometimes fails there
   (`Unable to install hw params`, about one in 25). The 24 kHz voice is resampled in the program
@@ -214,13 +221,14 @@ rsp-assistant --ask opus "is 391 prime?"       # one background model, no voice
 journalctl -u rsp-assistant -f                 # what was heard, said and asked
 ```
 
-Measured 2026-12-03: on the board the session opened 0.75-0.9 s after the name was recognised.
-In the probes from proximal (`assistant/`), replies started 1.0-1.3 s after the speaker
-stopped, about 0.7 s of it Gemini deciding they had finished. Background models answered a
-short question in 0.8-6 s (DeepSeek and GPT fastest, Gemini and Grok slowest). The wake waits
-for `rsp-stt`: 1.5 s of silence ends the utterance, then Whisper. Tested on the board with a
-scripted wake and its replies heard by a microphone across the room; not yet with a person
-speaking to it.
+Measured 2026-12-03. Replies to a typed first sentence started 0.7-0.9 s after it was sent
+(1.3-1.4 s when the voice searched, as for the weather); opening a session took 0.35-0.75 s.
+Later replies started 1.0-1.3 s after the speaker stopped, about 0.7 s of it Gemini deciding
+they had finished. Background models answered a short question in 0.8-6 s (DeepSeek and GPT
+fastest, Gemini and Grok slowest). The first version woke on the final transcript (1.5 s of
+silence, then Whisper's 0.6 s) and connected on waking: about 4 s from the end of "computer,
+..." to the first sound. The journal now logs each reply's wait (`reply N: first sound ...
+after the person stopped`).
 
 ### LED ring
 

@@ -71,6 +71,12 @@ MAX_S     = env("STT_MAX_UTTERANCE_S", 25, float)
 # rather than running into the hard cap mid-word.
 SOFT_S    = env("STT_SOFT_UTTERANCE_S", 12, float)
 SOFT_SIL_MS = env("STT_SOFT_SILENCE_MS", 350, int)
+# Early transcripts: after this much silence (0 = off), what has been said so far is sent for a
+# quick transcript, published as an utterance_early event and nowhere else; the utterance goes
+# on as usual. rsp-assistant wakes on these, about a second sooner than on the final ones.
+# Only utterances up to STT_EARLY_MAX_S long, and not while the board plays.
+EARLY_MS  = env("STT_EARLY_MS", 0, int)
+EARLY_MAX_S = env("STT_EARLY_MAX_S", 10, float)
 LOG_FILE  = env("STT_LOG", os.path.expanduser("~/stt/transcripts.jsonl"))
 WEBHOOK   = env("STT_WEBHOOK", "")
 DEBUG     = env("STT_DEBUG", "0") == "1"
@@ -698,6 +704,26 @@ def uploader():
         handle(*PENDING.get())
         PENDING.task_done()
 
+EARLY = queue.Queue(maxsize=2)    # (frames, clock time speech paused) for early transcripts
+
+def early_transcripts():
+    """Thread: transcribe utterances at a pause and publish them as utterance_early."""
+    while True:
+        frames, end_at = EARLY.get()
+        pcm = b"".join(f[0] if isinstance(f, tuple) else f for f in frames)
+        t0 = time.time()
+        try:
+            text = clean(transcribe(pcm))
+        except Exception as e:
+            log("warn: early transcript failed: %s" % e)
+            continue
+        if text:
+            if DEBUG:
+                log("debug: early (%.1fs audio, %.2fs stt) %s" % (len(pcm) / 2.0 / RATE, time.time() - t0, text))
+            publish("utterance_early", {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "text": text,
+                                        "audio_s": round(len(pcm) / 2.0 / RATE, 2),
+                                        "stt_s": round(time.time() - t0, 2), "end_at": round(end_at, 3)})
+
 def submit(pcm, meta=None):
     try:
         PENDING.put_nowait((pcm, dict(meta or {}, t_end=time.time())))
@@ -740,6 +766,7 @@ class Segmenter:
         self.recent = collections.deque(maxlen=8)     # recent speech/non-speech flags
         self.floor = float(min_rms) / START_RATIO     # adaptive noise floor (rms)
         self.speaking, self.utt, self.silence_ms, self.n = False, [], 0, 0
+        self.early_sent = False                       # an early transcript was asked for in this pause
         self.seen = []                                # per-utterance snapshots from meta()
         self.levels = []                              # per-frame rms of the utterance
         self.shown = None                             # direction last published for it
@@ -777,6 +804,8 @@ class Segmenter:
         self.utt.append(payload)
         self.levels.append(rms)
         self.silence_ms = 0 if loud else self.silence_ms + FRAME_MS
+        if loud:
+            self.early_sent = False
         if loud and self.meta and len(self.utt) % 10 == 0:
             m = self.meta()
             if m:
@@ -797,6 +826,22 @@ class Segmenter:
                 end_sil = max(END_SIL_MS, PLAY_END_SIL_MS)
         if self.silence_ms >= end_sil or too_long or soft_end or turn:
             self.finish()
+        elif EARLY_MS and self.silence_ms >= EARLY_MS and not self.early_sent:
+            self.early_sent = True
+            self.early()
+
+    def early(self):
+        """A pause: ask for a quick transcript of what has been said so far (utterance_early)."""
+        heard_ms = len(self.utt) * FRAME_MS - self.silence_ms
+        if heard_ms - PRE_MS < MIN_MS or heard_ms > EARLY_MAX_S * 1000 or OFFLINE:
+            return
+        if AEC and PLAYED.playing(self.n):
+            return
+        frames = self.utt[:len(self.utt) - self.silence_ms // FRAME_MS]
+        try:
+            EARLY.put_nowait((frames, time.time() - self.silence_ms / 1000.0))
+        except queue.Full:
+            pass
 
     def flush(self):
         """The stream has ended: what is being said now is an utterance too."""
@@ -809,6 +854,8 @@ class Segmenter:
         voiced_ms = len(self.utt) * FRAME_MS - self.silence_ms - PRE_MS
         meta = self.summary()
         meta["t"] = round(self.n * FRAME_MS / 1000.0, 1)
+        if not OFFLINE:
+            meta["end_at"] = round(time.time() - self.silence_ms / 1000.0, 3)   # clock time speech ended
         why = ""
         if self.meta and self.need_track and "az" not in meta:
             if 0 < UNTRACKED_MS <= len(self.utt) * FRAME_MS:
@@ -1278,6 +1325,8 @@ def main():
     if d and not os.path.isdir(d):
         os.makedirs(d)
     threading.Thread(target=uploader, daemon=True).start()
+    if EARLY_MS and not OFFLINE:
+        threading.Thread(target=early_transcripts, daemon=True).start()
     if HTTP_ADDR and not OFFLINE:
         serve_events()
     if SOURCE == "odas":

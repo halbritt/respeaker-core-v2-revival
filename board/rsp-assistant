@@ -3,13 +3,19 @@
 frontier models for anything that needs real thought.
 
 Waiting: reads rsp-stt's event stream and waits for an utterance with the assistant's name in
-it ("computer, what's the time in Tokyo?"). Nothing leaves the board for Google until then.
+it ("computer, what's the time in Tokyo?"). rsp-stt's early transcripts (utterance_early, sent
+after a short pause) wake it about a second sooner than the final ones. A Gemini session is
+kept open and ready (renewed every ASSIST_WARM_S seconds), and the last few seconds of the
+microphone are kept in memory, so a session starts at once and hears what was said while it
+started. No sound leaves the board for Google until the name is heard.
 
-Talking: opens a Gemini Live session, gives it what was said, and from then on streams the
-microphone (rsp-stt's tap, after the echo canceller) to it and plays its replies on the
-board's speaker. While the board speaks, the microphone is replaced by silence (unless
-ASSIST_BARGE=1), so the assistant does not hear itself; the canceller removes only about
-13 dB of this speaker. The voice model has these tools:
+Talking: gives Gemini Live what was said, and from then on streams the microphone (rsp-stt's
+tap, after the echo canceller) to it and plays its replies on the board's speaker. While the
+board speaks, the microphone is replaced by silence, so the assistant does not hear itself:
+the canceller removes only about 13 dB of this speaker. When rsp-stt hears a person besides
+the board (its speech_start event), the microphone opens again, from a little before they
+started; once Gemini hears them too, the reply stops (ASSIST_BARGE=person, the default; 1
+always sends the microphone, 0 never while the board speaks). The voice model has these tools:
 
   ask_model(task, model)   hand a question to a background model (OpenRouter, or the local
                            llama server); the answer comes back while the voice keeps talking
@@ -25,7 +31,8 @@ person says goodbye; a falling two-note chime marks the end.
 
 Settings come from the environment (/etc/default/rsp-assistant and .local); see that file.
 """
-import argparse, asyncio, base64, datetime, json, os, queue, re, signal, subprocess, sys, threading, time
+import argparse, asyncio, base64, collections, datetime, json, os, queue, re, signal, socket, subprocess
+import sys, threading, time
 import urllib.parse, urllib.request
 
 import numpy as np
@@ -47,8 +54,10 @@ EVENTS_TOKEN = env("ASSIST_EVENTS_TOKEN", "")
 TAP = env("ASSIST_TAP", "127.0.0.1:8912")
 IDLE = env("ASSIST_IDLE", 20.0, float)          # seconds of quiet that end a session
 MAX_SESSION = env("ASSIST_MAX_SESSION", 600.0, float)
-BARGE = env("ASSIST_BARGE", "0") == "1"         # send the microphone while the board speaks
-TAIL = env("ASSIST_TAIL_MS", 400, int) / 1000.0  # and for this long after it stops
+BARGE = env("ASSIST_BARGE", "person")          # while the board speaks: person / 1 (always) / 0 (never)
+BARGE_BACK = env("ASSIST_BARGE_BACK_MS", 800, int) / 1000.0   # sound sent from before rsp-stt heard them
+TAIL = env("ASSIST_TAIL_MS", 400, int) / 1000.0  # the microphone stays silent this long after the board stops
+WARM = env("ASSIST_WARM_S", 100.0, float)       # keep a session open and ready, renewed this often (0 = off); Google closes idle ones at 120 s
 SILENCE_MS = env("ASSIST_SILENCE_MS", 0, int)   # end-of-speech silence for Gemini's VAD (0 = its default)
 SEARCH = env("ASSIST_SEARCH", "1") == "1"
 PLAY_DEVICE = env("ASSIST_PLAY_DEVICE", "default")
@@ -287,6 +296,156 @@ word for word, so it must contain only the answer, in plain spoken sentences: as
 question allows, normally one to four sentences. No markdown, lists, headings, labels or
 working. Write numbers, times and units the way a person says them."""
 
+# ---- sound in -----------------------------------------------------------------------------
+class Mic:
+    """rsp-stt's tap, read all the time into the last few seconds of memory, so a session can
+    start with what was said while it was being started, and can go back a little when a
+    person talks over the board. Nothing older is kept, and nothing is sent anywhere until a
+    session asks."""
+    KEEP = 8.0
+
+    def __init__(self, addr):
+        self.addr = addr
+        self.lock = threading.Lock()
+        self.buf = collections.deque()     # (clock time the block ended, 16-bit mono block)
+        self.sub = None                    # (event loop, asyncio.Queue) of the session listening
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        host, port = self.addr.rsplit(":", 1)
+        said = False
+        while True:
+            try:
+                with socket.create_connection((host, int(port)), timeout=10) as s:
+                    s.settimeout(10)
+                    said, odd = False, b""
+                    while True:
+                        b = s.recv(3200)
+                        if not b:
+                            raise OSError("closed")
+                        b, odd = odd + b, b""
+                        if len(b) % 2:
+                            b, odd = b[:-1], b[-1:]
+                        now = time.time()
+                        with self.lock:
+                            self.buf.append((now, b))
+                            while self.buf and self.buf[0][0] < now - self.KEEP:
+                                self.buf.popleft()
+                            sub = self.sub
+                        if sub is not None:
+                            sub[0].call_soon_threadsafe(sub[1].put_nowait, b)
+            except OSError as e:
+                if not said:
+                    log("mic: tap %s: %s; retrying" % (self.addr, e))
+                    said = True
+                time.sleep(2)
+
+    def recent(self, since):
+        """The sound since clock time `since` (whole blocks that started after it)."""
+        with self.lock:
+            return b"".join(b for t, b in self.buf if t - len(b) / (2.0 * IN_RATE) >= since - 0.02)
+
+    def open(self, loop, since):
+        """A queue of sound blocks for a session: from `since` (clock time) on, then live."""
+        q = asyncio.Queue()
+        with self.lock:
+            for t, b in self.buf:
+                if t - len(b) / (2.0 * IN_RATE) >= since - 0.02:
+                    q.put_nowait(b)
+            self.sub = (loop, q)
+        return q
+
+    def close(self):
+        with self.lock:
+            self.sub = None
+
+# ---- the connection to Gemini --------------------------------------------------------------
+def setup_message():
+    gen = {"responseModalities": ["AUDIO"], "speechConfig": {"languageCode": LANGUAGE}}
+    if VOICE:
+        gen["speechConfig"]["voiceConfig"] = {"prebuiltVoiceConfig": {"voiceName": VOICE}}
+    tools = list(TOOLS) + ([{"googleSearch": {}}] if SEARCH else [])
+    setup = {"model": "models/" + LIVE_MODEL, "generationConfig": gen,
+             "systemInstruction": {"parts": [{"text": instructions()}]}, "tools": tools,
+             "inputAudioTranscription": {}, "outputAudioTranscription": {}}
+    if SILENCE_MS:
+        setup["realtimeInputConfig"] = {"automaticActivityDetection": {"silenceDurationMs": SILENCE_MS}}
+    return {"setup": setup}
+
+async def connect():
+    """An open Gemini Live session, set up and confirmed."""
+    import websockets            # here, so the rest works without it (--ask, --list-models, tests)
+    url = GEMINI_URL + "?" + urllib.parse.urlencode({"key": GEMINI_KEY})
+    ws = await websockets.connect(url, max_size=None, open_timeout=15)
+    try:
+        await ws.send(json.dumps(setup_message()))
+        first = json.loads(await asyncio.wait_for(ws.recv(), 15))
+        if "setupComplete" not in first:
+            raise RuntimeError("no setupComplete: %s" % json.dumps(first)[:300])
+    except BaseException:
+        await ws.close()
+        raise
+    return ws
+
+def is_open(ws):
+    state = getattr(ws, "state", None)
+    return getattr(state, "name", "") == "OPEN" if state is not None else bool(getattr(ws, "open", False))
+
+async def close_quietly(ws):
+    try:
+        await ws.close()
+    except Exception:
+        pass
+
+class Warm:
+    """A Gemini session opened before it is needed, so waking costs no connection time (half a
+    second or more). Nothing is sent on it until it is used. It is replaced every WARM seconds
+    and after each conversation, so its instructions stay current; the time of day is given
+    again when it is used."""
+
+    def __init__(self):
+        self.ws, self.opened, self.connecting, self.busy = None, 0.0, None, False
+
+    async def keep(self):
+        fails = 0
+        while True:
+            if self.ws is not None and (not is_open(self.ws) or time.monotonic() - self.opened > WARM):
+                old, self.ws = self.ws, None
+                asyncio.create_task(close_quietly(old))
+            if not self.busy and self.ws is None:
+                self.connecting = asyncio.create_task(connect())
+                try:
+                    ws = await asyncio.shield(self.connecting)
+                    fails = 0
+                    if not self.busy:            # else take() has it
+                        self.ws, self.opened = ws, time.monotonic()
+                except Exception as e:
+                    fails += 1
+                    log("warm: cannot open a Gemini session (%r); next try in %d s" % (e, min(60, 5 * fails)))
+                    self.connecting = None
+                    await asyncio.sleep(min(60, 5 * fails))
+                    continue
+                self.connecting = None
+            await asyncio.sleep(1)
+
+    async def take(self):
+        """(session, how it was got) for a conversation; release() when it is over."""
+        self.busy = True
+        ws, self.ws = self.ws, None
+        if ws is not None and is_open(ws) and time.monotonic() - self.opened <= WARM + 5:
+            return ws, "ready"
+        if ws is not None:
+            asyncio.create_task(close_quietly(ws))
+        if self.connecting is not None:
+            try:
+                return await asyncio.shield(self.connecting), "was opening"
+            except Exception:
+                pass
+        return await connect(), "new"
+
+    def release(self):
+        self.busy = False
+
 def ask(model_name, task, history):
     model = MODELS[model_name]
     if model.startswith("local:"):
@@ -351,8 +510,10 @@ TOOLS = [{"functionDeclarations": [
 ]}]
 
 class Session:
-    def __init__(self, first_text):
+    def __init__(self, first_text, heard_at=None, mic=None, warm=None):
         self.first_text = first_text
+        self.heard_at = heard_at     # clock time the wake utterance ended, if rsp-stt said
+        self.mic, self.warm = mic, warm
         self.player = None
         self.active = time.monotonic()
         self.started = time.monotonic()
@@ -363,6 +524,12 @@ class Session:
         self.pending = {}
         self.dialog = []
         self.heard, self.said = [], []
+        self.barge = False           # a person is talking over the board: the microphone is open
+        self.barge_flush = False     # ...and what they said before that must still be sent
+        self.barge_end = None        # when rsp-stt heard them stop
+        self.person_end = heard_at   # clock time the person last stopped talking (rsp-stt)
+        self.gemini_end = None       # clock time Gemini heard them stop
+        self.timed = -1              # the last turn whose first sound was timed
 
     def touch(self):
         self.active = time.monotonic()
@@ -371,55 +538,88 @@ class Session:
         await ws.send(json.dumps(msg))
 
     def setup(self):
-        gen = {"responseModalities": ["AUDIO"], "speechConfig": {"languageCode": LANGUAGE}}
-        if VOICE:
-            gen["speechConfig"]["voiceConfig"] = {"prebuiltVoiceConfig": {"voiceName": VOICE}}
-        tools = list(TOOLS) + ([{"googleSearch": {}}] if SEARCH else [])
-        setup = {"model": "models/" + LIVE_MODEL, "generationConfig": gen,
-                 "systemInstruction": {"parts": [{"text": instructions()}]}, "tools": tools,
-                 "inputAudioTranscription": {}, "outputAudioTranscription": {}}
-        if SILENCE_MS:
-            setup["realtimeInputConfig"] = {"automaticActivityDetection": {"silenceDurationMs": SILENCE_MS}}
-        return {"setup": setup}
+        return setup_message()
 
     async def run(self):
-        url = GEMINI_URL + "?" + urllib.parse.urlencode({"key": GEMINI_KEY})
         t0 = time.monotonic()
         self.player = Player()
         try:
-            await self.talk(url, t0)
+            await self.talk(t0)
         finally:
+            if self.warm is not None:
+                self.warm.release()
             if CHIME:
                 self.player.add(chime_pcm([(880, 0.12), (660, 0.25)]))
             await asyncio.to_thread(self.player.close)
             self.flush()
 
-    async def talk(self, url, t0):
-        import websockets            # here, so the rest works without it (--ask, --list-models, tests)
+    async def opening(self):
+        """Send the time of day and what was said; (session, how it was got)."""
+        import websockets
         self.closed_error = websockets.ConnectionClosed
-        async with websockets.connect(url, max_size=None, open_timeout=15) as ws:
-            await self.send(ws, self.setup())
-            first = json.loads(await asyncio.wait_for(ws.recv(), 15))
-            if "setupComplete" not in first:
-                raise RuntimeError("no setupComplete: %s" % json.dumps(first)[:300])
-            log("session: open in %.2f s, default model %s" % (time.monotonic() - t0, default_model()))
-            if self.first_text:
-                await self.send(ws, {"realtimeInput": {"text": self.first_text}})
+        for attempt in range(2):
+            if self.warm is not None and attempt == 0:
+                ws, how = await self.warm.take()
             else:
-                await self.send(ws, {"realtimeInput": {"text": "(The person said your name and nothing else; "
-                                                               "answer briefly, e.g. \"Yes?\")"}})
+                ws, how = await connect(), "new"
+            now = datetime.datetime.now().astimezone()
+            text = self.first_text or ("(The person said your name and nothing else; "
+                                       "answer briefly, e.g. \"Yes?\")")
+            try:
+                await self.send(ws, {"clientContent": {"turns": [{"role": "user", "parts": [{"text":
+                    "(It is now %s.)" % now.strftime("%H:%M on %A %d %B %Y")}]}], "turnComplete": False}})
+                await self.send(ws, {"realtimeInput": {"text": text}})
+                return ws, how
+            except websockets.ConnectionClosed as e:
+                log("session: the %s session had closed (%s); opening another" % (how, e))
+                await close_quietly(ws)
+        raise RuntimeError("no Gemini session")
+
+    async def talk(self, t0):
+        ws, how = await self.opening()
+        self.sent_at = time.time()
+        try:
+            log("session: open in %.2f s (%s), default model %s" % (time.monotonic() - t0, how, default_model()))
             self.touch()
             tasks = [asyncio.create_task(self.receive(ws)), asyncio.create_task(self.microphone(ws)),
                      asyncio.create_task(self.watch())]
             await self.done.wait()
             for t in tasks + list(self.pending.values()):
                 t.cancel()
+        finally:
+            await close_quietly(ws)
+
+    def on_event(self, kind, d):
+        """rsp-stt's speech_start / speech_end, while this session runs."""
+        if kind == "speech_end":
+            if d.get("end_at"):
+                self.person_end = d["end_at"]
+            if self.barge:
+                self.barge_end = time.monotonic()
+            return
+        if kind != "speech_start" or self.player is None or not self.player.playing():
+            return
+        if BARGE == "person" and not self.barge:
+            self.barge, self.barge_flush, self.barge_end = True, True, None
+            log("session: someone is talking over the board; listening")
+        elif BARGE == "0":
+            log("session: someone talked while the board spoke; not heard (ASSIST_BARGE=0)")
+
+    def stop_reply(self, why):
+        if self.player.playing():
+            self.player.stop()
+            log("session: reply stopped (%s)" % why)
 
     async def watch(self):
         """End the session when nobody has spoken for IDLE seconds."""
         while not self.done.is_set():
             await asyncio.sleep(0.25)
             now = time.monotonic()
+            if self.barge and not self.player.playing():
+                self.barge = False
+            elif self.barge and self.barge_end is not None and now - self.barge_end > 1.5:
+                log("session: Gemini did not hear a person over the board; microphone silent again")
+                self.barge = False
             if self.player.playing() or self.pending:
                 self.touch()
                 continue
@@ -434,24 +634,35 @@ class Session:
                 self.done.set()
 
     async def microphone(self, ws):
-        """Stream the tap to Gemini; silence while the board speaks."""
-        host, port = TAP.rsplit(":", 1)
-        reader, writer = await asyncio.open_connection(host, int(port))
+        """Stream the microphone to Gemini, from where the wake utterance ended; silence while
+        the board speaks, unless a person is talking over it."""
+        own = self.mic is None
+        mic = Mic(TAP) if own else self.mic
+        q = mic.open(asyncio.get_running_loop(), self.heard_at or time.time())
         sent = 0
+
+        async def put(block):
+            await self.send(ws, {"realtimeInput": {"audio": {
+                "data": base64.b64encode(block).decode(), "mimeType": "audio/pcm;rate=%d" % IN_RATE}}})
+
         try:
             while not self.done.is_set():
-                block = await reader.read(3200)
-                if not block:
-                    raise RuntimeError("microphone tap closed")
-                if len(block) % 2:
-                    block += await reader.readexactly(1)
-                if not BARGE and self.player.playing():
+                block = await q.get()
+                if self.barge_flush:
+                    self.barge_flush = False
+                    while not q.empty():           # all of this is in what is sent next
+                        q.get_nowait()
+                    back = mic.recent(time.time() - BARGE_BACK)
+                    for i in range(0, len(back), 3200):
+                        await put(back[i:i + 3200])
+                    sent += len(back)
+                    continue
+                if self.player.playing() and not (BARGE == "1" or self.barge):
                     block = bytes(len(block))
-                await self.send(ws, {"realtimeInput": {"audio": {
-                    "data": base64.b64encode(block).decode(), "mimeType": "audio/pcm;rate=%d" % IN_RATE}}})
+                await put(block)
                 sent += len(block)
         finally:
-            writer.close()
+            mic.close()
             log("session: sent %.1f s of microphone" % (sent / (2 * IN_RATE)))
 
     def flush(self):
@@ -462,22 +673,42 @@ class Session:
                 self.dialog.append((role, text))
                 log("%s: %s" % (role, text))
 
+    def first_sound(self):
+        """Log how long the person waited for this reply."""
+        if self.timed == self.turn:
+            return
+        self.timed = self.turn
+        now = time.time()
+        if self.turn == 0:
+            parts = ["%.2f s after the text was sent" % (now - self.sent_at)]
+            if self.heard_at:
+                parts.insert(0, "%.2f s after the person stopped" % (now - self.heard_at))
+        else:
+            parts = []
+            if self.person_end:
+                parts.append("%.2f s after the person stopped" % (now - self.person_end))
+            if self.gemini_end:
+                parts.append("%.2f s after Gemini heard the end" % (now - self.gemini_end))
+        log("reply %d: first sound %s" % (self.turn + 1, ", ".join(parts) or "(no reference)"))
+
     async def receive(self, ws):
         try:
             async for message in ws:
                 event = json.loads(message)
                 content = event.get("serverContent")
                 if content:
+                    after_goodbye = self.last_turn is not None and self.turn > self.last_turn
                     for part in (content.get("modelTurn") or {}).get("parts", []):
-                        if self.last_turn is not None and self.turn > self.last_turn:
+                        if after_goodbye:
                             continue
                         if "inlineData" in part:
+                            self.first_sound()
                             self.player.write(base64.b64decode(part["inlineData"].get("data", "")))
                             self.touch()
                     if "inputTranscription" in content:
                         self.heard.append(content["inputTranscription"].get("text", ""))
                         self.touch()
-                    if "outputTranscription" in content:
+                    if "outputTranscription" in content and not after_goodbye:
                         if self.heard:
                             self.flush()
                         self.said.append(content["outputTranscription"].get("text", ""))
@@ -489,6 +720,11 @@ class Session:
                         self.turn += 1
                 if "voiceActivity" in event:
                     self.touch()
+                    kind = event["voiceActivity"].get("type")
+                    if kind == "ACTIVITY_START" and (self.barge or BARGE == "1"):
+                        self.stop_reply("the person is talking")
+                    elif kind == "ACTIVITY_END":
+                        self.gemini_end = time.time()
                 if "toolCall" in event:
                     for call in event["toolCall"].get("functionCalls", []):
                         if call.get("name") == "end_conversation":
@@ -553,36 +789,64 @@ class Session:
             self.pending.pop(cid, None)
             self.touch()
 
-async def converse(text):
-    log("session: start%s" % (": " + text if text else ""))
+async def converse(text, heard=None, mic=None, warm=None, current=None):
+    """One conversation. heard: the rsp-stt event that woke it, if any."""
+    heard = heard or {}
+    how = ""
+    if heard.get("end_at"):
+        how = " (%s transcript, %.2f s after the person stopped)" % (
+            "early" if heard.get("event") == "utterance_early" else "final", time.time() - heard["end_at"])
+    log("session: start%s%s" % (how, ": " + text if text else ""))
+    session = Session(text, heard.get("end_at"), mic, warm)
+    if current is not None:
+        current[0] = session
     try:
-        await Session(text).run()
+        await session.run()
     except Exception as e:
         log("session: failed: %r" % e)
+    finally:
+        if current is not None:
+            current[0] = None
     log("session: closed")
 
-def wait_for_name(loop, queue):
-    """Thread: pass utterances that name the assistant to the event loop."""
+WAKE_EVENTS = ("utterance", "utterance_early")
+
+def listen(loop, route):
+    """Thread: pass rsp-stt's events to the event loop."""
     for kind, d in events(EVENTS, EVENTS_TOKEN):
-        if kind != "utterance":
-            continue
-        text = d.get("text", "").replace("\n", " ").strip()
-        span = find_name(text, NAMES, FUZZY)
-        if span is None:
-            continue
-        loop.call_soon_threadsafe(queue.put_nowait, (strip_name(text, span), d))
+        d["event"] = kind
+        loop.call_soon_threadsafe(route, kind, d)
 
 async def serve():
     loop = asyncio.get_running_loop()
-    queue = asyncio.Queue()
-    threading.Thread(target=wait_for_name, args=(loop, queue), daemon=True).start()
+    wakes = asyncio.Queue()
+    current = [None]                    # the conversation running now
+    mic = Mic(TAP)
+    warm = Warm() if WARM > 0 else None
+    if warm is not None:
+        asyncio.create_task(warm.keep())
+
+    def route(kind, d):
+        if kind in WAKE_EVENTS:
+            text = d.get("text", "").replace("\n", " ").strip()
+            span = find_name(text, NAMES, FUZZY)
+            if span is not None and current[0] is None:
+                wakes.put_nowait((strip_name(text, span), d))
+        elif current[0] is not None:
+            current[0].on_event(kind, d)
+
+    threading.Thread(target=listen, args=(loop, route), daemon=True).start()
     log("rsp-assistant: waiting for %s on %s; voice %s; models %s (default %s)"
         % (" or ".join(repr(n) for n in NAMES), EVENTS, LIVE_MODEL, " ".join(MODELS), default_model()))
+    last_end = 0.0                      # clock time the last conversation ended
     while True:
-        text, d = await queue.get()
-        await converse(text)
-        while not queue.empty():        # what was said to it during the session was heard live
-            queue.get_nowait()
+        text, d = await wakes.get()
+        if d.get("end_at") is not None and d["end_at"] <= last_end:
+            continue                    # said during the last conversation (its final transcript)
+        await converse(text, d, mic, warm, current)
+        last_end = time.time()
+        while not wakes.empty():        # what was said to it during the session was heard live
+            wakes.get_nowait()
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
