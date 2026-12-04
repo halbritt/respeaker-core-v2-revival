@@ -19,6 +19,7 @@ PYTHON_TARGETS = [
     "board/rsp-assistant",
     "hub/rsp-hub",
     "tools/bin/rsp-serial",
+    "tools/bin/rsp-frank-trial",
     "newos/debug-initrd/usblog.py",
     "newos/debug-initrd/usb-shell.py",
 ]

@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""rsp-frank-trial - timed "ask Frank" and "tell Frank" requests against a running rsp-hub,
+without the board.
+
+It connects as a hub client the way the board does (hello with the hub's token), reads the
+hub's first prefetch only for its frank flag, then sends one request at a time and times the
+wait for the matching frank_reply. It never opens a session and never sends heard text, so it
+cannot set off the hub's passive Dot requests or nudges. It never prints the token or the
+prefetch text (the prefetch holds the person's location and agenda); the answers are printed
+only with --show-answers.
+
+Every run sends real requests to Frank, and on the Cairn path each one is kept as a shared
+note. Without --ask or --tell it asks a few built-in general questions with nothing personal
+in them.
+
+  rsp-frank-trial                              # 5 built-in questions, 20 s apart
+  rsp-frank-trial -n 1 --ask "what can you do" --show-answers
+  rsp-frank-trial -n 4 --ask "..." --tell "..." --json     # --ask and --tell are used in turn
+
+Exit status: 0 every trial was answered, 1 some trial was not, 2 the hub could not be reached,
+refused the token or closed the connection, 3 the hub says Frank is not connected.
+"""
+import argparse, asyncio, json, os, statistics, sys, time, uuid
+
+# General questions any assistant can answer: no person, place, name or date in them.
+QUESTIONS = [
+    "How many minutes are there in three hours?",
+    "How many legs does a spider have?",
+    "What color do you get when you mix blue and yellow?",
+    "How many days are there in a leap year?",
+    "What is the freezing point of water in Fahrenheit?",
+]
+NO_FRANK = "Frank is not connected to the hub"     # rsp-hub's reply when it has no Dot
+HELLO_WAIT = 10.0
+
+
+class Failed(Exception):
+    """The run cannot go on; the message is safe to print and the code is the exit status."""
+
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.code = code
+
+
+def read_token(path):
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            token = f.read().strip()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Failed("cannot read the token file %s (%s)" % (path, type(e).__name__)) from None
+    if not token:
+        raise Failed("the token file %s is empty" % path)
+    return token
+
+
+def closed_reason(e):
+    """Why the hub closed the connection, from its close frame: no message text in it."""
+    rcvd = getattr(e, "rcvd", None)
+    if rcvd is None:
+        return "no close frame"
+    reason = " ".join(str(rcvd.reason or "").split())[:60]
+    return "code %d%s" % (rcvd.code, ", " + reason if reason.isprintable() and reason else "")
+
+
+async def greet(ws, token):
+    """Send hello; return the frank flag of the hub's first prefetch. Its text is not kept."""
+    import websockets
+    await ws.send(json.dumps({"type": "hello", "token": token, "client": "rsp-frank-trial"}))
+    deadline = time.monotonic() + HELLO_WAIT
+    while True:
+        try:
+            raw = await asyncio.wait_for(ws.recv(), max(0.0, deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            raise Failed("the hub did not answer the hello within %.0f s" % HELLO_WAIT) from None
+        except websockets.ConnectionClosed as e:
+            rcvd = getattr(e, "rcvd", None)
+            if rcvd is not None and rcvd.code == 1008:
+                raise Failed("the hub refused the token (%s)" % closed_reason(e)) from None
+            raise Failed("the hub closed the connection after the hello (%s)" % closed_reason(e)) from None
+        m = parse(raw)
+        if m.get("type") == "prefetch":
+            return m.get("frank") is True
+
+
+def parse(raw):
+    """One hub message as a dict; anything else as {}. Errors never carry the message."""
+    try:
+        m = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return m if isinstance(m, dict) else {}
+
+
+def said(text):
+    """A hub sentence made safe for one line of output."""
+    text = " ".join(str(text).split())[:600]
+    return text if text.isprintable() else "(unprintable reply)"
+
+
+async def trial(ws, n, mode, text, wait):
+    """Send one request and wait for the reply with its id. Replies for other ids (a request
+    that timed out earlier) and other hub messages are ignored."""
+    import websockets
+    rid = uuid.uuid4().hex
+    started = time.monotonic()
+    try:
+        await ws.send(json.dumps({"type": "frank", "id": rid, "mode": mode, "text": text}))
+        while True:
+            left = started + wait - time.monotonic()
+            if left <= 0:
+                raise asyncio.TimeoutError
+            m = parse(await asyncio.wait_for(ws.recv(), left))
+            if m.get("type") == "frank_reply" and m.get("id") == rid:
+                break
+    except asyncio.TimeoutError:
+        return {"n": n, "mode": mode, "seconds": round(time.monotonic() - started, 2), "answered": False,
+                "error": "no reply within %g s" % wait}
+    except websockets.ConnectionClosed as e:
+        raise Failed("the hub closed the connection during trial %d (%s)" % (n, closed_reason(e))) from None
+    seconds = round(time.monotonic() - started, 2)
+    answer = m.get("text")
+    if isinstance(answer, str) and answer.strip():
+        return {"n": n, "mode": mode, "seconds": seconds, "answered": True, "answer": said(answer)}
+    error = said(m.get("error") or "an empty reply")
+    if error == NO_FRANK:
+        raise Failed("the hub says Frank is not connected", code=3)
+    return {"n": n, "mode": mode, "seconds": seconds, "answered": False, "error": error}
+
+
+async def run(a, report):
+    """Run the trials; report(result) is called after each one. Returns the results."""
+    import websockets
+    token = read_token(a.token_file)
+    prompts = a.prompts or [("ask", q) for q in QUESTIONS]
+    results = []
+    try:
+        ws = await websockets.connect(a.hub, open_timeout=HELLO_WAIT, max_size=2**20)
+    except Exception as e:
+        raise Failed("cannot connect to %s (%s)" % (a.hub, type(e).__name__)) from None
+    try:
+        if not await greet(ws, token):
+            raise Failed("the hub says Frank is not connected", code=3)
+        for i in range(a.n):
+            if i:
+                await asyncio.sleep(a.gap)
+            mode, text = prompts[i % len(prompts)]
+            results.append(await trial(ws, i + 1, mode, text, a.wait))
+            report(results[-1])
+    except Failed as e:
+        e.results = results
+        raise
+    finally:
+        await ws.close()
+    return results
+
+
+def summary(results):
+    times = [r["seconds"] for r in results if r["answered"]]
+    out = {"count": len(results), "answered": len(times), "median": None, "min": None, "max": None}
+    if times:
+        out.update(median=round(statistics.median(times), 2), min=min(times), max=max(times))
+    return out
+
+
+def line(r, total, show):
+    head = "trial %d/%d  %-4s %7.2f s  " % (r["n"], total, r["mode"], r["seconds"])
+    if not r["answered"]:
+        return head + r["error"]
+    return head + ("answer: " + r["answer"] if show else "answer")
+
+
+def summary_line(s):
+    text = "%d trials, %d answered" % (s["count"], s["answered"])
+    if s["answered"]:
+        text += "; median %.2f s, min %.2f s, max %.2f s" % (s["median"], s["min"], s["max"])
+    return text
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--hub", default="ws://127.0.0.1:8913", help="the hub's websocket URL (default %(default)s)")
+    p.add_argument("--token-file", default="~/.config/rsp-hub/token", help="the hub's token (default %(default)s)")
+    p.add_argument("-n", type=int, default=5, help="number of trials (default %(default)s)")
+    p.add_argument("--gap", type=float, default=20.0, help="seconds between trials (default %(default)s)")
+    p.add_argument("--wait", type=float, default=100.0, help="seconds to wait for each reply (default %(default)s)")
+    p.add_argument("--ask", dest="prompts", action="append", metavar="TEXT", type=lambda t: ("ask", t),
+                   help="a question for Frank; repeatable, used in turn with --tell")
+    p.add_argument("--tell", dest="prompts", action="append", metavar="TEXT", type=lambda t: ("tell", t),
+                   help="something to tell Frank; repeatable, used in turn with --ask")
+    p.add_argument("--show-answers", action="store_true", help="print Frank's answers")
+    p.add_argument("--json", action="store_true", help="print the trials and the summary as one JSON object")
+    a = p.parse_args(argv)
+    if a.n < 1 or a.gap < 0 or a.wait <= 0:
+        p.error("-n must be at least 1, --gap at least 0 and --wait more than 0")
+    if any(not " ".join(t.split()) for _, t in a.prompts or []):
+        p.error("--ask and --tell need some text")
+
+    def report(r):
+        if not a.json:
+            print(line(r, a.n, a.show_answers), flush=True)
+
+    error, code = None, 0
+    try:
+        results = asyncio.run(run(a, report))
+    except Failed as e:
+        results, error, code = getattr(e, "results", []), str(e), e.code
+    except KeyboardInterrupt:
+        print("rsp-frank-trial: interrupted", file=sys.stderr)
+        return 130
+    except Exception as e:                # a fixed sentence: the type, never the message
+        results, error, code = [], "failed (%s)" % type(e).__name__, 2
+    s = summary(results)
+    if not code and s["answered"] < s["count"]:
+        code = 1
+    if a.json:
+        if not a.show_answers:
+            results = [{k: v for k, v in r.items() if k != "answer"} for r in results]
+        print(json.dumps(dict(trials=results, **s, error=error, exit=code)))
+    else:
+        if results:
+            print(summary_line(s))
+        if error:
+            print("rsp-frank-trial: " + error, file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
