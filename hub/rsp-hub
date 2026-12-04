@@ -714,11 +714,13 @@ def frank_answer(result):
 # assistant may say. Never an exception's text; the hub log keeps the reason.
 FRANK_NOT_CONNECTED = "Frank is not connected to the hub"       # tools/bin/rsp-frank-trial knows it
 FRANK_NO_WORDS = "There was nothing to pass on to Frank."
-FRANK_NOTHING_TO_SAY = "Frank had nothing to say about that."
+FRANK_NOTHING_TO_SAY = "Frank had nothing to say about that."   # kind none, or no result at all
+FRANK_UNUSABLE = "Frank's answer could not be used."             # a reply the hub refuses
 FRANK_LATE = "Frank did not answer in time."
 FRANK_LATE_ASLEEP = "Frank did not answer in time; Frank is not being woken right now."
 FRANK_UNREACHABLE = "Frank could not be reached."
-FRANK_ERRORS = (FRANK_NOT_CONNECTED, FRANK_NO_WORDS, FRANK_NOTHING_TO_SAY, FRANK_LATE, FRANK_LATE_ASLEEP, FRANK_UNREACHABLE)
+FRANK_ERRORS = (FRANK_NOT_CONNECTED, FRANK_NO_WORDS, FRANK_NOTHING_TO_SAY, FRANK_UNUSABLE, FRANK_LATE, FRANK_LATE_ASLEEP,
+                FRANK_UNREACHABLE)
 
 class FrankNotSent(Exception):
     """Nothing was sent to Frank; the argument is the board's sentence, one of FRANK_ERRORS."""
@@ -1028,14 +1030,17 @@ class Hub:
             trace.sent = True
             result = await self.frank_request(ws, mode, text, trace)
             answer, verdict = judge_reply(result)
-            if trace.ended is not None and not trace.read:
+            no_result = trace.ended is not None and not trace.read
+            if no_result:
                 trace.log("finished in %.1f s%s; delivery %s without a result" % (trace.since(), trace.stages(), trace.state))
             else:
                 trace.log("answered in %.1f s%s; %s" % (trace.since(), trace.stages(), verdict))
             if answer:
                 reply["text"] = answer
+            elif no_result or not verdict.startswith("reply refused"):
+                reply["error"] = FRANK_NOTHING_TO_SAY      # Frank chose to say nothing (kind none)
             else:
-                reply["error"] = FRANK_NOTHING_TO_SAY
+                reply["error"] = FRANK_UNUSABLE            # Frank answered; the hub could not use it
         except asyncio.TimeoutError:
             # The request went out anyway: a Dot in an open chat answers without being woken.
             asleep = trace.cairn and self.wake_status() == "none"
@@ -1048,7 +1053,7 @@ class Hub:
             # Only the exception's type goes to the log, and only a fixed sentence to the board.
             if trace.not_json:
                 trace.log("answered in %.1f s%s; reply refused: not JSON" % (trace.since(), trace.stages()))
-                reply["error"] = FRANK_NOTHING_TO_SAY        # as for every other reply the hub refuses
+                reply["error"] = FRANK_UNUSABLE              # as for every other reply the hub refuses
             else:
                 if trace.sent:
                     trace.log("request failed (%s), %s" % (type(e).__name__, trace.reached()))

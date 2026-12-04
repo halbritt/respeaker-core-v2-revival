@@ -783,7 +783,8 @@ answer(status="UNKNOWN_STEP")
 EVENT = "0f1e2d3c-4b5a-4968-8776-655443322110"
 WORDS = "words canary 5c1d"                    # what the person said; never in the log
 REPLY = "Reply canary 7e2a"                    # what Frank answered; never in the log
-NOTHING = {"error": "Frank had nothing to say about that."}
+NOTHING = {"error": "Frank had nothing to say about that."}     # Frank chose not to answer
+UNUSED = {"error": "Frank's answer could not be used."}          # Frank answered; the hub refused it
 
 
 def real_dot(monkeypatch, tmp_path, plan, **env):
@@ -833,15 +834,15 @@ def times_add_up(m):
     (json.dumps({"kind": "nudge", "text": REPLY, "topics": ["ride"]}),
      "reply kind nudge, accepted (not the answer format)", {"text": REPLY}),
     (json.dumps({"kind": "none", "text": REPLY}), "reply kind none", NOTHING),
-    ("Not JSON: " + REPLY, "reply refused: not JSON", NOTHING),        # not the parser's message
-    (json.dumps([REPLY]), "reply refused: not an object", NOTHING),
-    ("null", "reply refused: not an object", NOTHING),
-    (json.dumps({"kind": "canary kind", "text": REPLY}), "reply refused: unknown kind", NOTHING),
-    (json.dumps({"kind": "answer"}), "reply refused: no text", NOTHING),
-    (json.dumps({"kind": "answer", "text": [REPLY]}), "reply refused: no text", NOTHING),
-    (json.dumps({"kind": "answer", "text": " \n\t "}), "reply refused: empty", NOTHING),
-    (json.dumps({"kind": "answer", "text": REPLY + " x" * 300}), "reply refused: too long", NOTHING),
-    (json.dumps({"kind": "answer", "text": REPLY + "\x07"}), "reply refused: not printable", NOTHING),
+    ("Not JSON: " + REPLY, "reply refused: not JSON", UNUSED),         # not the parser's message
+    (json.dumps([REPLY]), "reply refused: not an object", UNUSED),
+    ("null", "reply refused: not an object", UNUSED),
+    (json.dumps({"kind": "canary kind", "text": REPLY}), "reply refused: unknown kind", UNUSED),
+    (json.dumps({"kind": "answer"}), "reply refused: no text", UNUSED),
+    (json.dumps({"kind": "answer", "text": [REPLY]}), "reply refused: no text", UNUSED),
+    (json.dumps({"kind": "answer", "text": " \n\t "}), "reply refused: empty", UNUSED),
+    (json.dumps({"kind": "answer", "text": REPLY + " x" * 300}), "reply refused: too long", UNUSED),
+    (json.dumps({"kind": "answer", "text": REPLY + "\x07"}), "reply refused: not printable", UNUSED),
 ])
 def test_frank_result_line_tells_each_reply_apart(monkeypatch, tmp_path, capsys, body, verdict, sent):
     H, hub = real_dot(monkeypatch, tmp_path, {"body": body})
@@ -1008,9 +1009,9 @@ def test_a_failure_before_sending_is_a_fixed_sentence(monkeypatch, tmp_path, cap
 def test_the_boards_sentences_are_a_fixed_set(monkeypatch, tmp_path):
     """Each is a plain sentence the assistant can say; the trial tool knows the "not connected" one."""
     H = load_hub(monkeypatch, tmp_path)
-    assert len(set(H.FRANK_ERRORS)) == 6
+    assert len(set(H.FRANK_ERRORS)) == 7 and H.FRANK_UNUSABLE == "Frank's answer could not be used."
     for sentence in H.FRANK_ERRORS:
-        assert sentence.startswith(("Frank ", "There ")) and sentence.isprintable() and len(sentence) < 80, sentence
+        assert sentence.startswith(("Frank", "There ")) and sentence.isprintable() and len(sentence) < 80, sentence
     trial = (HUB.parents[1] / "tools" / "bin" / "rsp-frank-trial").read_text()
     assert 'NO_FRANK = "%s"' % H.FRANK_NOT_CONNECTED in trial
 
@@ -1366,7 +1367,8 @@ def test_bridge_answers_pass_the_same_text_check(monkeypatch, tmp_path, capsys, 
             await fb.stop()
             return sent
 
-        assert asyncio.run(main()) == [{"type": "frank_reply", "id": "r1", "error": "Frank had nothing to say about that."}]
+        # Frank answered and the hub refused it: not the "nothing to say" of a none
+        assert asyncio.run(main()) == [{"type": "frank_reply", "id": "r1", "error": "Frank's answer could not be used."}]
 
 
 FALLBACKS = [
