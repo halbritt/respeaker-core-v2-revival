@@ -22,7 +22,7 @@ and the tips that are spoken. Settings come from the environment (see rsp-hub.en
   rsp-hub                 # the service
   rsp-hub --show          # gather once and print what a session would be given
 """
-import argparse, asyncio, datetime, hmac, json, os, re, sys, time, urllib.error, urllib.request, uuid
+import argparse, asyncio, datetime, hmac, json, math, os, re, stat, sys, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
 def env(name, default, cast=str):
@@ -50,7 +50,7 @@ FRANK_TTL = env("HUB_FRANK_TTL_S", 90.0, float)    # "ask Frank": the person is 
 DOT_SUMMARY = "Voice enrichment"                   # the Cairn summary of every request to the Dot
 DOT_WAKE_FILE = os.path.expanduser(env("HUB_DOT_WAKE_FILE", ""))   # the connector's subscriptions; empty = no watch
 DOT_WAKE_SUMMARY = env("HUB_DOT_WAKE_SUMMARY", DOT_SUMMARY)
-DOT_WAKE_CHECK = env("HUB_DOT_WAKE_CHECK_S", 60.0, float)
+DOT_WAKE_CHECK = os.environ.get("HUB_DOT_WAKE_CHECK_S", "")       # read by wake_interval()
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
@@ -344,9 +344,13 @@ WAKE_FILE_MAX = 1 << 20
 def wake_state(path, summary, now):
     """("active", expires) for the latest Expires after `now` (aware) among the entries with
     this Summary; ("none", None) when the file has no such entry; ("unknown", None) when it is
-    missing, unreadable or not that shape. Only Summary and Expires are read from an entry."""
+    missing, unreadable, not a regular file or not that shape. Only Summary and Expires are read
+    from an entry. Never blocks: a FIFO or device at the path is "unknown" without being read."""
     try:
-        with open(path, "rb") as f:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return "unknown", None
             raw = f.read(WAKE_FILE_MAX + 1)
         subs = json.loads(raw) if len(raw) <= WAKE_FILE_MAX else None
     except (OSError, ValueError, RecursionError):
@@ -362,9 +366,14 @@ def wake_state(path, summary, now):
         expires = sub.get("Expires")
         try:
             expires = datetime.datetime.fromisoformat(expires) if isinstance(expires, str) else None
-        except ValueError:
+            if expires is not None and expires.utcoffset() is not None:
+                expires = expires.astimezone(datetime.timezone.utc)
+                expires.astimezone()            # it must also have a local time for the log line
+            else:
+                expires = None
+        except (ValueError, OverflowError):     # e.g. 9999-12-31T23:59:59-12:00 is past year 9999 in UTC
             expires = None
-        if expires is None or expires.utcoffset() is None:
+        if expires is None:
             return "unknown", None
         latest = expires if latest is None else max(latest, expires)
     if latest is not None and latest > now:
@@ -414,7 +423,9 @@ class WakeWatch:
             if not self.failing:
                 log("Dot wake: check failed (%s)" % type(e).__name__)
             self.failing = True
-        return self.state or "unknown"
+            # What was known before no longer holds; the next good check logs what it finds.
+            self.state, self.expires = "unknown", None
+        return self.state
 
     async def run(self, every):
         """Look again every `every` seconds until cancelled. The file is read off the event
@@ -423,6 +434,18 @@ class WakeWatch:
         while True:
             await asyncio.sleep(every)
             await asyncio.to_thread(self.safe_check)
+
+def wake_interval(raw, default=60.0):
+    """HUB_DOT_WAKE_CHECK_S in seconds. Anything but a finite number of at least 1 (0 or less
+    would spin, nan would end the watch) gives the default, with one log line."""
+    try:
+        every = float(raw) if raw.strip() else default
+    except ValueError:
+        every = math.nan
+    if math.isfinite(every) and every >= 1:
+        return every
+    log("Dot wake: HUB_DOT_WAKE_CHECK_S=%r is not a usable interval; checking every %.0f s" % (raw[:20], default))
+    return default
 
 def configured_wake(dot):
     """The wake watch, when the Dot is on and HUB_DOT_WAKE_FILE is set."""
@@ -519,9 +542,16 @@ class Hub:
         return the state for the start line."""
         if self.wake is None:
             return "unwatched"
+        every = wake_interval(DOT_WAKE_CHECK)
         state = await asyncio.to_thread(self.wake.safe_check)
-        self.wake_task = asyncio.create_task(self.wake.run(DOT_WAKE_CHECK))
+        self.wake_task = asyncio.create_task(self.wake.run(every))
         return state
+
+    async def stop_wake(self):
+        task, self.wake_task = self.wake_task, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def keep_gathering(self):
         while True:
@@ -732,10 +762,13 @@ async def serve():
     hub = Hub(HomeAssistant(HA_URL_FILE), dot=dot, wake=configured_wake(dot))
     host, port = LISTEN.rsplit(":", 1)
     async with websockets.serve(hub.serve_client, host, int(port), max_size=2**20):
-        wake = await hub.watch_wake()
-        log("rsp-hub: listening on %s; agents %s; calendars %d; Dot %s; wake %s" % (
-            LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS), "on" if hub.dot else "off", wake))
-        await hub.keep_gathering()
+        try:
+            wake = await hub.watch_wake()
+            log("rsp-hub: listening on %s; agents %s; calendars %d; Dot %s; wake %s" % (
+                LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS), "on" if hub.dot else "off", wake))
+            await hub.keep_gathering()
+        finally:
+            await hub.stop_wake()
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

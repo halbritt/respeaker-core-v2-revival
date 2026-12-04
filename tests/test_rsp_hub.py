@@ -9,6 +9,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -499,6 +500,10 @@ def test_wake_state_reads_the_subscription_file(monkeypatch, tmp_path):
                 '{"sub_0": {"Summary": "%s", "Expires": 1764960000}}' % WAKE,
                 '{"sub_0": {"Summary": "%s", "Expires": "tomorrow"}}' % WAKE,
                 '{"sub_0": {"Summary": "%s", "Expires": "2026-12-05T16:33:43"}}' % WAKE,   # no offset
+                subscriptions((WAKE, "9999-12-31T23:59:59-12:00")),      # past year 9999 in UTC
+                subscriptions((WAKE, "9999-12-31T23:59:59-01:00")),
+                subscriptions((WAKE, "0001-01-01T00:00:00+01:00")),      # before year 1 in UTC
+                subscriptions((WAKE, NOW + HOUR))[:-2],                  # cut short, with the private fields
                 "[" * 100000):
         assert state(raw=raw) == ("unknown", None), raw[:60]
     f.write_bytes(b'{"sub_0": {"Summary": "\xff"}}')
@@ -507,6 +512,18 @@ def test_wake_state_reads_the_subscription_file(monkeypatch, tmp_path):
     assert H.wake_state(str(f), WAKE, NOW) == ("unknown", None)
     assert H.wake_state(str(tmp_path / "missing.json"), WAKE, NOW) == ("unknown", None)
     assert H.wake_state(str(tmp_path), WAKE, NOW) == ("unknown", None)                # a directory
+
+
+def test_wake_state_does_not_block_on_a_fifo_or_device(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    fifo = tmp_path / "subscriptions.json"
+    os.mkfifo(fifo)                                                # nobody will ever write to it
+    for path in (str(fifo), os.devnull):
+        result = []
+        reader = threading.Thread(target=lambda: result.append(H.wake_state(path, WAKE, NOW)), daemon=True)
+        reader.start()
+        reader.join(5)
+        assert result == [("unknown", None)], path
 
 
 def test_wake_watch_logs_each_change_once_and_nothing_private(monkeypatch, tmp_path, capsys):
@@ -536,7 +553,8 @@ def test_wake_watch_logs_each_change_once_and_nothing_private(monkeypatch, tmp_p
     assert at(renewed + datetime.timedelta(seconds=30)) == ("none", ["Dot wake: no active subscription; the Dot will not wake by itself"])
     assert at(renewed + datetime.timedelta(seconds=90), raw="{}") == ("none", [])
     later = renewed + HOUR
-    assert at(later, raw="{") == ("unknown", ["Dot wake: cannot read the subscription state"])
+    cut_short = subscriptions((WAKE, later + HOUR))[:-2]          # malformed, with the private fields in it
+    assert at(later, raw=cut_short) == ("unknown", ["Dot wake: cannot read the subscription state"])
     assert at(later + datetime.timedelta(minutes=1)) == ("unknown", [])
     (f).unlink()
     assert at(later + datetime.timedelta(minutes=2)) == ("unknown", [])
@@ -580,6 +598,64 @@ def test_wake_watch_survives_a_failing_check(monkeypatch, tmp_path, capsys):
     assert capsys.readouterr().err.splitlines() == ["Dot wake: check failed (OverflowError)"]
 
 
+@pytest.mark.parametrize("before", ["active", "none"])
+def test_a_failed_check_forgets_the_old_state(monkeypatch, tmp_path, capsys, before):
+    """After a failed check nothing known before still holds: an old "none" must not make Ask
+    Frank say Frank is not woken, an old "active" must not outlive its expiry, and the next good
+    check logs what it finds even when that is the old state again."""
+    H = load_hub(monkeypatch, tmp_path, HUB_FRANK_TTL_S="0.1")
+    f = tmp_path / "subscriptions.json"
+    expires = datetime.datetime.now(datetime.timezone.utc) + 20 * HOUR
+    f.write_text(subscriptions((WAKE, expires)) if before == "active" else "{}")
+    watch = H.WakeWatch(str(f), WAKE)
+    dot = FrankDot({"kind": "answer", "text": "Too late."})
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [], dot=dot, wake=watch)
+    assert watch.safe_check() == before
+    first = capsys.readouterr().err.splitlines()
+    assert len(first) == 1 and first[0].startswith("Dot wake: ")
+
+    real = H.wake_state
+
+    def broken(*args):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(H, "wake_state", broken)
+    assert watch.safe_check() == "unknown" and hub.wake_status() == "unknown" and watch.expires is None
+    peer = FakeClient()
+    asyncio.run(hub.ask_frank(peer, {"type": "frank", "id": "r1", "mode": "ask", "text": "anything"}))
+    assert peer.sent == [{"type": "frank_reply", "id": "r1", "error": "Frank did not answer in time."}]
+    monkeypatch.setattr(H, "wake_state", real)
+    assert watch.safe_check() == before
+    lines = capsys.readouterr().err.splitlines()
+    assert lines[0] == "Dot wake: check failed (RuntimeError)" and lines[-1] == first[0]
+
+
+@pytest.mark.parametrize("value,every", [("", 60.0), ("30", 30.0), ("0", 60.0), ("-5", 60.0), ("nan", 60.0),
+                                         ("inf", 60.0), ("0.01", 60.0), ("soon", 60.0)])
+def test_a_bad_check_interval_is_harmless(monkeypatch, tmp_path, capsys, value, every):
+    H = load_hub(monkeypatch, tmp_path, HUB_DOT_WAKE_CHECK_S=value)
+    f = tmp_path / "subscriptions.json"
+    f.write_text("{}")
+    used = []
+
+    def run(self, interval):
+        used.append(interval)                                      # recorded when watch_wake starts it
+        return asyncio.sleep(3600)
+
+    monkeypatch.setattr(H.WakeWatch, "run", run)
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [], wake=H.WakeWatch(str(f), WAKE))
+
+    async def main():
+        assert await hub.watch_wake() == "none"
+        await hub.stop_wake()
+
+    asyncio.run(main())
+    assert used == [every]
+    bad = [l for l in capsys.readouterr().err.splitlines() if "HUB_DOT_WAKE_CHECK_S" in l]
+    assert bad == ([] if value in ("", "30") else
+                   ["Dot wake: HUB_DOT_WAKE_CHECK_S=%r is not a usable interval; checking every 60 s" % value])
+
+
 @pytest.mark.parametrize("wake", ["none", "unknown", "active", "unwatched"])
 def test_requests_still_go_out_and_a_timeout_says_when_frank_is_not_woken(monkeypatch, tmp_path, capsys, wake):
     H = load_hub(monkeypatch, tmp_path, HUB_FRANK_TTL_S="0.1")
@@ -605,13 +681,16 @@ def test_requests_still_go_out_and_a_timeout_says_when_frank_is_not_woken(monkey
     assert ("no active wake subscription" in capsys.readouterr().err) == (wake == "none")
 
 
-@pytest.mark.parametrize("dot,wake_file,expect", [("1", True, "active"), ("1", False, "unwatched"),
-                                                   ("0", True, "unwatched")])
+@pytest.mark.parametrize("dot,wake_file,expect", [("1", "file", "active"), ("1", "", "unwatched"),
+                                                   ("0", "file", "unwatched"), ("1", "fifo", "unknown")])
 def test_serve_watches_the_wake_subscription_only_when_configured(monkeypatch, tmp_path, capsys, dot, wake_file, expect):
     pytest.importorskip("websockets")
     f = tmp_path / "subscriptions.json"
     expires = datetime.datetime.now(datetime.timezone.utc) + 20 * HOUR
-    f.write_text(subscriptions((WAKE, expires)))
+    if wake_file == "fifo":
+        os.mkfifo(f)                                               # must not hold up the start
+    else:
+        f.write_text(subscriptions((WAKE, expires)))
     H = load_hub(monkeypatch, tmp_path, HUB_LISTEN="127.0.0.1:0", HUB_DOT=dot, HUB_DOT_AGENT_ID=str(uuid.uuid4()),
                  HUB_DOT_TOKEN_FILE=str(tmp_path / "profile"), HUB_DOT_COLLECTION=str(tmp_path / "collection"),
                  HUB_DOT_WAKE_FILE=str(f) if wake_file else "")
@@ -622,16 +701,24 @@ def test_serve_watches_the_wake_subscription_only_when_configured(monkeypatch, t
         watching.append(hub.wake_task)
 
     monkeypatch.setattr(H.Hub, "keep_gathering", gather_once)
-    asyncio.run(H.serve())
+
+    async def main():
+        await asyncio.wait_for(H.serve(), 10)
+        # serve() itself ends the watch, before the loop's own shutdown would
+        assert all(t is None or t.cancelled() for t in watching)
+
+    asyncio.run(main())
     lines = capsys.readouterr().err.splitlines()
     start, = [l for l in lines if l.startswith("rsp-hub: listening on")]
     assert start.endswith("; Dot %s; wake %s" % ("on" if dot == "1" else "off", expect))
     wake_lines = [l for l in lines if l.startswith("Dot wake:")]
     if expect == "active":
         assert wake_lines == ["Dot wake: subscription active until %s (20.0 h left)" % H.local_time(expires)]
-        assert watching[0] is not None
+    elif expect == "unknown":
+        assert wake_lines == ["Dot wake: cannot read the subscription state"]
     else:
         assert wake_lines == [] and watching == [None]
+    assert (watching[0] is not None) == (expect in ("active", "unknown"))
     assert not any(v in "\n".join(lines) for v in PRIVATE.values())
 
 
@@ -644,5 +731,6 @@ def test_wake_summary_is_the_one_the_hub_publishes_and_the_runbook_names(monkeyp
     readme = (HUB.parents[1] / "README.md").read_text()
     bullet = readme.split("- **Waking the Dot.**", 1)[1].split("\n- **", 1)[0]
     assert "Renew the wake subscription" in bullet
-    assert bullet.count("`cairn.inbox.requested` with the exact summary\n     filter `%s`" % H.DOT_SUMMARY) == 1
+    bullet = " ".join(bullet.split())                              # line wrapping is free
+    assert bullet.count("`cairn.inbox.requested` with the exact summary filter `%s`" % H.DOT_SUMMARY) == 1
     assert "subscription active until" in bullet and "HUB_DOT_WAKE_CHECK_S" in bullet
