@@ -538,7 +538,8 @@ async def serve():
     hub = Hub(HomeAssistant(HA_URL_FILE), dot=configured_dot())
     host, port = LISTEN.rsplit(":", 1)
     async with websockets.serve(hub.serve_client, host, int(port), max_size=2**20):
-        log("rsp-hub: listening on %s; agents %s; calendars %d" % (LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS)))
+        log("rsp-hub: listening on %s; agents %s; calendars %d; Dot %s" % (
+            LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS), "on" if hub.dot else "off"))
         await hub.keep_gathering()
 
 def main():
