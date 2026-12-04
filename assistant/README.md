@@ -3,6 +3,10 @@
 A real-time voice assistant: a fast voice model holds the conversation and hands anything that
 needs real reasoning to a frontier model in the background.
 
+The scripts here are the experiments that chose the design. What runs on the board is
+`board/rsp-assistant`, with Gemini 4 Live as the voice; see "Voice assistant" in the
+[top-level README](../README.md#voice-assistant).
+
 ## Test 1: three voice models in front of a frontier model
 
 - `gemini_live_probe.py` uses Google's Live API with `gemini-4-live` (in preview since

@@ -1,0 +1,18 @@
+[Unit]
+Description=ReSpeaker voice assistant (Gemini Live voice, background models for reasoning)
+After=network-online.target rsp-stt.service
+Wants=network-online.target rsp-stt.service
+# the keys live there; without them the assistant stays off
+ConditionPathExists=/etc/default/rsp-assistant.local
+
+[Service]
+User=respeaker
+EnvironmentFile=/etc/default/rsp-assistant
+EnvironmentFile=/etc/default/rsp-assistant.local
+ExecStart=/usr/bin/python3 -u /usr/local/bin/rsp-assistant
+StateDirectory=rsp-assistant
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

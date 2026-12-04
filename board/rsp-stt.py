@@ -127,6 +127,7 @@ SPEECH_AUDIT = env("STT_SPEECH_AUDIT", "0") == "1"   # transcribe rejected audio
 SAVE_DIR  = env("STT_SAVE_DIR", "")
 HTTP_ADDR = env("STT_HTTP", "")
 HTTP_TOKEN = env("STT_HTTP_TOKEN", "")       # if set, clients must send "Authorization: Bearer <token>"
+TAP_ADDR = env("STT_TAP", "")                # host:port: stream the microphone of mic mode to clients
 
 def ignored(az):
     return any(abs((az - c + 180) % 360 - 180) <= w for c, w in ODAS_IGNORE)
@@ -1046,6 +1047,53 @@ class MicTap:
 
 MIC = MicTap()
 
+class AudioTap:
+    """Live sound for a client such as rsp-assistant: in mic mode, the chosen microphone after
+    the canceller, as 16-bit little-endian mono at RATE, written to every connected TCP client
+    as it is captured (30 ms blocks). Nothing is computed while no client is connected. A
+    client that falls a second behind is dropped, so a stalled reader cannot hold up capture."""
+
+    def __init__(self, addr):
+        host, port = addr.rsplit(":", 1)
+        self.clients, self.lock = [], threading.Lock()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((host, int(port)))
+        srv.listen(4)
+        threading.Thread(target=self.accept, args=(srv,), daemon=True).start()
+        log("rsp-stt: microphone tap on %s" % addr)
+
+    def accept(self, srv):
+        while True:
+            conn, peer = srv.accept()
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, RATE * 2)
+            conn.setblocking(False)
+            with self.lock:
+                self.clients.append(conn)
+            log("tap: client %s:%d connected" % peer[:2])
+
+    def put(self, raw):
+        """raw: S32 frames of all CHANNELS after the canceller."""
+        if not self.clients:
+            return
+        mono = (np.frombuffer(raw, dtype="<i4").reshape(-1, CHANNELS)[:, MIC_CHANNEL] >> 16).astype("<i2").tobytes()
+        with self.lock:
+            for c in list(self.clients):
+                try:
+                    if c.send(mono) == len(mono):
+                        continue
+                    why = "behind"                 # a partial block would shift the samples
+                except BlockingIOError:
+                    why = "behind"
+                except OSError as e:
+                    why = str(e)
+                self.clients.remove(c)
+                c.close()
+                log("tap: client dropped (%s)" % why)
+
+TAP = AudioTap(TAP_ADDR) if TAP_ADDR and not OFFLINE else None
+
 def mic_mode():
     return SOURCE == "odas" and ODAS_MODE == "mic" and native_aec() is not None
 
@@ -1061,6 +1109,8 @@ def tee_to_odas(src, out):
             if BESIDE is not None:
                 BESIDE.comes_out(raw)
             MIC.put(raw)
+            if TAP is not None:
+                TAP.put(raw)
     except (BrokenPipeError, OSError):
         pass
     finally:

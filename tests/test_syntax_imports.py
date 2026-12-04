@@ -16,6 +16,7 @@ from conftest import REPO_ROOT, load_rsp_listen
 PYTHON_TARGETS = [
     "board/rsp-stt.py",
     "board/rsp-listen",
+    "board/rsp-assistant",
     "tools/bin/rsp-serial",
     "newos/debug-initrd/usblog.py",
     "newos/debug-initrd/usb-shell.py",
