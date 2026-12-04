@@ -597,6 +597,7 @@ class Hub:
         self.clients = set()
         self.sessions = {}            # client -> {"heard": text this turn, "nudged": set, "count": n}
         self.spoken = {}              # client -> (Frank log id, when its reply was sent) until it speaks
+        self.frank_gen = {}           # client -> count of its conversations and Frank requests so far
 
     def prefetch_text(self):
         lines = [f for name in sorted(self.facts) for f in self.facts[name]]
@@ -672,7 +673,7 @@ class Hub:
         kind = m.get("type")
         if kind == "session":
             self.end_session(ws)
-            self.spoken.pop(ws, None)          # a reply's speech belongs to its own conversation
+            self.frank_turn(ws)                # a reply's speech belongs to its own conversation
             if m.get("state") == "open":
                 sid = m.get("id") if m.get("quiet_offers") is True else None
                 s = self.sessions[ws] = self.session_state(sid)
@@ -698,22 +699,33 @@ class Hub:
                 # A delayed Dot reply still belongs to this turn until the person speaks again.
                 s["turn_done"] = True
         elif kind == "frank":
-            self.spoken.pop(ws, None)          # what is said next may answer this one instead
+            gen = self.frank_turn(ws)          # what is said next may answer this one instead
             s = self.sessions.get(ws)
             if s is not None:
                 s["frank"] = True
                 if s["task"]:
                     s["task"].cancel()     # the person is asking Frank directly; no passive request
-            asyncio.get_running_loop().create_task(self.ask_frank(ws, m))
+            asyncio.get_running_loop().create_task(self.ask_frank(ws, m, gen))
 
-    async def ask_frank(self, ws, m):
+    def frank_turn(self, ws):
+        """A new conversation or Frank request on this board connection. An earlier reply's speech
+        is no longer told apart, and a reply still on its way will not wait for the board to speak."""
+        self.spoken.pop(ws, None)
+        self.frank_gen[ws] = self.frank_gen.get(ws, 0) + 1
+        return self.frank_gen[ws]
+
+    async def ask_frank(self, ws, m, gen=None):
         """The person asked for Frank (their Dot) by name, or Gemini judged that Frank knows what
         they need. Their words go to Frank; its answer goes back to be spoken. The log shows the
-        round trip under a short id: words counted, never logged; the reply judged, never quoted."""
+        round trip under a short id: words counted, never logged; the reply judged, never quoted.
+        `gen` is the board connection's generation when the request arrived (see frank_turn)."""
+        if gen is None:
+            gen = self.frank_gen.get(ws, 0)
         rid, mode = m.get("id"), "tell" if m.get("mode") == "tell" else "ask"
         text = " ".join(str(m.get("text", "")).split())[:600]
         reply = {"type": "frank_reply", "id": rid}
         trace = FrankTrace(rid, mode)
+        bound = None
         try:
             if self.dot is None:
                 trace.log("not sent (no Dot configured)")
@@ -722,7 +734,7 @@ class Hub:
                 trace.log("not sent (nothing to pass on)")
                 raise ValueError("nothing to pass on")
             trace.log("%d words" % len(text.split()))
-            FRANK_TRACE.set(trace)              # this task makes only this one request
+            bound = FRANK_TRACE.set(trace)      # unbound in finally: later requests here are not this one
             trace.sent = True
             expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=FRANK_TTL)
             result = await asyncio.wait_for(self.dot.request(frank_prompt(mode, text), expires.isoformat()), FRANK_TTL)
@@ -751,6 +763,8 @@ class Hub:
                 trace.log("request failed (%s), %s" % (type(e).__name__, trace.reached()))
             reply["error"] = str(e) if isinstance(e, (LookupError, ValueError)) else "Frank could not be reached."
         finally:
+            if bound is not None:
+                FRANK_TRACE.reset(bound)
             s = self.sessions.get(ws)
             if s is not None:
                 s["frank"] = False
@@ -759,7 +773,10 @@ class Hub:
         except Exception:
             log("Frank %s: the board had gone; reply not delivered" % trace.id)
         else:
-            self.spoken[ws] = (trace.id, time.monotonic())
+            # Only while nothing newer happened on this connection: no other conversation, no
+            # newer request. Otherwise the board's next words are not this reply's.
+            if self.frank_gen.get(ws, 0) == gen:
+                self.spoken[ws] = (trace.id, time.monotonic())
 
     def frank_spoke(self, ws, m):
         """The board's first words after a Frank reply: logged once, for that reply and that
@@ -875,6 +892,7 @@ class Hub:
             self.clients.discard(ws)
             self.end_session(ws)
             self.spoken.pop(ws, None)
+            self.frank_gen.pop(ws, None)
 
 async def serve():
     import websockets

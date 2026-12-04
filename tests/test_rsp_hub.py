@@ -741,7 +741,7 @@ def test_wake_summary_is_the_one_the_hub_publishes_and_the_runbook_names(monkeyp
 # ---- the evidence of an ask/tell Frank round trip in the hub log ---------------------------
 # A stand-in for the cairn CLI, so the real CairnDot runs: it answers each step from a plan.
 FAKE_CAIRN = r'''
-import json, os, sys
+import json, os, sys, time
 plan_file = os.environ["FAKE_CAIRN_PLAN"]
 plan = json.load(open(plan_file))
 args = sys.argv[1:]
@@ -752,6 +752,7 @@ def answer(data=None, status=None):
     print(json.dumps({"ok": False, "status": status} if status else {"ok": True, "data": data}))
     sys.exit(1 if status else 0)
 
+time.sleep(plan.get("slow", {}).get(step, 0))
 if step in plan.get("fail", {}):
     answer(status=plan["fail"][step])
 event = {"event_id": plan["event"]}
@@ -913,6 +914,12 @@ def test_the_board_spoke_line_belongs_to_one_reply_and_one_board(monkeypatch, tm
     hub = H.Hub(ha=None, agents=[], tips=lambda f: [], dot=FrankDot({"kind": "answer", "text": REPLY}))
     board, other = FakeClient(), FakeClient()
     said = {"type": "said", "text": "Frank says: " + REPLY}       # 5 words
+    seen = []
+
+    def drain():
+        err = capsys.readouterr().err
+        seen.append(err)
+        return err
 
     async def main():
         lid, lines, _ = await ask_async(hub, capsys, peer=board)
@@ -920,25 +927,136 @@ def test_the_board_spoke_line_belongs_to_one_reply_and_one_board(monkeypatch, tm
         await hub.on_message(other, said)                          # another board connection
         await hub.on_message(board, said)
         await hub.on_message(board, said)                          # once
-        spoke = capsys.readouterr().err.splitlines()
+        spoke = drain().splitlines()
         assert len(spoke) == 1 and re.fullmatch(r"Frank %s: the board spoke 5 words, [\d.]+ s after the reply" % lid,
                                                 spoke[0]), spoke
         # words said while a newer request waits are not the earlier reply's
         await ask_async(hub, capsys, peer=board)
         await hub.on_message(board, {"type": "frank", "id": "c0ffee11next", "mode": "ask", "text": WORDS})
         await hub.on_message(board, said)                          # Frank takes 0.2 s: no reply yet
-        assert "the board spoke" not in capsys.readouterr().err
+        assert "the board spoke" not in drain()
         await asyncio.sleep(0.5)
         assert hub.spoken[board][0] == "c0ffee11"                   # the newer reply is now the one
-        capsys.readouterr()
+        drain()
         # nor are the words of the next conversation
         await hub.on_message(board, {"type": "session", "state": "open", "id": "s2"})
         await hub.on_message(board, said)
-        assert "the board spoke" not in capsys.readouterr().err and board not in hub.spoken
+        assert "the board spoke" not in drain() and board not in hub.spoken
         hub.end_session(board)
 
     asyncio.run(main())
-    assert REPLY not in capsys.readouterr().err
+    drain()
+    assert len(seen) == 5 and all(REPLY not in err and WORDS not in err for err in seen)
+
+
+class GatedDot:
+    """Answers each direct request only when the test opens its gate."""
+
+    def __init__(self):
+        self.gates = []
+
+    async def request(self, prompt, expires_at):
+        gate = asyncio.Event()
+        self.gates.append(gate)
+        await gate.wait()
+        return {"kind": "answer", "text": REPLY}
+
+    async def contribute(self, topics, expires_at):
+        return {"kind": "none"}
+
+
+async def replies_sent(board, n):
+    for _ in range(200):
+        if len(board.sent) >= n:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("no reply")
+
+
+def test_a_late_reply_does_not_take_the_next_conversations_words(monkeypatch, tmp_path, capsys):
+    """The board keeps one connection across conversations: a reply that arrives after its
+    conversation ended is sent, but the next conversation's words are not counted as its."""
+    H = load_hub(monkeypatch, tmp_path)
+    dot = GatedDot()
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [], dot=dot)
+    board = FakeClient()
+
+    async def main():
+        await hub.on_message(board, {"type": "session", "state": "open", "id": "s1", "quiet_offers": True})
+        await hub.on_message(board, {"type": "frank", "id": "aaaa1111first", "mode": "ask", "text": WORDS})
+        await asyncio.sleep(0.05)
+        await hub.on_message(board, {"type": "session", "state": "closed", "id": "s1"})
+        await hub.on_message(board, {"type": "session", "state": "open", "id": "s2", "quiet_offers": True})
+        dot.gates[0].set()                                         # the reply comes 25 s later, say
+        await replies_sent(board, 1)
+        assert board.sent[0]["id"] == "aaaa1111first" and board not in hub.spoken
+        await hub.on_message(board, {"type": "said", "text": "Something else entirely"})
+        hub.end_session(board)
+
+    asyncio.run(main())
+    err = capsys.readouterr().err
+    assert "the board spoke" not in err and "Frank aaaa1111 ask: answered in" in err
+
+
+def test_an_older_reply_does_not_take_a_newer_requests_words(monkeypatch, tmp_path, capsys):
+    H = load_hub(monkeypatch, tmp_path)
+    dot = GatedDot()
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [], dot=dot)
+    board = FakeClient()
+
+    async def main():
+        await hub.on_message(board, {"type": "frank", "id": "aaaa1111first", "mode": "ask", "text": WORDS})
+        await hub.on_message(board, {"type": "frank", "id": "bbbb2222second", "mode": "ask", "text": WORDS})
+        await asyncio.sleep(0.05)
+        dot.gates[1].set()                                         # the newer one answers first
+        await replies_sent(board, 1)
+        assert hub.spoken[board][0] == "bbbb2222"
+        dot.gates[0].set()                                         # then the older one
+        await replies_sent(board, 2)
+        assert [m["id"] for m in board.sent] == ["bbbb2222second", "aaaa1111first"]
+        assert hub.spoken[board][0] == "bbbb2222"                   # still the newer one's
+        await hub.on_message(board, {"type": "said", "text": "Frank says this"})
+
+    asyncio.run(main())
+    spoke = [l for l in capsys.readouterr().err.splitlines() if "the board spoke" in l]
+    assert len(spoke) == 1 and spoke[0].startswith("Frank bbbb2222: the board spoke 3 words, ")
+
+
+def test_a_finished_request_leaves_no_trace_behind(monkeypatch, tmp_path, capsys):
+    """Awaiting ask_frank directly, not as its own task: a passive request made afterwards in
+    the same task logs as a passive one, not under the finished Frank id."""
+    H, hub = real_dot(monkeypatch, tmp_path, {"body": json.dumps({"kind": "fact", "text": REPLY})})
+    expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=20)).isoformat()
+
+    async def main():
+        await hub.ask_frank(FakeClient(), {"type": "frank", "id": "dddd4444", "mode": "ask", "text": WORDS})
+        assert H.FRANK_TRACE.get() is None
+        capsys.readouterr()
+        assert await hub.dot.contribute(["ride"], expires) == {"kind": "fact", "text": REPLY}
+
+    asyncio.run(main())
+    assert capsys.readouterr().err.splitlines() == ["Dot request %s published" % EVENT]
+
+
+def test_frank_timeout_while_the_result_is_read(monkeypatch, tmp_path, capsys):
+    H, hub = real_dot(monkeypatch, tmp_path, {"slow": {"history": 5}}, HUB_FRANK_TTL_S="1")
+    lid, lines, board = ask(hub, capsys)
+    assert board == [{"type": "frank_reply", "id": board[0]["id"], "error": "Frank did not answer in time."}]
+    m = re.fullmatch(r"Frank %s ask: did not answer within 1 s, handled but the result was not read in time %s"
+                     % (lid, STAGES), lines[-1])
+    assert m and m["state"] == "handled", lines
+    times_add_up(m)
+
+
+def test_hostile_cairn_fields_do_not_reach_the_log(monkeypatch, tmp_path, capsys):
+    H, hub = real_dot(monkeypatch, tmp_path, {"event": "event canary " + REPLY, "states": ["Expired canary!"]})
+    lid, lines, board = ask(hub, capsys)
+    assert lines[1] == "Frank %s ask: published as event ? (+%s s)" % (lid, lines[1].rsplit("+", 1)[1].split(" ")[0])
+    assert re.fullmatch(r"Frank %s ask: finished in [\d.]+ s \(published \+[\d.]+ s, other \+[\d.]+ s, event \?\); "
+                        r"delivery other without a result" % lid, lines[-1]), lines
+    H, hub = real_dot(monkeypatch, tmp_path / "second", {"fail": {"publish": "status canary " + REPLY}})
+    lid, lines, board = ask(hub, capsys)
+    assert lines[-1] == "Frank %s ask: request failed (RuntimeError), not published (Cairn publish: FAILED)" % lid
 
 
 def test_passive_dot_requests_log_as_before(monkeypatch, tmp_path, capsys):
