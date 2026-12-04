@@ -278,7 +278,7 @@ def test_dot_fact_waits_for_quiet_and_uses_shared_allowance(monkeypatch, tmp_pat
 @pytest.mark.parametrize("boundary", ["close", "replace", "next turn", "expire", "local tip"])
 def test_late_dot_cannot_bypass_turn_or_session(monkeypatch, tmp_path, boundary):
     ttl = "0.15" if boundary == "expire" else "5"
-    H = load_hub(monkeypatch, tmp_path, HUB_NUDGE_TTL_S=ttl)
+    H = load_hub(monkeypatch, tmp_path, HUB_NUDGE_TTL_S=ttl, HUB_DOT_TTL_S=ttl)
     peer = FakeClient()
 
     async def main():

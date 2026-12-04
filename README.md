@@ -269,6 +269,10 @@ spoken.
   `HUB_DOT_COLLECTION` to its existing Cairn collection path in the hub environment.
   The service needs the `cairn` CLI on its path. Use a board version that advertises quiet
   offers. The default is `HUB_DOT=0`.
+- **Waking the Dot.** The Dot's connector raises an MCP Events event for each request, which
+  wakes a subscribed Dot without an open chat. Woken that way it answered in about 24 s
+  (tested 2026-12-04), so the hub waits `HUB_DOT_TTL_S` (45 s) for it instead of the 25 s
+  given to local suggestions, and logs every answer, including "nothing to add".
 - **Connection.** The board connects to `ASSIST_HUB` (a WebSocket) with `ASSIST_HUB_TOKEN`, both
   in `/etc/default/rsp-assistant.local`. Without the hub the conversation works as before.
 

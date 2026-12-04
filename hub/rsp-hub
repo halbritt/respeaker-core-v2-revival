@@ -45,6 +45,7 @@ MAX_TIPS = env("HUB_MAX_TIPS", 3, int)
 MAX_NUDGES = env("HUB_MAX_NUDGES", 2, int)
 MIN_HITS = env("HUB_MIN_TOPIC_HITS", 2, int)       # topics of a tip that must come up before it is said
 NUDGE_TTL = env("HUB_NUDGE_TTL_S", 25.0, float)
+DOT_TTL = env("HUB_DOT_TTL_S", 45.0, float)        # a woken Dot answered in 24 s (2026-12-04)
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
@@ -458,17 +459,22 @@ class Hub:
             s["asked"] = topics
             s["requests"] += 1
             started = time.monotonic()
-            expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=NUDGE_TTL)
-            result = await asyncio.wait_for(self.dot.contribute(topics, expires.isoformat()), NUDGE_TTL)
-            remaining = NUDGE_TTL - (time.monotonic() - started)
+            expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=DOT_TTL)
+            result = await asyncio.wait_for(self.dot.contribute(topics, expires.isoformat()), DOT_TTL)
+            took = time.monotonic() - started
+            remaining = DOT_TTL - took
             if self.sessions.get(ws) is not s or remaining <= 0 or asyncio.current_task() is not s["task"]:
+                log("Dot answered in %.2f s, after the conversation or turn had moved on" % took)
                 return
             note = dot_note(result)
-            if note:
-                kind, text, topics = note
-                if kind == "fact" or self.relevant(topics, s):
-                    if await self.offer(ws, s, text, "dot", "dot-%d" % s["requests"], kind, remaining):
-                        log("Dot contribution accepted in %.2f s" % (time.monotonic() - started))
+            if not note:
+                log("Dot answered in %.2f s with nothing to add" % took)
+                return
+            kind, text, topics = note
+            if kind != "fact" and not self.relevant(topics, s):
+                log("Dot answered in %.2f s with a suggestion off the topic" % took)
+            elif await self.offer(ws, s, text, "dot", "dot-%d" % s["requests"], kind, remaining):
+                log("Dot contribution accepted in %.2f s" % took)
         except asyncio.TimeoutError:
             log("Dot request expired")
         except Exception as e:
