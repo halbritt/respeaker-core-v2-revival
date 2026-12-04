@@ -144,9 +144,10 @@ def strip_name(text, span):
     rest = re.sub(r"\s+([,.!?])", r"\1", re.sub(r"\s{2,}", " ", rest))
     return rest.strip(" ,.!?;:-")
 
-def events(url, token):
-    """Yield (event, data) from rsp-stt's SSE stream, reconnecting when it drops."""
-    while True:
+def events(url, token, stop):
+    """Yield (event, data) from rsp-stt's SSE stream, reconnecting when it drops, until `stop`
+    (a threading.Event) is set."""
+    while not stop.is_set():
         try:
             req = urllib.request.Request(url, headers={"Accept": "text/event-stream"})
             if token:
@@ -163,8 +164,10 @@ def events(url, token):
                         yield kind, json.loads("\n".join(data))
                         kind, data = None, []
         except Exception as e:
+            if stop.is_set():
+                return
             log("events: stream lost (%s), reconnecting" % e)
-            time.sleep(3)
+            stop.wait(3)
 
 # ---- sound out ----------------------------------------------------------------------------
 class Resampler:
@@ -335,9 +338,8 @@ class Mic:
                             self.buf.append((now, b))
                             while self.buf and self.buf[0][0] < now - self.KEEP:
                                 self.buf.popleft()
-                            sub = self.sub
-                        if sub is not None:
-                            sub[0].call_soon_threadsafe(sub[1].put_nowait, b)
+                            if self.sub is not None:     # under the lock: see close()
+                                self.sub[0].call_soon_threadsafe(self.sub[1].put_nowait, b)
             except OSError as e:
                 if not said:
                     log("mic: tap %s: %s; retrying" % (self.addr, e))
@@ -360,6 +362,8 @@ class Mic:
         return q
 
     def close(self):
+        """Stop passing sound to the session. Once this returns, nothing more goes to its event
+        loop, which may then close."""
         with self.lock:
             self.sub = None
 
@@ -1008,11 +1012,15 @@ async def converse(text, heard=None, mic=None, warm=None, current=None, hub=None
 
 WAKE_EVENTS = ("utterance", "utterance_early")
 
-def listen(loop, route):
-    """Thread: pass rsp-stt's events to the event loop."""
-    for kind, d in events(EVENTS, EVENTS_TOKEN):
+def listen(loop, route, stop, gate):
+    """Thread: pass rsp-stt's events to the event loop until serve() ends. serve() sets `stop`
+    holding `gate` before its loop closes, so no event goes to a closed loop."""
+    for kind, d in events(EVENTS, EVENTS_TOKEN, stop):
         d["event"] = kind
-        loop.call_soon_threadsafe(route, kind, d)
+        with gate:
+            if stop.is_set():
+                return
+            loop.call_soon_threadsafe(route, kind, d)
 
 async def serve():
     loop = asyncio.get_running_loop()
@@ -1035,18 +1043,23 @@ async def serve():
         elif current[0] is not None:
             current[0].on_event(kind, d)
 
-    threading.Thread(target=listen, args=(loop, route), daemon=True).start()
+    stop, gate = threading.Event(), threading.Lock()
+    threading.Thread(target=listen, args=(loop, route, stop, gate), daemon=True).start()
     log("rsp-assistant: waiting for %s on %s; voice %s; models %s (default %s)"
         % (" or ".join(repr(n) for n in NAMES), EVENTS, LIVE_MODEL, " ".join(MODELS), default_model()))
     last_end = 0.0                      # clock time the last conversation ended
-    while True:
-        text, d = await wakes.get()
-        if d.get("end_at") is not None and d["end_at"] <= last_end:
-            continue                    # said during the last conversation (its final transcript)
-        await converse(text, d, mic, warm, current, hub)
-        last_end = time.time()
-        while not wakes.empty():        # what was said to it during the session was heard live
-            wakes.get_nowait()
+    try:
+        while True:
+            text, d = await wakes.get()
+            if d.get("end_at") is not None and d["end_at"] <= last_end:
+                continue                # said during the last conversation (its final transcript)
+            await converse(text, d, mic, warm, current, hub)
+            last_end = time.time()
+            while not wakes.empty():    # what was said to it during the session was heard live
+                wakes.get_nowait()
+    finally:
+        with gate:                      # the listener hands nothing more to this loop
+            stop.set()
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

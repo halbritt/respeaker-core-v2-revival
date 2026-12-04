@@ -296,12 +296,14 @@ class FakeTap:
 
 
 class FakeEvents:
-    """rsp-stt's /events: the test pushes (event, data)."""
+    """rsp-stt's /events: the test pushes (event, data). Each connection gets every event pushed
+    so far, then the new ones, until close()."""
 
     def __init__(self):
         import http.server
         self.q = []
         self.cond = threading.Condition()
+        self.closed = False
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -313,7 +315,7 @@ class FakeEvents:
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
                 sent = 0
-                while True:
+                while not outer.closed:
                     with outer.cond:
                         outer.cond.wait_for(lambda: len(outer.q) > sent, 1)
                         new = outer.q[sent:]
@@ -332,6 +334,14 @@ class FakeEvents:
             self.q.append((kind, d))
             self.cond.notify_all()
 
+    def close(self):
+        """End every stream and stop listening."""
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+        self.srv.shutdown()
+        self.srv.server_close()
+
 
 def audio_of(m):
     return np.frombuffer(base64.b64decode(m["realtimeInput"]["audio"]["data"]), "<i2")
@@ -347,6 +357,7 @@ def test_early_transcript_wakes_on_the_ready_session_and_it_hears_what_followed(
     tap, sse = FakeTap(500), FakeEvents()
     conns = []                                  # per connection: when set up, what came after
     mark = {}
+    listener = {}                               # serve()'s thread reading the events, and how it ended
 
     async def gemini(ws):
         c = {"opened": time.time(), "texts": [], "audio": []}
@@ -393,8 +404,30 @@ def test_early_transcript_wakes_on_the_ready_session_and_it_hears_what_followed(
     monkeypatch.setenv("PATH", f"{fake_aplay(tmp_path)}{os.pathsep}{os.environ['PATH']}")
     A = load(monkeypatch, tmp_path, ASSIST_TAP=tap.addr, ASSIST_EVENTS=sse.url, ASSIST_WARM_S="60",
              ASSIST_IDLE="3", ASSIST_SEARCH="0")
-    asyncio.run(main(A))
-    tap.srv.close()
+    listen = A.listen
+
+    def watched_listen(*args):
+        listener["thread"] = threading.current_thread()
+        try:
+            listen(*args)
+        except BaseException as e:
+            listener["error"] = repr(e)
+            raise
+
+    monkeypatch.setattr(A, "listen", watched_listen)
+    try:
+        asyncio.run(main(A))
+        # serve() has ended and its loop is closed; rsp-stt goes on talking. The listener must
+        # stop without handing this to the closed loop (RESPEAKER-50: it raised there, in
+        # whichever test ran a minute later, after the stream timed out and the stand-in
+        # replayed every event to the new connection).
+        sse.push("utterance", {"text": "Computer, are you there?", "end_at": time.time()})
+        listener["thread"].join(5)
+        assert "error" not in listener, listener["error"]
+        assert not listener["thread"].is_alive(), "the listener outlived serve()"
+    finally:
+        sse.close()
+        tap.srv.close()
 
     texts = [t for c in conns for t in c["texts"]]
     assert [t for _, t in texts] == ["what's the time"]           # one wake, from the early transcript
@@ -407,6 +440,85 @@ def test_early_transcript_wakes_on_the_ready_session_and_it_hears_what_followed(
     t0 = audio[0][0]
     replayed = sum(n for t, n, peak in audio if t - t0 < 0.1 and peak == 2000) / 16000
     assert replayed >= 0.4                                         # what was said while it started
+
+
+def test_the_event_reader_stops_when_told(monkeypatch, tmp_path):
+    """While rsp-stt is unreachable the reader waits to reconnect; told to stop, it returns
+    at once instead of retrying for ever."""
+    port = socket.socket()
+    port.bind(("127.0.0.1", 0))
+    url = "http://127.0.0.1:%d/events" % port.getsockname()[1]
+    port.close()                                # nothing listens there
+    A = load(monkeypatch, tmp_path)
+    stop, got = threading.Event(), []
+    reader = threading.Thread(target=lambda: got.extend(A.events(url, "", stop)), daemon=True)
+    reader.start()
+    time.sleep(0.5)                             # refused; waiting 3 s to try again
+    stop.set()
+    reader.join(1)
+    assert not reader.is_alive() and got == []
+
+
+def test_the_listener_hands_nothing_to_the_loop_once_stopped(monkeypatch, tmp_path):
+    """serve() ends by setting `stop` while it holds `gate`, and its loop closes after that: an
+    event the listener is handing over then finishes first, and none follows. The stand-in loop
+    is slow just after the listener has looked at `stop`, so the order is the same on every run."""
+    A = load(monkeypatch, tmp_path)
+    on_its_way, late = threading.Event(), []
+
+    class Loop:
+        closed = False
+
+        def call_soon_threadsafe(self, f, *args):
+            on_its_way.set()
+            time.sleep(0.3)
+            if self.closed:
+                late.append(args[0])
+
+    def events(url, token, stop):              # rsp-stt goes on talking
+        yield from (("utterance", {}), ("utterance_early", {}), ("speech_start", {}))
+
+    monkeypatch.setattr(A, "events", events)
+    loop, stop, gate = Loop(), threading.Event(), threading.Lock()
+    listener = threading.Thread(target=A.listen, args=(loop, None, stop, gate), daemon=True)
+    listener.start()
+    assert on_its_way.wait(5)
+    with gate:                                  # what serve() does as it ends...
+        stop.set()
+    loop.closed = True                          # ...before its loop closes
+    listener.join(2)
+    assert late == [] and not listener.is_alive()
+
+
+def test_no_sound_goes_to_a_session_loop_after_the_microphone_is_closed(monkeypatch, tmp_path):
+    """A session closes the microphone and then its event loop may close: once close() has
+    returned, the tap thread must not hand that loop another block (a real loop raises there,
+    and the tap thread would die). The stand-in loop is slow just where the old code let go of
+    the lock, so the order is the same on every run."""
+    tap = FakeTap(500)
+    A = load(monkeypatch, tmp_path, ASSIST_TAP=tap.addr)
+    on_its_way, late = threading.Event(), []
+
+    class Loop:
+        closed = False
+
+        def call_soon_threadsafe(self, f, *args):
+            on_its_way.set()
+            time.sleep(0.3)
+            if self.closed:
+                late.append(len(args[0]))
+
+    loop = Loop()
+    mic = A.Mic(tap.addr)
+    try:
+        mic.open(loop, time.time())
+        assert on_its_way.wait(5), "no sound from the tap"
+        mic.close()                             # the session ends...
+        loop.closed = True                      # ...and its loop closes
+        time.sleep(0.6)
+        assert late == []
+    finally:
+        tap.srv.close()
 
 
 def test_a_person_talking_over_the_board_is_heard_and_stops_the_reply(monkeypatch, tmp_path):

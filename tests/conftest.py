@@ -28,11 +28,19 @@ import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
 # RSP_TEST_BOARD_DIR points the suite at another copy of board/. It exists for mutation
 # checks: break a scratch copy and confirm the test for that behaviour goes red.
 BOARD_DIR = Path(os.environ.get("RSP_TEST_BOARD_DIR") or REPO_ROOT / "board").resolve()
 NEWOS_DIR = REPO_ROOT / "newos"
 BUSYBOX_HOST = Path("/usr/bin/busybox")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # An exception in a thread fails the suite instead of passing as a warning (RESPEAKER-50).
+    # It fails whichever test pytest was in when it noticed, which is often not the test that
+    # started the thread: read the traceback, not the test's name.
+    config.addinivalue_line("filterwarnings", "error::pytest.PytestUnhandledThreadExceptionWarning")
 
 
 @functools.lru_cache(maxsize=1)
