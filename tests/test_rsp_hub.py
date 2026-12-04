@@ -1802,3 +1802,15 @@ def test_bridge_settings_default_to_today_and_are_documented(monkeypatch, tmp_pa
     for words in ("`HUB_FRANK_BRIDGE`", "`HUB_FRANK_FALLBACK=1`", "`HUB_FRANK_FALLBACK=0`", "hub/rsp-frank-bridge.md",
                   "Cairn keeps them as a shared note", "`cairn after bridge <reason>`"):
         assert words in bullet, words
+
+
+def test_without_a_bridge_the_fallback_setting_changes_nothing(monkeypatch, tmp_path, capsys):
+    """HUB_FRANK_BRIDGE empty: every request goes through Cairn as before, HUB_FRANK_FALLBACK=0 too."""
+    H = load_hub(monkeypatch, tmp_path, HUB_FRANK_FALLBACK="0")
+    dot = FrankDot(CAIRN_ANSWER)
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [], dot=dot, bridge=H.configured_bridge())
+    assert hub.bridge is None and H.FRANK_FALLBACK is False
+    assert asyncio.run(bridge_ask(hub)) == [{"type": "frank_reply", "id": "r1", "text": CAIRN_ANSWER["text"]}]
+    assert len(dot.prompts) == 1
+    assert "bridge" not in frank_lines(capsys.readouterr().err)[-1]
+
