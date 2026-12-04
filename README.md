@@ -296,16 +296,33 @@ spoken.
      line says `subscription active until` or `subscription renewed`, about 24 h ahead.
 - **Ask Frank.** "Ask Frank …" or "tell Frank …" goes to the Dot directly. Gemini has a
   `frank` tool and also calls it when a question depends on the person's own plans or history.
-  The board sends the person's words to the hub, which passes them to the Dot through Cairn
-  under the same "Voice enrichment" summary and waits up to `HUB_FRANK_TTL_S` (90 s) for
-  `{"kind":"answer","text":"…"}`. The answer returns as the tool's result and Gemini says it.
-  Unlike the passive cues, these are the person's own words, and Cairn keeps them as a shared
-  note. The board waits up to `ASSIST_FRANK_WAIT_S` (100 s). The hub logs each request under
-  the first 8 characters of the board's request id (`Frank 3fa9c1d2 ask: …`): the word count,
-  the Cairn event, one result line with the time each stage was reached and what came back
-  (`reply kind answer, accepted`, `reply kind none`, `reply refused: <reason>` or
-  `delivery <state> without a result`), and `the board spoke N words` once the answer was said,
-  but never the words or Frank's text. Read one round trip with
+  The board sends the person's words to the hub, which passes them to the Dot by one of two
+  paths and waits up to `HUB_FRANK_TTL_S` (90 s) in total for the answer. The answer returns as
+  the tool's result and Gemini says it. The board waits up to `ASSIST_FRANK_WAIT_S` (100 s).
+  - *The bridge* (`HUB_FRANK_BRIDGE`, the path of its socket; see
+    [hub/rsp-frank-bridge.md](hub/rsp-frank-bridge.md)): the words reach the Dot inside the
+    event and the Dot answers with one tool call. Only the request id, ask or tell and the words
+    go to it, and nothing about the request is kept after it ends.
+  - *Cairn*, as before: the hub publishes the request under the same "Voice enrichment" summary
+    and waits for `{"kind":"answer","text":"…"}`. Unlike the passive cues, these are the
+    person's own words, and Cairn keeps them as a shared note.
+
+  With `HUB_FRANK_BRIDGE` empty (the default) every request goes through Cairn. With it set,
+  a request goes to the bridge first. When the bridge cannot take it (no socket, a protocol
+  error, or a refusal before it accepted), the hub asks through Cairn with the time that is
+  left, if the Dot is configured and `HUB_FRANK_FALLBACK=1` (the default). Each fallback is
+  logged, because it puts the words into Cairn. `HUB_FRANK_FALLBACK=0` never falls back.
+  Once the bridge has accepted, there is no second attempt.
+
+  The hub logs each request under the first 8 characters of the board's request id
+  (`Frank 3fa9c1d2 ask: …`): the word count, the Cairn event, one result line with the time
+  each stage was reached and what came back (`reply kind answer, accepted`, `reply kind none`,
+  `reply refused: <reason>` or `delivery <state> without a result`), and
+  `the board spoke N words` once the answer was said, but never the words or Frank's text.
+  With the bridge on, the result line also names the path (`bridge <id>, accepted +… s`,
+  `cairn after bridge <reason>` or `bridge <reason>, no fallback`), and the hub logs the
+  bridge's status at start and when it changes (`Frank bridge: subscription active until …`,
+  `… no active subscription`, `… not reachable`). Read one round trip with
   `journalctl --user -u rsp-hub | grep 'Frank 3fa9c1d2'`.
 - **Connection.** The board connects to `ASSIST_HUB` (a WebSocket) with `ASSIST_HUB_TOKEN`, both
   in `/etc/default/rsp-assistant.local`. Without the hub the conversation works as before.

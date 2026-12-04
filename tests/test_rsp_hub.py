@@ -10,7 +10,10 @@ import importlib.util
 import json
 import os
 import re
+import shutil
+import socket
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -712,7 +715,7 @@ def test_serve_watches_the_wake_subscription_only_when_configured(monkeypatch, t
     asyncio.run(main())
     lines = capsys.readouterr().err.splitlines()
     start, = [l for l in lines if l.startswith("rsp-hub: listening on")]
-    assert start.endswith("; Dot %s; wake %s" % ("on" if dot == "1" else "off", expect))
+    assert start.endswith("; Dot %s; wake %s; Frank bridge off" % ("on" if dot == "1" else "off", expect))
     wake_lines = [l for l in lines if l.startswith("Dot wake:")]
     if expect == "active":
         assert wake_lines == ["Dot wake: subscription active until %s (20.0 h left)" % H.local_time(expires)]
@@ -1099,3 +1102,543 @@ def test_judging_the_reply_does_not_change_what_is_spoken(monkeypatch, tmp_path)
         answer, verdict = H.judge_reply(r)
         assert answer == H.frank_answer(r) == original_frank_answer(r), r
         assert verdict in verdicts and (answer is not None) == verdict.endswith(("accepted", "format)")), r
+
+
+# ---- the Frank bridge, against a fake bridge socket ------------------------------------------
+BRIDGE_WORDS = "canary-words-5f1e what is planned for the weekend"       # the person's words
+BRIDGE_ANSWER = "Canary answer 8c2d, a quiet weekend."                   # Frank's answer
+CAIRN_ANSWER = {"kind": "answer", "text": "Canary cairn 3e7b."}
+ID = object()                                                   # replaced by the request's id
+ACCEPTED = {"type": "accepted", "id": ID}
+
+
+def refused(reason):
+    return {"type": "refused", "id": ID, "reason": reason}
+
+
+@pytest.fixture
+def bridge_path():
+    """A socket path short enough for AF_UNIX, whatever the test is called."""
+    d = tempfile.mkdtemp(prefix="rsp-bridge-")
+    yield os.path.join(d, "hub.sock")
+    shutil.rmtree(d, ignore_errors=True)
+
+
+class FakeBridge:
+    """Plays hub/rsp-frank-bridge on its socket: records each request, replies with the scripted
+    steps (an object is a line with the request's id filled in, bytes are sent as they are, a
+    number is a pause, "close" closes), answers status questions, and notes the id of every
+    connection the hub closed (which cancels the request at the bridge)."""
+
+    def __init__(self, path, script=(), status=None):
+        self.path, self.script = path, list(script)
+        self.status = status
+        self.requests, self.closed, self.server = [], [], None
+
+    async def start(self):
+        self.server = await asyncio.start_unix_server(self.handle, self.path)
+        return self
+
+    async def stop(self):
+        self.server.close()
+        getattr(self.server, "close_clients", lambda: None)()
+        await self.server.wait_closed()
+
+    async def handle(self, reader, writer):
+        m = {}
+        try:
+            m = json.loads(await reader.readline())
+            if m.get("type") == "status":
+                writer.write(self.status if isinstance(self.status, bytes) else json.dumps(self.status).encode() + b"\n")
+                await writer.drain()
+                return
+            self.requests.append(m)
+            for step in self.script:
+                if step == "close":
+                    return
+                if isinstance(step, (int, float)):
+                    await asyncio.sleep(step)
+                    continue
+                writer.write(step if isinstance(step, bytes) else json.dumps(
+                    {k: m["id"] if v is ID else v for k, v in step.items()}).encode() + b"\n")
+                await writer.drain()
+            await reader.read()                                 # until the hub closes
+            self.closed.append(m["id"])
+        except ConnectionError:                                 # the hub closed it mid-write
+            if m.get("type") == "request":
+                self.closed.append(m["id"])
+        except asyncio.CancelledError:
+            pass
+        finally:
+            writer.close()
+
+
+async def until(cond, timeout=3.0):
+    end = time.monotonic() + timeout
+    while not cond() and time.monotonic() < end:
+        await asyncio.sleep(0.01)
+    return cond()
+
+
+def bridge_hub(monkeypatch, tmp_path, path, dot=None, wake=None, **env):
+    H = load_hub(monkeypatch, tmp_path, HUB_FRANK_BRIDGE=path, **env)
+    return H, H.Hub(ha=None, agents=[], tips=lambda f: [], dot=dot, wake=wake, bridge=H.configured_bridge())
+
+
+async def bridge_ask(hub, peer=None, mode="ask"):
+    """One "ask Frank" from a board with an open session; returns what the board was sent,
+    after checking that the session's frank flag was cleared."""
+    peer = peer or FakeClient()
+    s = hub.sessions[peer] = hub.session_state("s1")
+    s["frank"] = True
+    await hub.ask_frank(peer, {"type": "frank", "id": "r1", "mode": mode, "text": BRIDGE_WORDS})
+    assert s["frank"] is False
+    return peer.sent
+
+
+def assert_private(err):
+    for canary in ("canary-words-5f1e", "Canary answer 8c2d", "Canary cairn 3e7b"):
+        assert canary not in err
+
+
+def frank_lines(err):
+    return [l for l in err.splitlines() if l.startswith("Frank")]
+
+
+@pytest.mark.parametrize("mode", ["ask", "tell"])
+def test_bridge_answers_with_no_cairn_call(monkeypatch, tmp_path, capsys, bridge_path, mode):
+    dot = FrankDot(CAIRN_ANSWER)
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, dot=dot)
+
+    async def main():
+        fb = await FakeBridge(bridge_path, [ACCEPTED, 0.1, {"type": "answer", "id": ID, "text": " %s\n" % BRIDGE_ANSWER}]).start()
+        sent = await bridge_ask(hub, mode=mode)
+        assert await until(lambda: fb.closed)
+        await fb.stop()
+        return fb, sent
+
+    fb, sent = asyncio.run(main())
+    assert sent == [{"type": "frank_reply", "id": "r1", "text": BRIDGE_ANSWER}]
+    req, = fb.requests
+    assert set(req) == {"type", "id", "mode", "text", "ttl_s"} and req["type"] == "request"
+    assert re.fullmatch("[0-9a-f]{32}", req["id"]) and req["mode"] == mode and req["text"] == BRIDGE_WORDS
+    assert type(req["ttl_s"]) is int and req["ttl_s"] in (89, 90)  # what is left of HUB_FRANK_TTL_S
+    assert fb.closed == [req["id"]]                                # the connection was closed
+    assert dot.prompts == [] and dot.contributions == 0            # nothing went through Cairn
+    err = capsys.readouterr().err
+    assert frank_lines(err)[0] == "Frank r1 %s: %d words" % (mode, len(BRIDGE_WORDS.split()))
+    assert re.fullmatch(r"Frank r1 %s: answered in 0\.\d s \(bridge %s, accepted \+0\.0 s\); reply kind answer, accepted"
+                        % (mode, req["id"][:8]), frank_lines(err)[-1])
+    assert_private(err)
+
+
+def test_bridge_none_is_nothing_to_say(monkeypatch, tmp_path, capsys, bridge_path):
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, dot=FrankDot(CAIRN_ANSWER))
+
+    async def main():
+        fb = await FakeBridge(bridge_path, [ACCEPTED, {"type": "none", "id": ID}]).start()
+        sent = await bridge_ask(hub)
+        assert await until(lambda: fb.closed)
+        await fb.stop()
+        return sent
+
+    assert asyncio.run(main()) == [{"type": "frank_reply", "id": "r1", "error": "Frank had nothing to say about that."}]
+    assert frank_lines(capsys.readouterr().err)[-1].endswith(", accepted +0.0 s); reply kind none")
+
+
+def test_bridge_answers_pass_the_same_text_check(monkeypatch, tmp_path, capsys, bridge_path):
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path)
+    for text in ("x" * 601, "a\x07b", "   "):
+        async def main():
+            fb = await FakeBridge(bridge_path, [ACCEPTED, {"type": "answer", "id": ID, "text": text}]).start()
+            sent = await bridge_ask(hub)
+            await fb.stop()
+            return sent
+
+        assert asyncio.run(main()) == [{"type": "frank_reply", "id": "r1", "error": "Frank had nothing to say about that."}]
+
+
+FALLBACKS = [
+    ("missing socket", None, "not reachable"),
+    ("stale socket", "stale", "not reachable"),
+    *[("refused " + r, [refused(r), "close"], "refused " + r) for r in ("no_subscription", "callback_failed", "busy", "bad_request")],
+    ("not JSON", [b"accepted\n"], "protocol error"),
+    ("another id", [{"type": "accepted", "id": "0" * 32}], "protocol error"),
+    ("unknown type", [{"type": "maybe", "id": ID}], "protocol error"),
+    ("unknown reason", [refused("canary-words-5f1e"), "close"], "protocol error"),
+    ("answer first", [{"type": "answer", "id": ID, "text": BRIDGE_ANSWER}], "protocol error"),
+    ("endless line", [b"x" * (1 << 20)], "protocol error"),
+    ("closed", ["close"], "closed"),
+]
+
+
+@pytest.mark.parametrize("case,script,why", FALLBACKS, ids=[c for c, _, _ in FALLBACKS])
+def test_bridge_falls_back_to_cairn_before_accepted(monkeypatch, tmp_path, capsys, bridge_path, case, script, why):
+    dot = FrankDot(CAIRN_ANSWER)
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, dot=dot, HUB_FRANK_TTL_S="10")
+
+    async def main():
+        fb = None
+        if script == "stale":                                       # a bridge that died: no listener
+            s = socket.socket(socket.AF_UNIX)
+            s.bind(bridge_path)
+            s.close()
+        elif script is not None:
+            fb = await FakeBridge(bridge_path, script).start()
+        started = time.monotonic()
+        sent = await bridge_ask(hub)
+        took = time.monotonic() - started
+        if fb:
+            assert await until(lambda: len(fb.requests) == 1 and (script[-1] == "close" or fb.closed))
+            await fb.stop()
+        return sent, took
+
+    sent, took = asyncio.run(main())
+    assert sent == [{"type": "frank_reply", "id": "r1", "text": CAIRN_ANSWER["text"]}]
+    assert len(dot.prompts) == 1 and json.dumps(BRIDGE_WORDS) in dot.prompts[0]   # the Cairn path keeps frank_prompt
+    assert took < 2                                              # at once, not after the deadline
+    err = capsys.readouterr().err
+    lines = frank_lines(err)
+    assert re.fullmatch(r"Frank r1 ask: bridge %s; asking through Cairn instead, which keeps the words \((9\.\d|10\.0) s left\)" % why, lines[1])
+    assert re.fullmatch(r"Frank r1 ask: answered in \d\.\d s \(cairn after bridge %s\); reply kind answer, accepted" % why, lines[-1])
+    assert_private(err)
+
+
+AFTER_ACCEPTED = [
+    ("expired", [ACCEPTED, {"type": "expired", "id": ID}, "close"], "Frank did not answer in time.",
+     r"Frank r1 ask: did not answer within 10 s, expired at the bridge \(bridge {id}, accepted \+0\.0 s\)"),
+    ("lost connection", [ACCEPTED, "close"], "Frank could not be reached.",
+     r"Frank r1 ask: request failed \(BridgeLost\), lost connection after accepted \(bridge {id}, accepted \+0\.0 s\)"),
+    ("protocol error", [ACCEPTED, b"{}\n"], "Frank could not be reached.",
+     r"Frank r1 ask: request failed \(BridgeLost\), protocol error after accepted \(bridge {id}, accepted \+0\.0 s\)"),
+]
+
+
+@pytest.mark.parametrize("case,script,error,line", AFTER_ACCEPTED, ids=[c[0] for c in AFTER_ACCEPTED])
+def test_no_fallback_after_accepted(monkeypatch, tmp_path, capsys, bridge_path, case, script, error, line):
+    dot = FrankDot(CAIRN_ANSWER)
+    watch = load_hub(monkeypatch, tmp_path).WakeWatch(str(tmp_path / "subscriptions.json"), WAKE)
+    watch.state = "none"                     # the Cairn wake subscription has nothing to do with the bridge
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, dot=dot, wake=watch, HUB_FRANK_TTL_S="10")
+
+    async def main():
+        fb = await FakeBridge(bridge_path, script).start()
+        sent = await bridge_ask(hub)
+        await fb.stop()
+        return fb, sent
+
+    fb, sent = asyncio.run(main())
+    assert sent == [{"type": "frank_reply", "id": "r1", "error": error}]
+    assert dot.prompts == []
+    err = capsys.readouterr().err
+    assert re.fullmatch(line.format(id=fb.requests[0]["id"][:8]), frank_lines(err)[-1])
+    assert "Cairn" not in err
+    assert_private(err)
+
+
+def test_hub_deadline_after_accepted_closes_the_connection(monkeypatch, tmp_path, capsys, bridge_path):
+    dot = FrankDot(CAIRN_ANSWER)
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, dot=dot, HUB_FRANK_TTL_S="0.6")
+
+    async def main():
+        fb = await FakeBridge(bridge_path, [ACCEPTED]).start()      # accepted, then nothing
+        started = time.monotonic()
+        sent = await bridge_ask(hub)
+        took = time.monotonic() - started
+        assert await until(lambda: fb.closed)
+        await fb.stop()
+        return fb, sent, took
+
+    fb, sent, took = asyncio.run(main())
+    assert sent == [{"type": "frank_reply", "id": "r1", "error": "Frank did not answer in time."}]
+    assert 0.55 < took < 1.0 and dot.prompts == []
+    assert fb.requests[0]["ttl_s"] == 5                             # the bridge's least
+    assert frank_lines(capsys.readouterr().err)[-1] == (
+        "Frank r1 ask: did not answer within 1 s, accepted but not answered in time (bridge %s, accepted +0.0 s)" % fb.requests[0]["id"][:8])
+
+
+@pytest.mark.parametrize("script", [None, [refused("busy"), "close"]], ids=["missing socket", "refused"])
+def test_fallback_off_never_reaches_cairn(monkeypatch, tmp_path, capsys, bridge_path, script):
+    dot = FrankDot(CAIRN_ANSWER)
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, dot=dot, HUB_FRANK_FALLBACK="0")
+    assert H.FRANK_FALLBACK is False
+
+    async def main():
+        fb = script and await FakeBridge(bridge_path, script).start()
+        sent = await bridge_ask(hub)
+        if fb:
+            await fb.stop()
+        return sent
+
+    assert asyncio.run(main()) == [{"type": "frank_reply", "id": "r1", "error": "Frank could not be reached."}]
+    assert dot.prompts == [] and dot.contributions == 0
+    err = capsys.readouterr().err
+    why = "not reachable" if script is None else "refused busy"
+    assert frank_lines(err)[-1] == "Frank r1 ask: request failed (BridgeDown), not taken (bridge %s, no fallback)" % why
+    assert "Cairn" not in err
+
+
+def test_bridge_only_without_a_dot(monkeypatch, tmp_path, capsys, bridge_path):
+    """HUB_DOT=0 with the bridge: Frank is on for the board, answers come through the bridge,
+    and nothing ever runs cairn, even when the bridge refuses."""
+    websockets = pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    marker = tmp_path / "cairn-ran"
+    (bin_dir / "cairn").write_text("#!/bin/sh\ntouch %s\nexit 1\n" % marker)
+    (bin_dir / "cairn").chmod(0o755)
+    monkeypatch.setenv("PATH", "%s%s%s" % (bin_dir, os.pathsep, os.environ["PATH"]))
+    H = load_hub(monkeypatch, tmp_path, HUB_DOT="0", HUB_FRANK_BRIDGE=bridge_path)
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [], dot=H.configured_dot(), bridge=H.configured_bridge())
+    assert hub.dot is None and hub.frank_on()
+
+    async def main():
+        async with serve(hub.serve_client, "127.0.0.1", 0) as server:
+            async with websockets.connect("ws://127.0.0.1:%d" % server.sockets[0].getsockname()[1]) as ws:
+                await ws.send(json.dumps({"type": "hello", "token": "sesame"}))
+                assert json.loads(await asyncio.wait_for(ws.recv(), 5))["frank"] is True
+        fb = await FakeBridge(bridge_path, [ACCEPTED, {"type": "answer", "id": ID, "text": BRIDGE_ANSWER}]).start()
+        first = await bridge_ask(hub)
+        fb.script = [refused("no_subscription"), "close"]
+        second = await bridge_ask(hub)
+        await fb.stop()
+        return first, second
+
+    first, second = asyncio.run(main())
+    assert first == [{"type": "frank_reply", "id": "r1", "text": BRIDGE_ANSWER}]
+    assert second == [{"type": "frank_reply", "id": "r1", "error": "Frank could not be reached."}]
+    assert not marker.exists()
+    assert frank_lines(capsys.readouterr().err)[-1] == (
+        "Frank r1 ask: request failed (BridgeDown), not taken (bridge refused no_subscription, no Cairn Dot)")
+
+
+def test_one_deadline_covers_the_bridge_and_the_fallback(monkeypatch, tmp_path, capsys, bridge_path):
+    """The bridge refuses after 0.8 s of a 1.5 s deadline: Cairn gets what is left, not a fresh
+    HUB_FRANK_TTL_S, and the person hears back at 1.5 s."""
+    asked = []
+
+    class SlowDot(FrankDot):
+        async def request(self, prompt, expires_at):
+            asked.append((time.monotonic(), datetime.datetime.fromisoformat(expires_at)))
+            await asyncio.sleep(10)
+
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, dot=SlowDot(None), HUB_FRANK_TTL_S="1.5")
+
+    async def main():
+        fb = await FakeBridge(bridge_path, [0.8, refused("callback_failed"), "close"]).start()
+        started = time.monotonic()
+        sent = await bridge_ask(hub)
+        took = time.monotonic() - started
+        await fb.stop()
+        return sent, took, started
+
+    sent, took, started = asyncio.run(main())
+    assert sent == [{"type": "frank_reply", "id": "r1", "error": "Frank did not answer in time."}]
+    assert 1.45 < took < 1.8
+    (at, expires), = asked
+    assert 0.75 < at - started < 1.0                               # after the refusal
+    left = (expires - datetime.datetime.now(datetime.timezone.utc)).total_seconds() + (time.monotonic() - at)
+    assert 0.5 < left < 0.8                                         # Cairn's deadline is what was left
+    lines = frank_lines(capsys.readouterr().err)
+    assert lines[1] == "Frank r1 ask: bridge refused callback_failed; asking through Cairn instead, which keeps the words (0.7 s left)"
+    # a stand-in Dot publishes nothing; a real one would show its Cairn stages after the path
+    assert lines[-1] == "Frank r1 ask: did not answer within 2 s, not published (cairn after bridge refused callback_failed)"
+
+
+def test_a_silent_bridge_cannot_hold_the_request_past_the_deadline(monkeypatch, tmp_path, capsys, bridge_path):
+    """Connected, but never a first line: the deadline still holds, the connection is closed,
+    and with no time left there is nothing to fall back to. The loop keeps running meanwhile."""
+    dot = FrankDot(CAIRN_ANSWER)
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, dot=dot, HUB_FRANK_TTL_S="0.5")
+    ticks = []
+
+    async def ticker():
+        while True:
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.05)
+
+    async def main():
+        fb = await FakeBridge(bridge_path, [30]).start()
+        tick = asyncio.create_task(ticker())
+        sent = await bridge_ask(hub)
+        tick.cancel()
+        assert await until(lambda: fb.requests)
+        await fb.stop()
+        return fb, sent
+
+    fb, sent = asyncio.run(main())
+    assert sent == [{"type": "frank_reply", "id": "r1", "error": "Frank did not answer in time."}]
+    assert dot.prompts == [] and len(ticks) >= 5
+    assert frank_lines(capsys.readouterr().err)[-1] == (
+        "Frank r1 ask: did not answer within 0 s, not accepted in time (bridge %s)" % fb.requests[0]["id"][:8])
+
+
+class GoneClient(FakeClient):
+    """A board connection that can go away while the hub waits."""
+
+    def __init__(self):
+        super().__init__()
+        self.gone = asyncio.Event()
+
+    async def wait_closed(self):
+        await self.gone.wait()
+
+    async def send(self, text):
+        if self.gone.is_set():
+            raise ConnectionError("gone")
+        await super().send(text)
+
+
+@pytest.mark.parametrize("how", ["board gone", "cancelled"])
+def test_the_bridge_connection_closes_when_the_board_goes_or_the_hub_cancels(monkeypatch, tmp_path, capsys, bridge_path, how):
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, dot=FrankDot(CAIRN_ANSWER))
+
+    async def main():
+        fb = await FakeBridge(bridge_path, [ACCEPTED]).start()
+        peer = GoneClient()
+        task = asyncio.create_task(bridge_ask(hub, peer))
+        assert await until(lambda: fb.requests)
+        await asyncio.sleep(0.1)
+        if how == "board gone":
+            peer.gone.set()
+        else:
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert await until(lambda: fb.closed, timeout=1)
+        await fb.stop()
+        return fb, peer
+
+    fb, peer = asyncio.run(main())
+    assert fb.closed == [fb.requests[0]["id"]] and peer.sent == []
+    if how == "board gone":
+        assert frank_lines(capsys.readouterr().err)[-2:] == [
+            "Frank r1 ask: request failed (BoardGone), the board had gone (bridge %s, accepted +0.0 s)" % fb.requests[0]["id"][:8],
+            "Frank r1: the board had gone; reply not delivered"]
+
+
+def test_bridge_status_is_logged_at_start_and_on_change_only(monkeypatch, tmp_path, capsys, bridge_path):
+    H = load_hub(monkeypatch, tmp_path, HUB_FRANK_BRIDGE=bridge_path)
+    monkeypatch.setattr(H, "BRIDGE_STATUS_WAIT", 0.3)
+    watch = H.BridgeWatch(H.configured_bridge())
+    first = datetime.datetime.now(datetime.timezone.utc) + 20 * HOUR
+    later = first + 3 * HOUR
+
+    def status(subscribed=True, expires=first, in_flight=0):
+        return {"type": "status", "subscribed": subscribed, "expires": expires and go_time(expires), "in_flight": in_flight}
+
+    async def main():
+        said = []
+
+        async def check():
+            await watch.check()
+            said.append(capsys.readouterr().err.splitlines())
+
+        fb = await FakeBridge(bridge_path, status=status()).start()
+        await check()
+        await check()
+        fb.status = status(in_flight=3)
+        await check()
+        fb.status = status(expires=later)                          # a refresh moves the expiry
+        await check()
+        fb.status = status(subscribed=False, expires=None)
+        await check()
+        await fb.stop()
+        await check()
+        await check()
+        fb = await FakeBridge(bridge_path, status={"type": "status", "subscribed": "yes"}).start()
+        await check()
+        fb.status = b"\n"
+        await check()
+        fb.status = status(expires=later)
+        await check()
+        await fb.stop()
+        silent = await asyncio.start_unix_server(lambda r, w: asyncio.sleep(5), bridge_path)
+        started = time.monotonic()
+        await check()
+        assert time.monotonic() - started < 1
+        silent.close()
+        getattr(silent, "close_clients", lambda: None)()
+        return said
+
+    said = asyncio.run(main())
+    assert said == [
+        ["Frank bridge: subscription active until %s" % H.local_time(first)], [], [],
+        ["Frank bridge: subscription active until %s" % H.local_time(later)],
+        ["Frank bridge: no active subscription"],
+        ["Frank bridge: not reachable"], [],
+        ["Frank bridge: status not understood"], [],
+        ["Frank bridge: subscription active until %s" % H.local_time(later)],
+        ["Frank bridge: not reachable"]]
+
+
+def test_bridge_watch_keeps_asking_and_survives_a_failing_check(monkeypatch, tmp_path, capsys, bridge_path):
+    H = load_hub(monkeypatch, tmp_path, HUB_FRANK_BRIDGE=bridge_path)
+    watch = H.BridgeWatch(H.configured_bridge())
+    calls = []
+    real = watch.check
+
+    async def check():
+        calls.append(time.monotonic())
+        if len(calls) in (2, 3):                                    # twice in a row: logged once
+            raise OverflowError("date value out of range")
+        return await real()
+
+    monkeypatch.setattr(watch, "check", check)
+
+    async def main():
+        task = asyncio.create_task(watch.run(0.02))
+        assert await until(lambda: len(calls) >= 6)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(main())
+    assert capsys.readouterr().err.splitlines() == [
+        "Frank bridge: not reachable", "Frank bridge: status check failed (OverflowError)", "Frank bridge: not reachable"]
+
+
+@pytest.mark.parametrize("dot,fallback,expect", [("1", "1", "on, Cairn fallback on"), ("1", "0", "on, Cairn fallback off"),
+                                                 ("0", "1", "on, Cairn fallback off")])
+def test_serve_names_the_bridge_and_watches_it(monkeypatch, tmp_path, capsys, bridge_path, dot, fallback, expect):
+    pytest.importorskip("websockets")
+    H = load_hub(monkeypatch, tmp_path, HUB_LISTEN="127.0.0.1:0", HUB_DOT=dot, HUB_DOT_AGENT_ID=str(uuid.uuid4()),
+                 HUB_DOT_TOKEN_FILE=str(tmp_path / "profile"), HUB_DOT_COLLECTION=str(tmp_path / "collection"),
+                 HUB_FRANK_BRIDGE=bridge_path, HUB_FRANK_FALLBACK=fallback)
+    monkeypatch.setattr(H, "HomeAssistant", lambda url_file: None)
+    seen = []
+
+    async def gather_a_while(hub):
+        seen.append((hub.frank_on(), hub.bridge is not None))
+        await asyncio.sleep(0.3)
+
+    monkeypatch.setattr(H.Hub, "keep_gathering", gather_a_while)
+
+    async def main():
+        fb = await FakeBridge(bridge_path, status={"type": "status", "subscribed": False, "expires": None, "in_flight": 0}).start()
+        await asyncio.wait_for(H.serve(), 10)
+        await fb.stop()
+
+    asyncio.run(main())
+    lines = capsys.readouterr().err.splitlines()
+    start = next(i for i, l in enumerate(lines) if l.startswith("rsp-hub: listening on"))
+    assert lines[start].endswith("; Frank bridge %s" % expect)
+    assert lines[start + 1:] == ["Frank bridge: no active subscription"]
+    assert seen == [(True, True)]
+
+
+def test_bridge_settings_default_to_today_and_are_documented(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    assert H.FRANK_BRIDGE == "" and H.FRANK_FALLBACK is True and H.configured_bridge() is None
+    assert H.Hub(ha=None, agents=[], tips=lambda f: []).frank_on() is False
+    for value, on in (("1", True), ("0", False), ("yes", False)):
+        assert load_hub(monkeypatch, tmp_path, HUB_FRANK_FALLBACK=value).FRANK_FALLBACK is on
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/test")
+    H = load_hub(monkeypatch, tmp_path, HUB_FRANK_BRIDGE="$XDG_RUNTIME_DIR/rsp-frank-bridge/hub.sock")
+    assert H.configured_bridge().path == "/run/user/test/rsp-frank-bridge/hub.sock"
+    settings = (HUB.parent / "rsp-hub.env").read_text().splitlines()
+    assert "HUB_FRANK_BRIDGE=" in settings and "HUB_FRANK_FALLBACK=1" in settings
+    readme = (HUB.parents[1] / "README.md").read_text()
+    bullet = " ".join(readme.split("- **Ask Frank.**", 1)[1].split("\n- **", 1)[0].split())
+    for words in ("`HUB_FRANK_BRIDGE`", "`HUB_FRANK_FALLBACK=1`", "`HUB_FRANK_FALLBACK=0`", "hub/rsp-frank-bridge.md",
+                  "Cairn keeps them as a shared note", "`cairn after bridge <reason>`"):
+        assert words in bullet, words

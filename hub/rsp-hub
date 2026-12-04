@@ -52,6 +52,8 @@ DOT_POLL = 1.0                                     # how often to ask Cairn whet
 DOT_WAKE_FILE = os.path.expanduser(env("HUB_DOT_WAKE_FILE", ""))   # the connector's subscriptions; empty = no watch
 DOT_WAKE_SUMMARY = env("HUB_DOT_WAKE_SUMMARY", DOT_SUMMARY)
 DOT_WAKE_CHECK = os.environ.get("HUB_DOT_WAKE_CHECK_S", "")       # read by wake_interval()
+FRANK_BRIDGE = os.path.expanduser(os.path.expandvars(env("HUB_FRANK_BRIDGE", "")))  # its socket; empty = no bridge
+FRANK_FALLBACK = env("HUB_FRANK_FALLBACK", "1") == "1"   # Cairn when the bridge cannot take a request
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
@@ -471,6 +473,170 @@ def configured_wake(dot):
     """The wake watch, when the Dot is on and HUB_DOT_WAKE_FILE is set."""
     return WakeWatch(DOT_WAKE_FILE, DOT_WAKE_SUMMARY) if dot is not None and DOT_WAKE_FILE else None
 
+# ---- the Frank bridge (hub/rsp-frank-bridge.md) -------------------------------------------
+# A local MCP server that hands "ask Frank" to the Dot inside the event and takes the answer
+# back from one tool call; nothing about a request outlives it. The hub talks to it over a Unix
+# socket: one JSON object per line, one request per connection; closing the connection cancels
+# the request. Only the id, the mode and the words go to it, never frank_prompt.
+BRIDGE_LINE_MAX = 8 * 1024
+BRIDGE_REASONS = ("no_subscription", "callback_failed", "busy", "bad_request")
+BRIDGE_TTL = (5, 120)               # the ttl_s the bridge takes
+BRIDGE_CHECK = 60.0                 # how often to ask the bridge for its status (seconds)
+BRIDGE_STATUS_WAIT = 5.0            # how long one status question may take
+BRIDGE_ENDS = {"expired": "expired at the bridge", "lost connection": "lost connection after accepted",
+               "protocol error": "protocol error after accepted", "the board had gone": "the board had gone"}
+
+class BridgeError(Exception):
+    """`why` is fixed words for the log: not reachable, closed, protocol error, refused <reason>,
+    lost connection."""
+    def __init__(self, why):
+        super().__init__(why)
+        self.why = why
+
+class BridgeDown(BridgeError):
+    """The bridge did not take the request, so the Cairn path still may."""
+
+class BridgeLost(BridgeError):
+    """The bridge accepted the request, then its answer did not come back. No fallback."""
+
+class BoardGone(Exception):
+    """The board's connection closed while it waited for Frank."""
+
+def aware_time(value):
+    """An RFC 3339 time with an offset, in UTC and with a local time for the log, or None."""
+    try:
+        t = datetime.datetime.fromisoformat(value) if isinstance(value, str) else None
+        if t is None or t.utcoffset() is None:
+            return None
+        t = t.astimezone(datetime.timezone.utc)
+        t.astimezone()
+        return t
+    except (ValueError, OverflowError):
+        return None
+
+class FrankBridge:
+    """The hub's side of the bridge's socket."""
+
+    def __init__(self, path):
+        self.path = path
+
+    async def connect(self):
+        try:
+            return await asyncio.open_unix_connection(self.path, limit=BRIDGE_LINE_MAX + 1)
+        except (OSError, ValueError):
+            raise BridgeDown("not reachable") from None
+
+    @staticmethod
+    async def send(writer, msg):
+        try:
+            writer.write(json.dumps(msg).encode() + b"\n")
+            await writer.drain()
+        except OSError:
+            raise BridgeDown("closed") from None
+
+    @staticmethod
+    async def receive(reader, rid=None):
+        """The next line: an object with a string type and, when `rid` is given, that id. A line
+        that is longer than BRIDGE_LINE_MAX, cut short or not that is a protocol error."""
+        try:
+            raw = await reader.readuntil(b"\n")
+        except asyncio.IncompleteReadError as e:
+            raise BridgeDown("protocol error" if e.partial else "closed") from None
+        except OSError:
+            raise BridgeDown("closed") from None
+        except (asyncio.LimitOverrunError, ValueError):
+            raise BridgeDown("protocol error") from None
+        try:
+            m = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise BridgeDown("protocol error") from None
+        if not isinstance(m, dict) or not isinstance(m.get("type"), str) or (rid is not None and m.get("id") != rid):
+            raise BridgeDown("protocol error")
+        return m
+
+    async def request(self, rid, mode, text, ttl_s, trace):
+        """Frank's reply as the Dot would give it: {"kind": "answer", "text": ...} or {"kind":
+        "none"}. Before "accepted": BridgeDown. After it: TimeoutError when the bridge says the
+        request expired, BridgeLost when the answer does not come back. The connection is closed
+        on every way out, cancellation included, so the bridge forgets the request."""
+        reader, writer = await self.connect()
+        try:
+            await self.send(writer, {"type": "request", "id": rid, "mode": mode, "text": text, "ttl_s": ttl_s})
+            first = await self.receive(reader, rid)
+            if first["type"] == "refused":
+                reason = first.get("reason")
+                raise BridgeDown("refused " + reason if reason in BRIDGE_REASONS else "protocol error")
+            if first["type"] != "accepted":
+                raise BridgeDown("protocol error")
+            trace.accepted = time.monotonic()
+            try:
+                last = await self.receive(reader, rid)
+            except BridgeDown as e:
+                last = {"type": "lost connection" if e.why == "closed" else e.why}
+            if last["type"] == "answer" and isinstance(last.get("text"), str):
+                return {"kind": "answer", "text": last["text"]}
+            if last["type"] == "none":
+                return {"kind": "none"}
+            trace.end = last["type"] if last["type"] in ("expired", "lost connection") else "protocol error"
+            raise asyncio.TimeoutError if trace.end == "expired" else BridgeLost(trace.end)
+        finally:
+            writer.transport.abort()
+
+    async def status(self):
+        """(subscribed, expires or None) from the bridge; BridgeDown when it cannot say."""
+        reader, writer = await self.connect()
+        try:
+            await self.send(writer, {"type": "status"})
+            m = await self.receive(reader)
+            subscribed, expires = m.get("subscribed"), aware_time(m.get("expires"))
+            if m["type"] != "status" or not isinstance(subscribed, bool) or (
+                    subscribed and m.get("expires") is not None and expires is None):
+                raise BridgeDown("protocol error")
+            return subscribed, expires if subscribed else None
+        finally:
+            writer.transport.abort()
+
+class BridgeWatch:
+    """Asks the bridge for its status now and every BRIDGE_CHECK seconds, and logs a line only
+    when the answer changes. Each question is bounded: a dead or slow bridge never holds up
+    the hub."""
+
+    def __init__(self, bridge):
+        self.bridge, self.said, self.failing = bridge, None, False
+
+    async def check(self):
+        try:
+            subscribed, expires = await asyncio.wait_for(self.bridge.status(), BRIDGE_STATUS_WAIT)
+        except BridgeDown as e:
+            line = "Frank bridge: status not understood" if e.why == "protocol error" else "Frank bridge: not reachable"
+        except asyncio.TimeoutError:
+            line = "Frank bridge: not reachable"
+        else:
+            line = ("Frank bridge: no active subscription" if not subscribed else
+                    "Frank bridge: subscription active until %s" % local_time(expires) if expires else
+                    "Frank bridge: subscription active")
+        if line != self.said:
+            log(line)
+            self.said = line
+        return line
+
+    async def run(self, every=None):
+        while True:
+            try:
+                await self.check()
+                self.failing = False
+            except Exception as e:
+                if not self.failing:
+                    log("Frank bridge: status check failed (%s)" % type(e).__name__)
+                # What was said before no longer holds; the next good check says what it finds.
+                self.failing, self.said = True, None
+            await asyncio.sleep(BRIDGE_CHECK if every is None else every)
+
+def configured_bridge():
+    """The bridge client, when HUB_FRANK_BRIDGE names its socket."""
+    return FrankBridge(FRANK_BRIDGE) if FRANK_BRIDGE else None
+
+
 def frank_prompt(mode, text):
     what = ("The person said this for you, Frank. Take note of it, or act on it as you would "
             "for them, and acknowledge it in one short sentence." if mode == "tell" else
@@ -526,6 +692,14 @@ class FrankTrace:
         self.published = self.ended = None      # monotonic times
         self.event = self.state = self.status = None
         self.sent = self.read = self.not_json = False
+        # With a bridge configured: cairn after bridge <why> | bridge | bridge <why>, no fallback
+        # (or no Cairn Dot). None without a bridge, where every request goes through Cairn.
+        self.path = self.bridge_id = self.accepted = self.end = None
+
+    @property
+    def cairn(self):
+        """Whether the request went (or would go) through Cairn."""
+        return self.path is None or self.path.startswith("cairn")
 
     def log(self, what):
         log("Frank %s %s: %s" % (self.id, self.mode, what))
@@ -547,6 +721,12 @@ class FrankTrace:
 
     def stages(self):
         parts = []
+        if self.path == "bridge":
+            parts.append("bridge " + self.bridge_id[:8])
+            if self.accepted is not None:
+                parts.append("accepted +%.1f s" % self.since(self.accepted))
+        elif self.path:
+            parts.append(self.path)
         if self.published is not None:
             parts.append("published +%.1f s" % self.since(self.published))
         if self.ended is not None:
@@ -557,8 +737,14 @@ class FrankTrace:
 
     def reached(self, in_time=False):
         """How far a request got that ended without a reply to judge."""
+        if not self.cairn:
+            if self.path != "bridge":
+                return "not taken" + self.stages()
+            return (BRIDGE_ENDS.get(self.end) or "%s%s" % ("not accepted" if self.accepted is None else
+                    "accepted but not answered", " in time" if in_time else "")) + self.stages()
         if self.published is None:
-            return "not published" + (" (Cairn %s)" % self.status if self.status else "")
+            known = [p for p in (self.path, self.status and "Cairn " + self.status) if p]
+            return "not published" + (" (%s)" % "; ".join(known) if known else "")
         cairn = "; Cairn %s" % self.status if self.status else ""
         if self.ended is None:
             return "published but not handled%s%s%s" % (" in time" if in_time else "", self.stages(), cairn)
@@ -587,8 +773,9 @@ def dot_note(result):
 
 # ---- the hub ------------------------------------------------------------------------------
 class Hub:
-    def __init__(self, ha=None, agents=None, tips=ask_tips, dot=None, wake=None):
+    def __init__(self, ha=None, agents=None, tips=ask_tips, dot=None, wake=None, bridge=None):
         self.dot = dot
+        self.bridge = bridge          # the Frank bridge (FrankBridge), or None
         self.wake, self.wake_task = wake, None
         self.ha = ha
         self.agents = agents if agents is not None else [Personal(), Weather()] + ([Agenda()] if CALENDARS else [])
@@ -625,7 +812,7 @@ class Hub:
                 log("tips: %r" % e)
             log("facts v%d: %d lines, %d tips: %s" % (self.version, sum(map(len, self.facts.values())),
                 len(self.tips), " | ".join("%s %s" % (t["tip"], t["topics"]) for t in self.tips)))
-            await self.broadcast({"type": "prefetch", "text": self.prefetch_text(), "version": self.version, "frank": self.dot is not None})
+            await self.broadcast({"type": "prefetch", "text": self.prefetch_text(), "version": self.version, "frank": self.frank_on()})
         return changed
 
     def wake_status(self):
@@ -646,6 +833,56 @@ class Hub:
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    def frank_on(self):
+        """Whether "ask Frank" can go anywhere: the board's frank flag."""
+        return self.dot is not None or self.bridge is not None
+
+    async def frank_request(self, ws, mode, text, trace):
+        """Frank's reply in the Dot's form, through the bridge when it is configured and takes
+        the request, otherwise through Cairn. One deadline, HUB_FRANK_TTL_S from the request's
+        arrival, covers both. After the bridge has accepted there is no second try: that would
+        double the wait and could bring two answers."""
+        deadline = trace.start + FRANK_TTL
+        if self.bridge is not None:
+            try:
+                return await self.by_bridge(ws, mode, text, trace, deadline)
+            except BridgeDown as e:
+                if self.dot is None or not FRANK_FALLBACK:
+                    trace.path = "bridge %s, %s" % (e.why, "no Cairn Dot" if self.dot is None else "no fallback")
+                    raise
+                trace.path = "cairn after bridge " + e.why
+                # Cairn keeps the words as a shared note: the log shows every time it happens.
+                trace.log("bridge %s; asking through Cairn instead, which keeps the words (%.1f s left)" % (
+                    e.why, max(0.0, deadline - time.monotonic())))
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise asyncio.TimeoutError
+        expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=left)
+        return await asyncio.wait_for(self.dot.request(frank_prompt(mode, text), expires.isoformat()), left)
+
+    async def by_bridge(self, ws, mode, text, trace, deadline):
+        """One request through the bridge, until the deadline or until the board disconnects;
+        either ends the request and closes its connection."""
+        trace.path, trace.bridge_id = "bridge", uuid.uuid4().hex
+        ttl = min(max(int(deadline - time.monotonic()), BRIDGE_TTL[0]), BRIDGE_TTL[1])
+        request = asyncio.ensure_future(self.bridge.request(trace.bridge_id, mode, text, ttl, trace))
+        closed = getattr(ws, "wait_closed", None)            # the board's connection, when served
+        gone = asyncio.ensure_future(closed()) if closed else None
+        waits = {request} | ({gone} if gone else set())
+        try:
+            done, _ = await asyncio.wait(waits, timeout=max(0.0, deadline - time.monotonic()),
+                                         return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in waits:
+                t.cancel()
+            await asyncio.gather(*waits, return_exceptions=True)
+        if request in done:
+            return request.result()
+        if gone in done:
+            trace.end = "the board had gone"
+            raise BoardGone
+        raise asyncio.TimeoutError
 
     async def keep_gathering(self):
         while True:
@@ -727,17 +964,16 @@ class Hub:
         trace = FrankTrace(rid, mode)
         bound = None
         try:
-            if self.dot is None:
+            if not self.frank_on():
                 trace.log("not sent (no Dot configured)")
                 raise LookupError("Frank is not connected to the hub")
             if not text:
                 trace.log("not sent (nothing to pass on)")
                 raise ValueError("nothing to pass on")
             trace.log("%d words" % len(text.split()))
-            bound = FRANK_TRACE.set(trace)      # unbound in finally: later requests here are not this one
+            bound = FRANK_TRACE.set(trace)      # unbound in finally, on every path, the bridge's too
             trace.sent = True
-            expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=FRANK_TTL)
-            result = await asyncio.wait_for(self.dot.request(frank_prompt(mode, text), expires.isoformat()), FRANK_TTL)
+            result = await self.frank_request(ws, mode, text, trace)
             answer, verdict = judge_reply(result)
             if trace.ended is not None and not trace.read:
                 trace.log("finished in %.1f s%s; delivery %s without a result" % (trace.since(), trace.stages(), trace.state))
@@ -749,7 +985,7 @@ class Hub:
                 reply["error"] = "Frank had nothing to say about that."
         except asyncio.TimeoutError:
             # The request went out anyway: a Dot in an open chat answers without being woken.
-            asleep = self.wake_status() == "none"
+            asleep = trace.cairn and self.wake_status() == "none"
             trace.log("did not answer within %.0f s, %s%s" % (FRANK_TTL, trace.reached(in_time=True),
                                                              "; no active wake subscription" if asleep else ""))
             if asleep:
@@ -883,7 +1119,7 @@ class Hub:
         self.clients.add(ws)
         log("client %s connected" % (hello.get("client") or "?"))
         try:
-            await ws.send(json.dumps({"type": "prefetch", "text": self.prefetch_text(), "version": self.version, "frank": self.dot is not None}))
+            await ws.send(json.dumps({"type": "prefetch", "text": self.prefetch_text(), "version": self.version, "frank": self.frank_on()}))
             async for raw in ws:
                 await self.on_message(ws, json.loads(raw))
         except Exception as e:
@@ -897,16 +1133,23 @@ class Hub:
 async def serve():
     import websockets
     dot = configured_dot()
-    hub = Hub(HomeAssistant(HA_URL_FILE), dot=dot, wake=configured_wake(dot))
+    bridge = configured_bridge()
+    hub = Hub(HomeAssistant(HA_URL_FILE), dot=dot, wake=configured_wake(dot), bridge=bridge)
     host, port = LISTEN.rsplit(":", 1)
     async with websockets.serve(hub.serve_client, host, int(port), max_size=2**20):
+        watch = None
         try:
             wake = await hub.watch_wake()
-            log("rsp-hub: listening on %s; agents %s; calendars %d; Dot %s; wake %s" % (
-                LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS), "on" if hub.dot else "off", wake))
+            watch = asyncio.create_task(BridgeWatch(bridge).run()) if bridge else None
+            log("rsp-hub: listening on %s; agents %s; calendars %d; Dot %s; wake %s; Frank bridge %s" % (
+                LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS), "on" if hub.dot else "off", wake,
+                ("on, Cairn fallback %s" % ("on" if FRANK_FALLBACK and dot else "off")) if bridge else "off"))
             await hub.keep_gathering()
         finally:
             await hub.stop_wake()
+            if watch is not None:
+                watch.cancel()
+                await asyncio.gather(watch, return_exceptions=True)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
