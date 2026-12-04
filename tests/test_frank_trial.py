@@ -141,6 +141,21 @@ def test_asks_and_tells_are_used_in_turn_and_answers_shown_when_asked(monkeypatc
     t.assert_private(out + err, answers=True)
 
 
+class NothingOnSecond(StandInDot):
+    async def request(self, prompt, expires_at):
+        answer = await super().request(prompt, expires_at)
+        return {"kind": "none"} if len(self.prompts) == 2 else answer
+
+
+def test_the_hubs_error_sentence_is_the_trials_result(monkeypatch, tmp_path):
+    t = Setup(monkeypatch, tmp_path, NothingOnSecond())
+    code, out, err, _ = t.run("-n", "3", "--gap", "0", "--wait", "10")
+    assert code == 1, err
+    assert [said for *_, said in trials(out)] == ["answer", "Frank had nothing to say about that.", "answer"]
+    assert "3 trials, 2 answered" in out
+    t.assert_private(out + err)
+
+
 class FirstTimesOut(StandInDot):
     """The first request is answered only once the second has arrived, so its late reply
     reaches the tool while the tool waits for the second; the second is answered after it."""
