@@ -250,6 +250,25 @@ spoken.
   suggestion per turn and two per conversation; one not said within 25 s is dropped. It goes in
   as a labelled note, which Gemini speaks in its own words. A silent note does not make Gemini
   volunteer anything (tested 2026-12-04).
+- **Optional personal Dot (Cairn).** During an open session the hub asks a configured Dot
+  for a brief fact or suggestion. It sends a session-opening cue or up to six general topic
+  words from a fixed list, such as `weather` and `tomorrow`. Speech, audio, assistant replies
+  and Home Assistant records stay out of these requests. Cairn retains cues and completions
+  as shareable notes. The Dot should contribute only information suitable for that store.
+  The connector polls on an active ChatGPT turn. Its online status alone does not wake a Dot.
+- **Dot response format.** The hub expects the Dot to complete the request in Cairn with
+  `reply=false` and a JSON body, such as `{"kind":"fact","text":"A ride is planned."}`,
+  `{"kind":"nudge","text":"Pack a shell.","topics":["ride","rain"]}` or `{"kind":"none"}`.
+  Each note fits on one line of up to 240 characters. Suggestions have one to six distinct
+  lowercase topic words and use the same topic matching as local tips. Facts go to Gemini as
+  silent background at the next quiet moment. Both share the local tips' turn and conversation
+  limits. The hub reads only the configured Dot's completion of its own request. A new
+  conversation, a new user turn or expiry ends the wait. The board drops expired offers.
+- **Enable the Dot.** Set `HUB_DOT=1`, `HUB_DOT_AGENT_ID` to the connector's agent UUID,
+  `HUB_DOT_TOKEN_FILE` to the existing publisher profile's token-file path and
+  `HUB_DOT_COLLECTION` to its existing Cairn collection path in the hub environment.
+  The service needs the `cairn` CLI on its path. Use a board version that advertises quiet
+  offers. The default is `HUB_DOT=0`.
 - **Connection.** The board connects to `ASSIST_HUB` (a WebSocket) with `ASSIST_HUB_TOKEN`, both
   in `/etc/default/rsp-assistant.local`. Without the hub the conversation works as before.
 

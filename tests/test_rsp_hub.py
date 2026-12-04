@@ -161,14 +161,23 @@ def test_hub_refuses_a_client_without_the_token(monkeypatch, tmp_path):
     asyncio.run(main())
 
 
-def test_hub_assistant_and_gemini_together(monkeypatch, tmp_path):
+@pytest.mark.parametrize("source", ["agenda", "dot"])
+def test_hub_assistant_and_gemini_together(monkeypatch, tmp_path, source):
     """"How's the weather tomorrow?": the session starts with the background; the hub hears the
     words, the bib tip is offered, and the board says it after the forecast, not over it."""
     pytest.importorskip("websockets")
     from websockets.asyncio.server import serve
     H = load_hub(monkeypatch, tmp_path, HUB_CALENDARS="calendar.a")
-    hub = H.Hub(ha=FakeHA(), tips=lambda facts: [
-        {"tip": "It's 42 at seven tomorrow, so wear the long bibs for the ride.", "topics": ["weather", "ride", "tomorrow"]}])
+    tip = "Wear the long bibs for the ride."
+    cues = []
+
+    class StandInDot:
+        async def contribute(self, topics, expires_at):
+            cues.append(topics)
+            return {"kind": "nudge", "text": tip, "topics": ["weather", "tomorrow"]}
+
+    hub = H.Hub(ha=FakeHA(), dot=StandInDot() if source == "dot" else None, tips=lambda facts:
+                [{"tip": tip, "topics": ["weather", "ride", "tomorrow"]}] if source == "agenda" else [])
     log = {"context": None, "texts": [], "reply_sent_at": None}
 
     async def gemini(ws):
@@ -213,6 +222,146 @@ def test_hub_assistant_and_gemini_together(monkeypatch, tmp_path):
 
     assert log["context"].startswith("(It is now ") and "Bike ride" in log["context"]
     assert [t for _, t in log["texts"]][0] == "how's the weather tomorrow?"
-    assert len(log["texts"]) == 2 and "long bibs" in log["texts"][1][1] and "agenda agent" in log["texts"][1][1]
+    assert len(log["texts"]) == 2 and "long bibs" in log["texts"][1][1] and source + " agent" in log["texts"][1][1]
+    assert cues == ([["weather", "tomorrow"]] if source == "dot" else [])
     # the 1 s forecast had played (plus the tail) before the tip was sent
     assert log["texts"][1][0] - log["reply_sent_at"] >= 1.2
+
+
+def test_dot_fact_waits_for_quiet_and_uses_shared_allowance(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path, HUB_MAX_NUDGES="1")
+    A = load_assistant(monkeypatch, tmp_path)
+    board = A.Session("weather")
+    sent = []
+    board.hub = type("Link", (), {"send": sent.append})()
+    board.ws = FakeClient()
+    cue = []
+
+    class Dot:
+        async def contribute(self, topics, expires_at):
+            cue.append(topics)
+            return {"kind": "fact", "text": "There is a ride planned."}
+
+    hub = H.Hub(agents=[], dot=Dot())
+    peer = FakeClient()
+
+    async def main():
+        await hub.on_message(peer, {"type": "heard", "text": "weather before a session"})
+        assert hub.sessions[peer]["task"] is None
+        await hub.on_message(peer, {"type": "session", "state": "open", "id": board.hub_id, "quiet_offers": True})
+        await hub.on_message(peer, {"type": "heard", "text": "secret phrase; weather tomorrow"})
+        await hub.on_message(peer, {"type": "said", "text": "unrelated private answer"})
+        await hub.sessions[peer]["task"]
+        assert cue == [["weather", "tomorrow"]]
+        offer, = peer.sent
+        assert offer["type"] == "whisper" and offer["quiet"] and offer["session"] == board.hub_id
+        board.offer(dict(offer, session="old"))
+        assert not board.offers
+        board.offer(offer)
+        board.quiet = lambda: False
+        await board.nudge()
+        assert not board.ws.sent and not sent
+        board.quiet = lambda: True
+        await board.nudge()
+        fact, = board.ws.sent
+        context = fact["clientContent"]
+        assert context["turnComplete"] is False and "ride planned" in context["turns"][0]["parts"][0]["text"]
+        assert sent == [{"type": "delivered", "id": offer["id"], "channel": "whisper"}]
+        hub.tips = [{"tip": "Other weather tip.", "topics": ["weather"]}]
+        await hub.on_message(peer, {"type": "heard", "text": "weather now"})
+        assert len(peer.sent) == 1
+        assert hub.sessions[peer]["task"] is None
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("boundary", ["close", "replace", "next turn", "expire", "local tip"])
+def test_late_dot_cannot_bypass_turn_or_session(monkeypatch, tmp_path, boundary):
+    ttl = "0.15" if boundary == "expire" else "5"
+    H = load_hub(monkeypatch, tmp_path, HUB_NUDGE_TTL_S=ttl)
+    peer = FakeClient()
+
+    async def main():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class LateDot:
+            async def contribute(self, topics, expires_at):
+                started.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass    # Even a transport that finishes during cancellation cannot leak a late result.
+                return {"kind": "nudge", "topics": ["weather"], "text": "Late tip."}
+
+        hub = H.Hub(agents=[], dot=LateDot())
+        opening = {"type": "session", "state": "open", "id": "first", "quiet_offers": True}
+        await hub.on_message(peer, opening)
+        await hub.on_message(peer, {"type": "heard", "text": "weather"})
+        old = hub.sessions[peer]["task"]
+        await asyncio.wait_for(started.wait(), 2)
+        if boundary == "close":
+            await hub.on_message(peer, {"type": "session", "state": "closed"})
+        elif boundary == "replace":
+            await hub.on_message(peer, dict(opening, id="second"))
+        elif boundary == "next turn":
+            await hub.on_message(peer, {"type": "said"})
+            await hub.on_message(peer, {"type": "heard", "text": "weather again"})
+        elif boundary == "local tip":
+            hub.tips = [{"tip": "Local tip.", "topics": ["weather"]}]
+            await hub.on_message(peer, {"type": "heard", "text": "weather"})
+        if boundary != "expire":
+            release.set()
+        await asyncio.gather(old, return_exceptions=True)
+        assert [m["from"] for m in peer.sent] == (["agenda"] if boundary == "local tip" else [])
+        hub.end_session(peer)
+
+    asyncio.run(main())
+
+
+def test_dot_response_validation(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    for bad in (None, [], {"kind": "none"}, {"kind": "fact", "text": "a\nb"},
+                {"kind": "fact", "text": "x" * 241}, {"kind": "nudge", "text": "x", "topics": ["!"]},
+                {"kind": "nudge", "text": "x", "topics": ["ride", "riding"]}):
+        assert H.dot_note(bad) is None
+    assert H.configured_dot() is None
+
+
+@pytest.mark.parametrize("wrong_writer", [False, True])
+def test_cairn_dot_reads_only_the_target_deliverys_exact_result(monkeypatch, tmp_path, wrong_writer):
+    H = load_hub(monkeypatch, tmp_path)
+    dot = H.CairnDot(str(uuid.uuid4()), str(tmp_path / "profile"), str(tmp_path / "collection"))
+    ref = {"record_id": str(uuid.uuid4()), "version": 2}
+    note = {"kind": "fact", "text": "A ride is planned."}
+    event = {"event_id": str(uuid.uuid4())}
+    expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=25)).isoformat()
+    calls = []
+
+    async def call(*args, body=""):
+        calls.append(args[0])
+        if args[0] == "agent" and "remember" in args:
+            assert "General topics: ride" in body and "reply=false" in body and "--shareable" in args
+            return {"record_id": "source", "version": 1}
+        if args[0] == "publish":
+            assert args[args.index("--to") + 1] == dot.target
+            assert args[args.index("--admission-expires-at") + 1] == expires
+            assert args[args.index("--response-deadline") + 1] == expires
+            assert args[-3:] == ("--version", "1", "source")
+            return event
+        if args[0] == "event-status":
+            assert args == ("event-status", *dot.profile, event["event_id"])
+            return {"event": event, "deliveries": [
+                {"event": event, "consumer": dot.target, "state": "handled", "result": ref}]}
+        assert args == ("agent", *dot.profile, "history") and json.loads(body) == ref
+        return {"record_id": ref["record_id"], "versions": [
+            {"version": 2, "observed_writer": "unrelated" if wrong_writer else dot.target,
+             "payload_available": True, "body": json.dumps(note)}]}
+
+    monkeypatch.setattr(dot, "call", call)
+    if wrong_writer:
+        with pytest.raises(ValueError, match="unrelated result"):
+            asyncio.run(dot.contribute(["ride"], expires))
+    else:
+        assert asyncio.run(dot.contribute(["ride"], expires)) == note
+    assert calls == ["agent", "publish", "event-status", "agent"]

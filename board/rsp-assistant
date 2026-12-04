@@ -32,7 +32,7 @@ person says goodbye; a falling two-note chime marks the end.
 Settings come from the environment (/etc/default/rsp-assistant and .local); see that file.
 """
 import argparse, asyncio, base64, collections, datetime, json, os, queue, re, signal, socket, subprocess
-import sys, threading, time
+import sys, threading, time, uuid
 import urllib.parse, urllib.request
 
 import numpy as np
@@ -571,6 +571,7 @@ TOOLS = [{"functionDeclarations": [
 
 class Session:
     def __init__(self, first_text, heard_at=None, mic=None, warm=None, hub=None):
+        self.hub_id = uuid.uuid4().hex
         self.first_text = first_text
         self.heard_at = heard_at     # clock time the wake utterance ended, if rsp-stt said
         self.mic, self.warm, self.hub = mic, warm, hub
@@ -641,7 +642,7 @@ class Session:
                 await self.send(ws, {"realtimeInput": {"text": text}})
                 self.awaiting = time.monotonic()
                 if self.hub is not None:
-                    self.hub.send({"type": "session", "state": "open", "id": id(self)})
+                    self.hub.send({"type": "session", "state": "open", "id": self.hub_id, "quiet_offers": True})
                     if self.first_text:
                         self.hub.send({"type": "heard", "text": self.first_text})
                 return ws, how
@@ -664,13 +665,14 @@ class Session:
                 t.cancel()
         finally:
             if self.hub is not None:
-                self.hub.send({"type": "session", "state": "closed", "id": id(self)})
+                self.hub.send({"type": "session", "state": "closed", "id": self.hub_id})
             await close_quietly(ws)
 
     def offer(self, m):
-        """A nudge or whisper from the hub. A whisper goes in at once, silently; a nudge waits
-        for a quiet moment and is dropped when it is older than the hub allowed."""
-        if m.get("type") == "whisper" and self.ws is not None:
+        """Queue scoped background and suggestions for a quiet moment in this session."""
+        if "session" in m and m["session"] != self.hub_id:
+            return
+        if m.get("type") == "whisper" and not m.get("quiet") and self.ws is not None:
             asyncio.get_running_loop().create_task(self.send(self.ws, {"clientContent": {
                 "turns": [{"role": "user", "parts": [{"text": m.get("text", "")}]}], "turnComplete": False}}))
             self.hub.send({"type": "delivered", "id": m.get("id"), "channel": "whisper"})
@@ -688,14 +690,20 @@ class Session:
         while self.offers and self.offers[0][0] < now:
             _, m = self.offers.pop(0)
             log("hub: nudge %s expired before a quiet moment" % m.get("id"))
-            self.hub.send({"type": "delivered", "id": m.get("id"), "channel": "nudge", "outcome": "expired"})
+            self.hub.send({"type": "delivered", "id": m.get("id"), "channel": m["type"], "outcome": "expired"})
         if not self.offers or not self.quiet() or self.ws is None:
             return
         _, m = self.offers.pop(0)
+        if m["type"] == "whisper":
+            await self.send(self.ws, {"clientContent": {
+                "turns": [{"role": "user", "parts": [{"text": m["text"]}]}], "turnComplete": False}})
+            self.hub.send({"type": "delivered", "id": m.get("id"), "channel": "whisper"})
+            return
         await self.send(self.ws, {"realtimeInput": {"text": m.get("text", "")}})
         self.awaiting = time.monotonic()
         self.touch()
-        log("hub: nudge %s from %s: %s" % (m.get("id"), m.get("from", "?"), m.get("text", "")))
+        detail = "" if m.get("from") == "dot" else ": " + m.get("text", "")
+        log("hub: nudge %s from %s%s" % (m.get("id"), m.get("from", "?"), detail))
         self.hub.send({"type": "delivered", "id": m.get("id"), "channel": "nudge"})
 
     def on_event(self, kind, d):

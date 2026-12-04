@@ -22,7 +22,7 @@ and the tips that are spoken. Settings come from the environment (see rsp-hub.en
   rsp-hub                 # the service
   rsp-hub --show          # gather once and print what a session would be given
 """
-import argparse, asyncio, datetime, hmac, json, os, re, sys, time, urllib.error, urllib.request
+import argparse, asyncio, datetime, hmac, json, os, re, sys, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
 def env(name, default, cast=str):
@@ -241,9 +241,112 @@ def matches(topics, text):
     said = {stem(w) for w in WORDS.findall(text.lower())}
     return [t for t in topics if all(stem(w) in said for w in WORDS.findall(t))]
 
+# Cairn retains requests and results. Only these coarse cues may leave the hub.
+DOT_TOPICS = "weather forecast rain cold heat ride bike run walk clothes jacket agenda calendar travel commute today tomorrow".split()
+
+class CairnDot:
+    def __init__(self, agent_id, token_file, repo):
+        self.target = "agent/" + str(uuid.UUID(agent_id))
+        self.profile = ["--token-file", os.path.expanduser(token_file)]
+        self.repo = os.path.expanduser(repo)
+
+    async def call(self, *args, body=""):
+        proc = await asyncio.create_subprocess_exec(
+            "cairn", *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL)
+        try:
+            raw, _ = await proc.communicate(body.encode())
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+        envelope = json.loads(raw)
+        if proc.returncode or not envelope["ok"]:
+            code = envelope.get("status", "")
+            if not isinstance(code, str) or not re.fullmatch("[A-Z_]{1,60}", code):
+                code = "FAILED"
+            log("Dot Cairn %s: %s" % (args[0], code))
+            raise RuntimeError("Cairn request failed")
+        return envelope["data"]
+
+    async def contribute(self, topics, expires_at):
+        publish_id = str(uuid.uuid4())
+        cue = "General topics: " + ", ".join(topics) if topics else "Conversation opened."
+        prompt = (
+            "Voice enrichment. " + cue + " Supply at most one short note useful now and suitable "
+            "for retained shared Cairn memory. Omit identifying or sensitive details. "
+            "Complete in Cairn with reply=false and only a JSON object as the result body: "
+            '{"kind":"fact","text":"brief background"}, '
+            '{"kind":"nudge","text":"brief suggestion","topics":["word","word"]}, or {"kind":"none"}. '
+            "Use literal topic words for suggestions. Provide information only. Do not take actions.")
+        source = await self.call("agent", *self.profile, "remember", "--repo", self.repo,
+                                 "--task", "coordination/" + publish_id, "--request-id", str(uuid.uuid4()),
+                                 "--shareable", "--stdin", body=prompt)
+        event = await self.call("publish", *self.profile, "--repo", self.repo, "--request-id", publish_id,
+                                "--to", self.target, "--kind", "request", "--summary", "Voice enrichment",
+                                "--admission-expires-at", expires_at, "--response-deadline", expires_at,
+                                "--response-policy", "all", "--version", str(source["version"]), source["record_id"])
+        event_id = event["event_id"]
+        log("Dot request %s published" % event_id)
+        while True:
+            await asyncio.sleep(1)
+            status = await self.call("event-status", *self.profile, event_id)
+            delivery, = status["deliveries"]
+            if (status["event"]["event_id"] != event_id or delivery["consumer"] != self.target
+                    or delivery["event"]["event_id"] != event_id):
+                raise ValueError("unrelated delivery")
+            if delivery["state"] not in ("pending", "leased"):
+                break
+        if delivery["state"] != "handled" or not delivery.get("result"):
+            return None
+        ref = delivery["result"]
+        result = await self.call("agent", *self.profile, "history", body=json.dumps(ref))
+        record, = result["versions"]
+        if (result["record_id"] != ref["record_id"] or record["version"] != ref["version"]
+                or record["observed_writer"] != self.target or not record["payload_available"]):
+            raise ValueError("unrelated result")
+        return json.loads(record["body"])
+
+def configured_dot():
+    if env("HUB_DOT", "0") != "1":
+        return None
+    try:
+        profile = os.environ["HUB_DOT_TOKEN_FILE"]
+        collection = os.environ["HUB_DOT_COLLECTION"]
+        if not profile or not collection:
+            raise ValueError("missing Cairn settings")
+        return CairnDot(os.environ["HUB_DOT_AGENT_ID"], profile, collection)
+    except (KeyError, ValueError):
+        log("Dot disabled: check the recipient, profile path and collection settings")
+        return None
+
+def dot_note(result):
+    """Return only the supported plain text fields from this completion."""
+    if not isinstance(result, dict) or result.get("kind") not in ("fact", "nudge"):
+        return None
+    text = result.get("text")
+    if not isinstance(text, str) or not text.strip() or len(text) > 240 or not text.isprintable():
+        return None
+    topics = []
+    if result["kind"] == "nudge":
+        words = result.get("topics")
+        if not isinstance(words, list) or not 1 <= len(words) <= 6:
+            return None
+        for w in words:
+            if not isinstance(w, str) or not re.fullmatch("[a-z]{2,24}", w):
+                return None
+            if stem(w) in {stem(t) for t in topics}:
+                return None
+            topics.append(w)
+    return result["kind"], text.strip(), topics
+
 # ---- the hub ------------------------------------------------------------------------------
 class Hub:
-    def __init__(self, ha=None, agents=None, tips=ask_tips):
+    def __init__(self, ha=None, agents=None, tips=ask_tips, dot=None):
+        self.dot = dot
         self.ha = ha
         self.agents = agents if agents is not None else [Personal(), Weather()] + ([Agenda()] if CALENDARS else [])
         self.tips_fn = tips
@@ -292,41 +395,121 @@ class Hub:
             except Exception:
                 self.clients.discard(ws)
 
+    @staticmethod
+    def session_state(session_id=None):
+        return dict(heard="", nudged=set(), count=0, turn_done=False, turn_nudged=False,
+                    task=None, requests=0, asked=None, session=session_id)
+
+    def end_session(self, ws):
+        s = self.sessions.pop(ws, None)
+        if s and s["task"]:
+            s["task"].cancel()
+
     async def on_message(self, ws, m):
-        s = self.sessions.setdefault(ws, {"heard": "", "nudged": set(), "count": 0})
         kind = m.get("type")
         if kind == "session":
+            self.end_session(ws)
             if m.get("state") == "open":
-                s.update(heard="", nudged=set(), count=0)
+                sid = m.get("id") if m.get("quiet_offers") is True else None
+                s = self.sessions[ws] = self.session_state(sid)
+                self.ask_dot(ws, s)
             log("session %s %s" % (m.get("id", "?"), m.get("state")))
-        elif kind == "heard":
-            s["heard"] += " " + m.get("text", "")
-            await self.consider(ws, s)
-        elif kind == "said":
-            s["heard"], s["turn_nudged"] = "", False    # the next person turn starts after the reply
         elif kind == "delivered":
             log("delivered %s via %s: %s" % (m.get("id"), m.get("channel"), m.get("outcome", "ok")))
+        elif kind in ("heard", "said"):
+            # Local tips also work if the board reconnected midway through a session.
+            if ws not in self.sessions:
+                self.sessions[ws] = self.session_state()
+            s = self.sessions[ws]
+            if kind == "heard":
+                if s["turn_done"]:
+                    if s["task"]:
+                        s["task"].cancel()
+                    s.update(turn_done=False, heard="", turn_nudged=False, task=None, asked=None)
+                s["heard"] += " " + m.get("text", "")
+                await self.consider(ws, s)
+                self.ask_dot(ws, s)
+            elif kind == "said":
+                # A delayed Dot reply still belongs to this turn until the person speaks again.
+                s["turn_done"] = True
+
+    def ask_dot(self, ws, s):
+        if (self.dot is None or s["session"] is None or s["turn_nudged"] or s["count"] >= MAX_NUDGES
+                or s["requests"] >= 1 + MAX_NUDGES or s["asked"]):
+            return
+        if s["heard"] and not matches(DOT_TOPICS, s["heard"]):
+            return
+        if s["task"]:
+            # Transcription arrived after we published a generic opening request. A topical
+            # request can still help this turn. The old delivery expires at its original deadline.
+            if s["asked"] != [] or not s["heard"]:
+                return
+            s["task"].cancel()
+        s["asked"] = None
+        s["task"] = asyncio.create_task(self.dot_for_turn(ws, s))
+
+    async def dot_for_turn(self, ws, s):
+        try:
+            # The board sends transcription fragments. Coalesce the opening and first words.
+            await asyncio.sleep(0.4)
+            if s["turn_nudged"] or s["count"] >= MAX_NUDGES:
+                return
+            topics = matches(DOT_TOPICS, s["heard"])[:6]
+            s["asked"] = topics
+            s["requests"] += 1
+            started = time.monotonic()
+            expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=NUDGE_TTL)
+            result = await asyncio.wait_for(self.dot.contribute(topics, expires.isoformat()), NUDGE_TTL)
+            remaining = NUDGE_TTL - (time.monotonic() - started)
+            if self.sessions.get(ws) is not s or remaining <= 0 or asyncio.current_task() is not s["task"]:
+                return
+            note = dot_note(result)
+            if note:
+                kind, text, topics = note
+                if kind == "fact" or self.relevant(topics, s):
+                    if await self.offer(ws, s, text, "dot", "dot-%d" % s["requests"], kind, remaining):
+                        log("Dot contribution accepted in %.2f s" % (time.monotonic() - started))
+        except asyncio.TimeoutError:
+            log("Dot request expired")
+        except Exception as e:
+            # An unavailable optional agent or disconnected board must not interrupt the voice.
+            log("Dot request unavailable (%s)" % type(e).__name__)
+        finally:
+            if s["task"] is asyncio.current_task():
+                s["task"] = None
+
+    @staticmethod
+    def relevant(topics, s):
+        return bool(topics) and len(matches(topics, s["heard"])) >= min(MIN_HITS, len(topics))
+
+    async def offer(self, ws, s, text, source, nid, kind, ttl):
+        if s["turn_nudged"] or s["count"] >= MAX_NUDGES or text in s["nudged"]:
+            return False
+        s["nudged"].add(text)
+        s["count"] += 1
+        s["turn_nudged"] = True
+        if s["task"] and s["task"] is not asyncio.current_task():
+            s["task"].cancel()
+        channel = "whisper" if kind == "fact" else "nudge"
+        msg = {"type": channel, "id": nid, "from": source, "expires_in": ttl}
+        if source == "dot":
+            msg.update(session=s["session"], quiet=True)
+        instruction = ("Use as background only." if kind == "fact" else "Mention it briefly only if it helps.")
+        msg["text"] = "(Note from the person's %s agent, not from the person: %s %s)" % (source, text, instruction)
+        await ws.send(json.dumps(msg))
+        if source == "dot":
+            log("%s %s offered by %s" % (channel, nid, source))
+        return True
 
     async def consider(self, ws, s):
-        """The arbiter for v0: a tip is worth saying when what the person said touches all the
-        words of one of its topics; one per turn, a few per session, each tip once."""
-        if s["count"] >= MAX_NUDGES or s.get("turn_nudged"):
+        if s["turn_nudged"] or s["count"] >= MAX_NUDGES:
             return
         for i, t in enumerate(self.tips):
-            key = t["tip"]
-            if key in s["nudged"]:
-                continue
-            hit = matches(t["topics"], s["heard"])
-            if len(hit) >= min(MIN_HITS, len(t["topics"])):
-                s["nudged"].add(key)
-                s["count"] += 1
-                s["turn_nudged"] = True
+            if self.relevant(t["topics"], s):
                 nid = "tip-%d-%d" % (self.version, i)
-                log("nudge %s (heard %s): %s" % (nid, ", ".join(hit), key))
-                await ws.send(json.dumps({"type": "nudge", "id": nid, "from": "agenda", "expires_in": NUDGE_TTL,
-                                          "text": "(Note from the person's agenda agent, not from the person: %s "
-                                                  "Mention it briefly only if it helps.)" % key}))
-                return
+                if await self.offer(ws, s, t["tip"], "agenda", nid, "nudge", NUDGE_TTL):
+                    log("nudge %s (heard %s): %s" % (nid, ", ".join(matches(t["topics"], s["heard"])), t["tip"]))
+                    return
 
     async def serve_client(self, ws):
         try:
@@ -348,11 +531,11 @@ class Hub:
             log("client: %r" % e)
         finally:
             self.clients.discard(ws)
-            self.sessions.pop(ws, None)
+            self.end_session(ws)
 
 async def serve():
     import websockets
-    hub = Hub(HomeAssistant(HA_URL_FILE))
+    hub = Hub(HomeAssistant(HA_URL_FILE), dot=configured_dot())
     host, port = LISTEN.rsplit(":", 1)
     async with websockets.serve(hub.serve_client, host, int(port), max_size=2**20):
         log("rsp-hub: listening on %s; agents %s; calendars %d" % (LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS)))
