@@ -47,6 +47,10 @@ MIN_HITS = env("HUB_MIN_TOPIC_HITS", 2, int)       # topics of a tip that must c
 NUDGE_TTL = env("HUB_NUDGE_TTL_S", 25.0, float)
 DOT_TTL = env("HUB_DOT_TTL_S", 45.0, float)
 FRANK_TTL = env("HUB_FRANK_TTL_S", 90.0, float)    # "ask Frank": the person is waiting for this one        # a woken Dot answered in 24 s (2026-12-04)
+DOT_SUMMARY = "Voice enrichment"                   # the Cairn summary of every request to the Dot
+DOT_WAKE_FILE = os.path.expanduser(env("HUB_DOT_WAKE_FILE", ""))   # the connector's subscriptions; empty = no watch
+DOT_WAKE_SUMMARY = env("HUB_DOT_WAKE_SUMMARY", DOT_SUMMARY)
+DOT_WAKE_CHECK = env("HUB_DOT_WAKE_CHECK_S", 60.0, float)
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
@@ -293,7 +297,7 @@ class CairnDot:
                                  "--task", "coordination/" + publish_id, "--request-id", str(uuid.uuid4()),
                                  "--shareable", "--stdin", body=prompt)
         event = await self.call("publish", *self.profile, "--repo", self.repo, "--request-id", publish_id,
-                                "--to", self.target, "--kind", "request", "--summary", "Voice enrichment",
+                                "--to", self.target, "--kind", "request", "--summary", DOT_SUMMARY,
                                 "--admission-expires-at", expires_at, "--response-deadline", expires_at,
                                 "--response-policy", "all", "--version", str(source["version"]), source["record_id"])
         event_id = event["event_id"]
@@ -329,6 +333,100 @@ def configured_dot():
     except (KeyError, ValueError):
         log("Dot disabled: check the recipient, profile path and collection settings")
         return None
+
+# ---- the Dot's wake subscription ---------------------------------------------------------
+# A Dot without an open chat wakes only through an MCP Events subscription that its Cairn
+# connector keeps in one owner-only JSON file: an object keyed by subscription id, each entry
+# with a Summary filter, an Expires time (RFC 3339) and also the callback URL and signing
+# secrets. Cairn grants at most 24 h and logs nothing; this watch is the hub's record of it.
+WAKE_FILE_MAX = 1 << 20
+
+def wake_state(path, summary, now):
+    """("active", expires) for the latest Expires after `now` (aware) among the entries with
+    this Summary; ("none", None) when the file has no such entry; ("unknown", None) when it is
+    missing, unreadable or not that shape. Only Summary and Expires are read from an entry."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(WAKE_FILE_MAX + 1)
+        subs = json.loads(raw) if len(raw) <= WAKE_FILE_MAX else None
+    except (OSError, ValueError, RecursionError):
+        return "unknown", None
+    if not isinstance(subs, dict):
+        return "unknown", None
+    latest = None
+    for sub in subs.values():
+        if not isinstance(sub, dict) or not isinstance(sub.get("Summary"), str):
+            return "unknown", None          # the format is Cairn's: a changed one is not "none"
+        if sub["Summary"] != summary:
+            continue
+        expires = sub.get("Expires")
+        try:
+            expires = datetime.datetime.fromisoformat(expires) if isinstance(expires, str) else None
+        except ValueError:
+            expires = None
+        if expires is None or expires.utcoffset() is None:
+            return "unknown", None
+        latest = expires if latest is None else max(latest, expires)
+    if latest is not None and latest > now:
+        return "active", latest
+    return "none", None
+
+def local_time(t):
+    return t.astimezone().strftime("%a %-d %b %H:%M %Z")
+
+class WakeWatch:
+    """Follows the wake subscription and logs a line when what it knows changes: active,
+    renewed, close to expiry (once per expiry value), lapsed, unreadable."""
+    WARNINGS = ((datetime.timedelta(minutes=15), "under 15 min"), (datetime.timedelta(hours=2), "under 2 h"))
+
+    def __init__(self, path, summary):
+        self.path, self.summary = path, summary
+        self.state, self.expires = None, None   # None until the first check
+        self.warned = {}                        # expires -> index of the closest warning given
+        self.failing = False
+
+    def check(self, now=None):
+        now = now or datetime.datetime.now(datetime.timezone.utc)
+        state, expires = wake_state(self.path, self.summary, now)
+        if state == "active":
+            if self.state == "active" and expires > self.expires:
+                log("Dot wake: subscription renewed; active until %s" % local_time(expires))
+            elif (self.state, self.expires) != (state, expires):
+                log("Dot wake: subscription active until %s (%.1f h left)" % (
+                    local_time(expires), (expires - now) / datetime.timedelta(hours=1)))
+            self.warned = {e: i for e, i in self.warned.items() if e > now}
+            # Only the closest warning: one already under 15 min is not also "under 2 h".
+            due = next((i for i, (limit, _) in enumerate(self.WARNINGS) if expires - now < limit), None)
+            if due is not None and due < self.warned.get(expires, len(self.WARNINGS)):
+                log("Dot wake: subscription expires in %s" % self.WARNINGS[due][1])
+                self.warned[expires] = due
+        elif state != self.state:
+            log("Dot wake: no active subscription; the Dot will not wake by itself" if state == "none"
+                else "Dot wake: cannot read the subscription state")
+        self.state, self.expires = state, expires
+        return state
+
+    def safe_check(self):
+        try:
+            self.check()
+            self.failing = False
+        except Exception as e:
+            if not self.failing:
+                log("Dot wake: check failed (%s)" % type(e).__name__)
+            self.failing = True
+        return self.state or "unknown"
+
+    async def run(self, every):
+        """Look again every `every` seconds until cancelled. The file is read off the event
+        loop and a failed check is logged once and skipped: the watch never stops the hub or
+        holds up a conversation."""
+        while True:
+            await asyncio.sleep(every)
+            await asyncio.to_thread(self.safe_check)
+
+def configured_wake(dot):
+    """The wake watch, when the Dot is on and HUB_DOT_WAKE_FILE is set."""
+    return WakeWatch(DOT_WAKE_FILE, DOT_WAKE_SUMMARY) if dot is not None and DOT_WAKE_FILE else None
 
 def frank_prompt(mode, text):
     what = ("The person said this for you, Frank. Take note of it, or act on it as you would "
@@ -374,8 +472,9 @@ def dot_note(result):
 
 # ---- the hub ------------------------------------------------------------------------------
 class Hub:
-    def __init__(self, ha=None, agents=None, tips=ask_tips, dot=None):
+    def __init__(self, ha=None, agents=None, tips=ask_tips, dot=None, wake=None):
         self.dot = dot
+        self.wake, self.wake_task = wake, None
         self.ha = ha
         self.agents = agents if agents is not None else [Personal(), Weather()] + ([Agenda()] if CALENDARS else [])
         self.tips_fn = tips
@@ -411,6 +510,18 @@ class Hub:
                 len(self.tips), " | ".join("%s %s" % (t["tip"], t["topics"]) for t in self.tips)))
             await self.broadcast({"type": "prefetch", "text": self.prefetch_text(), "version": self.version, "frank": self.dot is not None})
         return changed
+
+    def wake_status(self):
+        return "unwatched" if self.wake is None else self.wake.state or "unknown"
+
+    async def watch_wake(self):
+        """Look at the Dot's wake subscription once and keep watching it, when configured;
+        return the state for the start line."""
+        if self.wake is None:
+            return "unwatched"
+        state = await asyncio.to_thread(self.wake.safe_check)
+        self.wake_task = asyncio.create_task(self.wake.run(DOT_WAKE_CHECK))
+        return state
 
     async def keep_gathering(self):
         while True:
@@ -491,8 +602,13 @@ class Hub:
             else:
                 reply["error"] = "Frank had nothing to say about that."
         except asyncio.TimeoutError:
-            log("Frank did not answer within %.0f s" % FRANK_TTL)
-            reply["error"] = "Frank did not answer in time."
+            # The request went out anyway: a Dot in an open chat answers without being woken.
+            if self.wake_status() == "none":
+                log("Frank did not answer within %.0f s; no active wake subscription" % FRANK_TTL)
+                reply["error"] = "Frank did not answer in time; Frank is not being woken right now."
+            else:
+                log("Frank did not answer within %.0f s" % FRANK_TTL)
+                reply["error"] = "Frank did not answer in time."
         except Exception as e:
             log("Frank request failed (%s)" % type(e).__name__)
             reply["error"] = str(e) if isinstance(e, (LookupError, ValueError)) else "Frank could not be reached."
@@ -612,11 +728,13 @@ class Hub:
 
 async def serve():
     import websockets
-    hub = Hub(HomeAssistant(HA_URL_FILE), dot=configured_dot())
+    dot = configured_dot()
+    hub = Hub(HomeAssistant(HA_URL_FILE), dot=dot, wake=configured_wake(dot))
     host, port = LISTEN.rsplit(":", 1)
     async with websockets.serve(hub.serve_client, host, int(port), max_size=2**20):
-        log("rsp-hub: listening on %s; agents %s; calendars %d; Dot %s" % (
-            LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS), "on" if hub.dot else "off"))
+        wake = await hub.watch_wake()
+        log("rsp-hub: listening on %s; agents %s; calendars %d; Dot %s; wake %s" % (
+            LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS), "on" if hub.dot else "off", wake))
         await hub.keep_gathering()
 
 def main():

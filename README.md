@@ -273,6 +273,27 @@ spoken.
   wakes a subscribed Dot without an open chat. Woken that way it answered in about 24 s
   (tested 2026-12-04), so the hub waits `HUB_DOT_TTL_S` (45 s) for it instead of the 25 s
   given to local suggestions, and logs every answer, including "nothing to add".
+  The Dot is subscribed to `cairn.inbox.requested` with the summary filter `Voice enrichment`,
+  the summary of every hub request. Cairn grants a subscription for at most 24 h, drops it when
+  it expires and logs nothing about it. ChatGPT is documented to refresh a subscription before
+  it expires; until that is seen to happen, the owner renews it. Set `HUB_DOT_WAKE_FILE` to the
+  connector's subscription state file (`subscriptions.json` in its MCP Events state directory)
+  and the hub looks at it every `HUB_DOT_WAKE_CHECK_S` (60 s) for an entry with the summary
+  `HUB_DOT_WAKE_SUMMARY` (`Voice enrichment`). It reads only each entry's summary and expiry,
+  and logs a line only when that changes: `Dot wake: subscription active until …`,
+  `… subscription renewed; active until …`, `… expires in under 2 h` and `… in under 15 min`
+  (once per expiry), `… no active subscription; the Dot will not wake by itself` and
+  `… cannot read the subscription state`. The start line ends `wake active`, `none`, `unknown`
+  or `unwatched`. Requests still go out without a subscription, because a Dot in an open chat
+  still answers. When "ask Frank" then times out, the reply says that Frank is not being woken.
+  `HUB_DOT_WAKE_FILE` is empty by default, which turns the watch off.
+
+  **Renew the wake subscription** (owner):
+  1. In the Dot's chat, ask it to subscribe to `cairn.inbox.requested` with the exact summary
+     filter `Voice enrichment`, to handle each notification at once, and to complete the
+     request in Cairn with `reply=false` and the JSON reply.
+  2. Confirm in the hub log (`journalctl --user -u rsp-hub | grep 'Dot wake'`): the newest
+     line says `subscription active until` or `subscription renewed`, about 24 h ahead.
 - **Ask Frank.** "Ask Frank …" or "tell Frank …" goes to the Dot directly. Gemini has a
   `frank` tool and also calls it when a question depends on the person's own plans or history.
   The board sends the person's words to the hub, which passes them to the Dot through Cairn

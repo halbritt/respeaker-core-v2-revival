@@ -345,6 +345,7 @@ def test_cairn_dot_reads_only_the_target_deliverys_exact_result(monkeypatch, tmp
             return {"record_id": "source", "version": 1}
         if args[0] == "publish":
             assert args[args.index("--to") + 1] == dot.target
+            assert args[args.index("--summary") + 1] == H.DOT_SUMMARY == "Voice enrichment"
             assert args[args.index("--admission-expires-at") + 1] == expires
             assert args[args.index("--response-deadline") + 1] == expires
             assert args[-3:] == ("--version", "1", "source")
@@ -450,3 +451,198 @@ def test_ask_frank_without_a_dot_says_so(monkeypatch, tmp_path):
     peer = FakeClient()
     asyncio.run(hub.ask_frank(peer, {"type": "frank", "id": "r1", "mode": "ask", "text": "anything"}))
     assert peer.sent == [{"type": "frank_reply", "id": "r1", "error": "Frank is not connected to the hub"}]
+
+
+# ---- the Dot's wake subscription ------------------------------------------------------------
+WAKE = "Voice enrichment"
+NOW = datetime.datetime(2026, 12, 4, 19, 0, tzinfo=datetime.timezone.utc)
+HOUR = datetime.timedelta(hours=1)
+# Made-up stand-ins for the fields the hub must never keep, log or send.
+PRIVATE = {"URL": "https://callback.invalid/hook-7f3a91", "Secret": "signing-secret-9d2c55",
+           "Previous": "signing-previous-41be07", "Cursor": "cursor-5e10aa"}
+
+
+def go_time(t):
+    """Expires the way Cairn (Go) writes it: RFC 3339 in UTC with nanoseconds."""
+    return t.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "789Z"
+
+
+def subscriptions(*entries):
+    """The connector's state file: an object keyed by subscription id."""
+    return json.dumps({"sub_%d" % i: {
+        "ID": "sub_%d" % i, "Owner": "agent-uuid", "Repo": "/collection", "Summary": summary, **PRIVATE,
+        "Started": go_time(NOW - HOUR),
+        "Expires": go_time(expires) if isinstance(expires, datetime.datetime) else expires,
+        "Verified": go_time(NOW - HOUR), "RotateUntil": "0001-01-01T00:00:00Z", "DeliveredThrough": 4}
+        for i, (summary, expires) in enumerate(entries)})
+
+
+def test_wake_state_reads_the_subscription_file(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    f = tmp_path / "subscriptions.json"
+
+    def state(*entries, raw=None):
+        f.write_text(subscriptions(*entries) if raw is None else raw)
+        return H.wake_state(str(f), WAKE, NOW)
+
+    # active: the latest Expires still ahead among entries with the summary; others do not count
+    assert state((WAKE, NOW + 3 * HOUR), (WAKE, NOW + 20 * HOUR), ("Other", NOW + 30 * HOUR)) == ("active", NOW + 20 * HOUR)
+    assert state((WAKE, NOW + HOUR), ("Other", 7)) == ("active", NOW + HOUR)   # others' fields are not read
+    # none: readable, but no entry with the summary is still ahead
+    assert state((WAKE, NOW - datetime.timedelta(minutes=1))) == ("none", None)  # expired, still in the file
+    assert state((WAKE, NOW)) == ("none", None)
+    assert state(("Other", NOW + 20 * HOUR)) == ("none", None)
+    assert state() == ("none", None)
+    # unknown: missing, unreadable or another shape
+    for raw in ("{not json", "[]", "null", '"text"', '{"sub_0": "text"}', '{"sub_0": {"Expires": "x"}}',
+                '{"sub_0": {"Summary": 3}}', '{"sub_0": {"Summary": "%s"}}' % WAKE,
+                '{"sub_0": {"Summary": "%s", "Expires": 1764960000}}' % WAKE,
+                '{"sub_0": {"Summary": "%s", "Expires": "tomorrow"}}' % WAKE,
+                '{"sub_0": {"Summary": "%s", "Expires": "2026-12-05T16:33:43"}}' % WAKE,   # no offset
+                "[" * 100000):
+        assert state(raw=raw) == ("unknown", None), raw[:60]
+    f.write_bytes(b'{"sub_0": {"Summary": "\xff"}}')
+    assert H.wake_state(str(f), WAKE, NOW) == ("unknown", None)
+    f.write_text(subscriptions((WAKE, NOW + HOUR)) + " " * H.WAKE_FILE_MAX)
+    assert H.wake_state(str(f), WAKE, NOW) == ("unknown", None)
+    assert H.wake_state(str(tmp_path / "missing.json"), WAKE, NOW) == ("unknown", None)
+    assert H.wake_state(str(tmp_path), WAKE, NOW) == ("unknown", None)                # a directory
+
+
+def test_wake_watch_logs_each_change_once_and_nothing_private(monkeypatch, tmp_path, capsys):
+    H = load_hub(monkeypatch, tmp_path)
+    f = tmp_path / "subscriptions.json"
+    watch = H.WakeWatch(str(f), WAKE)
+    said = []
+
+    def at(t, *entries, raw=None):
+        if entries or raw is not None:
+            f.write_text(subscriptions(*entries) if raw is None else raw)
+        state = watch.check(t)
+        err = capsys.readouterr().err
+        said.append(err)
+        return state, err.splitlines()
+
+    first = NOW + 23 * HOUR
+    assert at(NOW, (WAKE, first)) == ("active", ["Dot wake: subscription active until %s (23.0 h left)" % H.local_time(first)])
+    assert at(NOW + datetime.timedelta(minutes=1)) == ("active", [])
+    renewed = NOW + 26 * HOUR                                     # ChatGPT re-subscribed: Expires moves later
+    assert at(NOW + 2 * HOUR, (WAKE, renewed)) == ("active", ["Dot wake: subscription renewed; active until %s" % H.local_time(renewed)])
+    assert at(renewed - datetime.timedelta(minutes=119)) == ("active", ["Dot wake: subscription expires in under 2 h"])
+    assert at(renewed - datetime.timedelta(minutes=100)) == ("active", [])
+    assert at(renewed - datetime.timedelta(minutes=14)) == ("active", ["Dot wake: subscription expires in under 15 min"])
+    assert at(renewed - datetime.timedelta(minutes=1)) == ("active", [])
+    # it expired between two checks; Cairn has not dropped it yet, then does
+    assert at(renewed + datetime.timedelta(seconds=30)) == ("none", ["Dot wake: no active subscription; the Dot will not wake by itself"])
+    assert at(renewed + datetime.timedelta(seconds=90), raw="{}") == ("none", [])
+    later = renewed + HOUR
+    assert at(later, raw="{") == ("unknown", ["Dot wake: cannot read the subscription state"])
+    assert at(later + datetime.timedelta(minutes=1)) == ("unknown", [])
+    (f).unlink()
+    assert at(later + datetime.timedelta(minutes=2)) == ("unknown", [])
+    # a new subscription already close to expiry: the closest warning only
+    short = later + datetime.timedelta(minutes=13)
+    assert at(later + datetime.timedelta(minutes=3), (WAKE, short)) == ("active", [
+        "Dot wake: subscription active until %s (0.2 h left)" % H.local_time(short),
+        "Dot wake: subscription expires in under 15 min"])
+    assert at(later + datetime.timedelta(minutes=4)) == ("active", [])
+    kept = repr(vars(watch)) + "".join(said)
+    for value in PRIVATE.values():
+        assert value not in kept
+
+
+def test_wake_watch_survives_a_failing_check(monkeypatch, tmp_path, capsys):
+    H = load_hub(monkeypatch, tmp_path)
+    watch = H.WakeWatch(str(tmp_path / "subscriptions.json"), WAKE)
+    calls = []
+
+    def check(now=None):
+        calls.append(now)
+        if len(calls) <= 3:
+            raise OverflowError("date value out of range")
+        watch.state = "none"
+        return "none"
+
+    monkeypatch.setattr(watch, "check", check)
+
+    async def main():
+        task = asyncio.create_task(watch.run(0.01))
+        for _ in range(500):
+            await asyncio.sleep(0.01)
+            if len(calls) >= 5:
+                break
+        assert not task.done()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(main())
+    assert len(calls) >= 5 and watch.state == "none" and not watch.failing
+    assert capsys.readouterr().err.splitlines() == ["Dot wake: check failed (OverflowError)"]
+
+
+@pytest.mark.parametrize("wake", ["none", "unknown", "active", "unwatched"])
+def test_requests_still_go_out_and_a_timeout_says_when_frank_is_not_woken(monkeypatch, tmp_path, capsys, wake):
+    H = load_hub(monkeypatch, tmp_path, HUB_FRANK_TTL_S="0.1")
+    dot = FrankDot({"kind": "answer", "text": "Too late."})          # answers in 0.2 s
+    watch = None
+    if wake != "unwatched":
+        watch = H.WakeWatch(str(tmp_path / "subscriptions.json"), WAKE)
+        watch.state = wake
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [], dot=dot, wake=watch)
+    peer = FakeClient()
+
+    async def main():
+        await hub.on_message(peer, {"type": "session", "state": "open", "id": "s1", "quiet_offers": True})
+        await hub.on_message(peer, {"type": "heard", "text": "weather tomorrow"})
+        await hub.sessions[peer]["task"]
+        await hub.ask_frank(peer, {"type": "frank", "id": "r1", "mode": "ask", "text": "anything new"})
+
+    asyncio.run(main())
+    assert dot.contributions == 1 and len(dot.prompts) == 1          # both still sent through Cairn
+    error = ("Frank did not answer in time; Frank is not being woken right now." if wake == "none"
+             else "Frank did not answer in time.")
+    assert peer.sent == [{"type": "frank_reply", "id": "r1", "error": error}]
+    assert ("no active wake subscription" in capsys.readouterr().err) == (wake == "none")
+
+
+@pytest.mark.parametrize("dot,wake_file,expect", [("1", True, "active"), ("1", False, "unwatched"),
+                                                   ("0", True, "unwatched")])
+def test_serve_watches_the_wake_subscription_only_when_configured(monkeypatch, tmp_path, capsys, dot, wake_file, expect):
+    pytest.importorskip("websockets")
+    f = tmp_path / "subscriptions.json"
+    expires = datetime.datetime.now(datetime.timezone.utc) + 20 * HOUR
+    f.write_text(subscriptions((WAKE, expires)))
+    H = load_hub(monkeypatch, tmp_path, HUB_LISTEN="127.0.0.1:0", HUB_DOT=dot, HUB_DOT_AGENT_ID=str(uuid.uuid4()),
+                 HUB_DOT_TOKEN_FILE=str(tmp_path / "profile"), HUB_DOT_COLLECTION=str(tmp_path / "collection"),
+                 HUB_DOT_WAKE_FILE=str(f) if wake_file else "")
+    monkeypatch.setattr(H, "HomeAssistant", lambda url_file: None)
+    watching = []
+
+    async def gather_once(hub):
+        watching.append(hub.wake_task)
+
+    monkeypatch.setattr(H.Hub, "keep_gathering", gather_once)
+    asyncio.run(H.serve())
+    lines = capsys.readouterr().err.splitlines()
+    start, = [l for l in lines if l.startswith("rsp-hub: listening on")]
+    assert start.endswith("; Dot %s; wake %s" % ("on" if dot == "1" else "off", expect))
+    wake_lines = [l for l in lines if l.startswith("Dot wake:")]
+    if expect == "active":
+        assert wake_lines == ["Dot wake: subscription active until %s (20.0 h left)" % H.local_time(expires)]
+        assert watching[0] is not None
+    else:
+        assert wake_lines == [] and watching == [None]
+    assert not any(v in "\n".join(lines) for v in PRIVATE.values())
+
+
+def test_wake_summary_is_the_one_the_hub_publishes_and_the_runbook_names(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    assert H.DOT_WAKE_SUMMARY == H.DOT_SUMMARY == WAKE and H.DOT_WAKE_FILE == ""
+    settings = (HUB.parent / "rsp-hub.env").read_text().splitlines()
+    for line in ("HUB_DOT_WAKE_FILE=", "HUB_DOT_WAKE_SUMMARY=" + H.DOT_SUMMARY, "HUB_DOT_WAKE_CHECK_S=60"):
+        assert line in settings
+    readme = (HUB.parents[1] / "README.md").read_text()
+    bullet = readme.split("- **Waking the Dot.**", 1)[1].split("\n- **", 1)[0]
+    assert "Renew the wake subscription" in bullet
+    assert bullet.count("`cairn.inbox.requested` with the exact summary\n     filter `%s`" % H.DOT_SUMMARY) == 1
+    assert "subscription active until" in bullet and "HUB_DOT_WAKE_CHECK_S" in bullet
