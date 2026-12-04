@@ -1814,3 +1814,79 @@ def test_without_a_bridge_the_fallback_setting_changes_nothing(monkeypatch, tmp_
     assert len(dot.prompts) == 1
     assert "bridge" not in frank_lines(capsys.readouterr().err)[-1]
 
+
+# ---- end to end: the real bridge process and its stand-in Dot, the hub, a board stand-in ----
+def test_end_to_end_through_the_real_bridge_then_cairn(monkeypatch, tmp_path, capsys):
+    """hub/rsp-frank-bridge runs as a process with its stand-in Dot (tests/frank_standin.py); the
+    hub serves a board stand-in on its websocket. An ask is answered through the bridge with one
+    answer call and no Cairn call; a tell that Frank answers with empty text is "nothing to say";
+    after the Dot unsubscribes the bridge refuses no_subscription and the hub asks through Cairn;
+    with the bridge stopped the next request also goes through Cairn. The hub log names each
+    fallback, and neither log holds the words or an answer."""
+    websockets = pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+    from frank_standin import StandInDot
+
+    standin = StandInDot(tmp_path, reply=lambda mode, text: BRIDGE_ANSWER if mode == "ask" else "")
+    cairn = FrankDot(CAIRN_ANSWER)
+    H, hub = bridge_hub(monkeypatch, tmp_path, str(standin.socket), dot=cairn, HUB_FRANK_TTL_S="20")
+    watch = H.BridgeWatch(hub.bridge)
+    got, statuses, counts = {}, [], {}
+
+    async def main():
+        try:
+            assert await standin.start(), standin.log
+            assert "result" in await standin.subscribe()
+            statuses.append(await watch.check())
+            async with serve(hub.serve_client, "127.0.0.1", 0) as server:
+                async with websockets.connect("ws://127.0.0.1:%d" % server.sockets[0].getsockname()[1]) as board:
+                    await board.send(json.dumps({"type": "hello", "token": "sesame", "client": "board stand-in"}))
+                    assert json.loads(await asyncio.wait_for(board.recv(), 5))["frank"] is True
+
+                    async def frank(rid, mode="ask"):
+                        await board.send(json.dumps({"type": "frank", "id": rid, "mode": mode, "text": BRIDGE_WORDS}))
+                        got[rid] = json.loads(await asyncio.wait_for(board.recv(), 30))
+
+                    await frank("b1")
+                    assert await standin.until(lambda: len(standin.calls) == 1)
+                    counts["b1"] = (len(standin.events), len(standin.calls), len(cairn.prompts))
+                    await frank("b2", "tell")
+                    assert await standin.until(lambda: len(standin.calls) == 2)
+                    assert (await standin.unsubscribe())["result"] == {}
+                    statuses.append(await watch.check())
+                    await frank("b3")
+                    got["bridge log"] = await standin.stop()
+                    statuses.append(await watch.check())
+                    await frank("b4")
+            standin.check()
+        finally:
+            await standin.close()
+
+    asyncio.run(main())
+
+    assert got["b1"] == {"type": "frank_reply", "id": "b1", "text": BRIDGE_ANSWER}
+    assert counts["b1"] == (1, 1, 0)                     # one event, one answer call, no Cairn call
+    assert got["b2"] == {"type": "frank_reply", "id": "b2", "error": "Frank had nothing to say about that."}
+    assert got["b3"] == got["b4"] | {"id": "b3"} == {"type": "frank_reply", "id": "b3", "text": CAIRN_ANSWER["text"]}
+    assert [e["data"]["mode"] for e in standin.events] == ["ask", "tell"]
+    assert all(e["data"]["text"] == BRIDGE_WORDS for e in standin.events)
+    assert [(c[1], c[2]["isError"]) for c in standin.calls] == [(BRIDGE_ANSWER, False), ("", False)]
+    assert len(cairn.prompts) == 2 and all(BRIDGE_WORDS in p for p in cairn.prompts)
+    assert statuses[0].startswith("Frank bridge: subscription active until ")
+    assert statuses[1:] == ["Frank bridge: no active subscription", "Frank bridge: not reachable"]
+
+    err = capsys.readouterr().err
+    lines = {rid: [l for l in frank_lines(err) if l.startswith("Frank %s " % rid)] for rid in ("b1", "b2", "b3", "b4")}
+    ids = []
+    for rid, mode, ending in (("b1", "ask", "reply kind answer, accepted"), ("b2", "tell", "reply kind none")):
+        m = re.fullmatch(r"Frank %s %s: answered in \d+\.\d s \(bridge ([0-9a-f]{8}), accepted \+\d+\.\d s\); %s"
+                         % (rid, mode, ending), lines[rid][-1])
+        assert m, lines[rid]
+        ids.append(m.group(1))
+    for rid, why in (("b3", "refused no_subscription"), ("b4", "not reachable")):
+        assert re.fullmatch(r"Frank %s ask: bridge %s; asking through Cairn instead, which keeps the words "
+                            r"\(\d+\.\d s left\)" % (rid, why), lines[rid][1]), lines[rid]
+        assert "(cairn after bridge %s" % why in lines[rid][-1], lines[rid]
+    assert all(i in got["bridge log"] for i in ids)      # the bridge logs the same short ids
+    assert_private(err)
+    assert_private(got["bridge log"])
