@@ -273,6 +273,13 @@ spoken.
   wakes a subscribed Dot without an open chat. Woken that way it answered in about 24 s
   (tested 2026-12-04), so the hub waits `HUB_DOT_TTL_S` (45 s) for it instead of the 25 s
   given to local suggestions, and logs every answer, including "nothing to add".
+- **Ask Frank.** "Ask Frank …" or "tell Frank …" goes to the Dot directly. Gemini has a
+  `frank` tool and also calls it when a question depends on the person's own plans or history.
+  The board sends the person's words to the hub, which passes them to the Dot through Cairn
+  under the same "Voice enrichment" summary and waits up to `HUB_FRANK_TTL_S` (90 s) for
+  `{"kind":"answer","text":"…"}`. The answer returns as the tool's result and Gemini says it.
+  Unlike the passive cues, these are the person's own words, and Cairn keeps them as a shared
+  note. The board waits up to `ASSIST_FRANK_WAIT_S` (100 s).
 - **Connection.** The board connects to `ASSIST_HUB` (a WebSocket) with `ASSIST_HUB_TOKEN`, both
   in `/etc/default/rsp-assistant.local`. Without the hub the conversation works as before.
 

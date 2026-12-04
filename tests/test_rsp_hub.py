@@ -365,3 +365,88 @@ def test_cairn_dot_reads_only_the_target_deliverys_exact_result(monkeypatch, tmp
     else:
         assert asyncio.run(dot.contribute(["ride"], expires)) == note
     assert calls == ["agent", "publish", "event-status", "agent"]
+
+
+def test_frank_prompt_carries_the_words_and_answers_are_checked(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    p = H.frank_prompt("ask", "what's on my agenda today")
+    assert p.startswith("Voice enrichment.") and '"what\'s on my agenda today"' in p and '"kind":"answer"' in p
+    assert "acknowledge" in H.frank_prompt("tell", "I moved the ride to Sunday")
+    assert H.frank_answer({"kind": "answer", "text": " Two  meetings,\nthen a ride. "}) == "Two meetings, then a ride."
+    assert H.frank_answer({"kind": "none"}) is None
+    assert H.frank_answer({"kind": "answer", "text": "x" * 601}) is None
+    assert H.frank_answer("not json") is None
+
+
+class FrankDot:
+    """Stands in for the Dot: answers a direct request, records what it was sent."""
+
+    def __init__(self, answer):
+        self.answer, self.prompts, self.contributions = answer, [], 0
+
+    async def request(self, prompt, expires_at):
+        self.prompts.append(prompt)
+        await asyncio.sleep(0.2)
+        return self.answer
+
+    async def contribute(self, topics, expires_at):
+        self.contributions += 1
+        return {"kind": "none"}
+
+
+def test_ask_frank_from_gemini_through_board_and_hub(monkeypatch, tmp_path):
+    """Gemini calls the frank tool; the board passes the words to the hub, the hub to the Dot,
+    and the Dot's answer comes back to Gemini as the tool's result."""
+    pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+    H = load_hub(monkeypatch, tmp_path, HUB_CALENDARS="calendar.a")
+    dot = FrankDot({"kind": "answer", "text": "A dentist visit at ten, then nothing."})
+    hub = H.Hub(ha=FakeHA(), tips=lambda facts: [], dot=dot)
+    log = {"response": None}
+
+    async def gemini(ws):
+        json.loads(await ws.recv())
+        await ws.send(json.dumps({"setupComplete": {}}))
+        async for message in ws:
+            m = json.loads(message)
+            if "realtimeInput" in m and "text" in m["realtimeInput"]:
+                await ws.send(json.dumps({"toolCall": {"functionCalls": [
+                    {"id": "f1", "name": "frank", "args": {"mode": "ask", "text": "what's on my agenda for the day"}}]}}))
+            elif "toolResponse" in m and m["toolResponse"]["functionResponses"][0]["name"] == "frank":
+                log["response"] = m["toolResponse"]["functionResponses"][0]
+                await ws.send(json.dumps({"toolCall": {"functionCalls": [{"id": "e", "name": "end_conversation"}]}}))
+                reply = base64.b64encode(np.full(2400, 3000, "<i2").tobytes()).decode()
+                await ws.send(json.dumps({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": reply}}]},
+                                                            "turnComplete": True}}))
+
+    async def main(A):
+        await hub.gather()
+        async with serve(hub.serve_client, "127.0.0.1", 0) as hs, serve(gemini, "127.0.0.1", 0) as gs:
+            A.GEMINI_URL = "ws://127.0.0.1:%d/" % gs.sockets[0].getsockname()[1]
+            link = A.HubLink("ws://127.0.0.1:%d" % hs.sockets[0].getsockname()[1], "sesame")
+            task = asyncio.create_task(link.run())
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                if link.frank:
+                    break
+            assert link.frank
+            await asyncio.wait_for(A.converse("ask frank what's on my agenda for the day", mic=A.Mic(tap.addr), hub=link), 20)
+            task.cancel()
+
+    tap = FakeTap(0)
+    monkeypatch.setenv("PATH", f"{fake_aplay(tmp_path)}{os.pathsep}{os.environ['PATH']}")
+    A = load_assistant(monkeypatch, tmp_path, ASSIST_TAP=tap.addr, ASSIST_WARM_S="0", ASSIST_IDLE="4", ASSIST_SEARCH="0")
+    asyncio.run(main(A))
+    tap.srv.close()
+
+    assert log["response"]["name"] == "frank"
+    assert log["response"]["response"]["result"] == "A dentist visit at ten, then nothing."
+    assert len(dot.prompts) == 1 and "what's on my agenda for the day" in dot.prompts[0]
+
+
+def test_ask_frank_without_a_dot_says_so(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [])
+    peer = FakeClient()
+    asyncio.run(hub.ask_frank(peer, {"type": "frank", "id": "r1", "mode": "ask", "text": "anything"}))
+    assert peer.sent == [{"type": "frank_reply", "id": "r1", "error": "Frank is not connected to the hub"}]

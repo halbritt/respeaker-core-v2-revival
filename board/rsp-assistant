@@ -60,6 +60,7 @@ TAIL = env("ASSIST_TAIL_MS", 400, int) / 1000.0  # the microphone stays silent t
 HUB = env("ASSIST_HUB", "")                    # ws://host:8913 of rsp-hub (enrichment); empty = none
 HUB_TOKEN = env("ASSIST_HUB_TOKEN", "")
 NUDGE_GAP = env("ASSIST_NUDGE_GAP_MS", 500, int) / 1000.0   # quiet after the board stops before a nudge
+FRANK_WAIT = env("ASSIST_FRANK_WAIT_S", 100.0, float)       # how long "ask Frank" may take (via the hub)
 WARM = env("ASSIST_WARM_S", 100.0, float)       # keep a session open and ready, renewed this often (0 = off); Google closes idle ones at 120 s
 SILENCE_MS = env("ASSIST_SILENCE_MS", 0, int)   # end-of-speech silence for Gemini's VAD (0 = its default)
 SEARCH = env("ASSIST_SEARCH", "1") == "1"
@@ -459,6 +460,8 @@ class HubLink:
     def __init__(self, url=None, token=None):
         self.url, self.token = url or HUB, token if token is not None else HUB_TOKEN
         self.prefetch = ""
+        self.frank = False           # the hub can reach Frank, the person's Dot
+        self.waiting = {}            # "ask Frank" request id -> future for the reply
         self.ws = None
         self.session = None
 
@@ -477,6 +480,11 @@ class HubLink:
                         m = json.loads(raw)
                         if m.get("type") == "prefetch":
                             self.prefetch = m.get("text", "")
+                            self.frank = m.get("frank") is True
+                        elif m.get("type") == "frank_reply":
+                            f = self.waiting.pop(m.get("id"), None)
+                            if f is not None and not f.done():
+                                f.set_result(m)
                         elif m.get("type") in ("nudge", "whisper"):
                             if self.session is not None:
                                 self.session.offer(m)
@@ -491,7 +499,30 @@ class HubLink:
                 fails += 1
             finally:
                 self.ws = None
+                for f in self.waiting.values():
+                    if not f.done():
+                        f.set_result({"error": "The connection to Frank was lost."})
+                self.waiting.clear()
             await asyncio.sleep(min(30, 2 * fails))
+
+    async def ask_frank(self, mode, text, wait=None):
+        """Pass the person's words to Frank through the hub; return Frank's answer text or raise
+        RuntimeError with a sentence the voice can say."""
+        if self.ws is None or not self.frank:
+            raise RuntimeError("Frank is not reachable right now.")
+        rid = uuid.uuid4().hex
+        f = asyncio.get_running_loop().create_future()
+        self.waiting[rid] = f
+        self.send({"type": "frank", "id": rid, "mode": mode, "text": text})
+        try:
+            m = await asyncio.wait_for(f, wait or FRANK_WAIT)
+        except asyncio.TimeoutError:
+            raise RuntimeError("Frank did not answer in time.")
+        finally:
+            self.waiting.pop(rid, None)
+        if m.get("text"):
+            return m["text"]
+        raise RuntimeError(m.get("error") or "Frank had nothing to say.")
 
     def send(self, msg):
         """Fire and forget: the hub is advice, and never holds up the conversation."""
@@ -545,7 +576,11 @@ on it, and when the result arrives say it in your own words. Answer small talk, 
 well-known facts yourself. Use Google Search for news, weather and other current facts.
 The background models are: {names}. The default is {default_model()}. If the person names one
 ("ask opus ...", "what does gpt think"), pass that name as model. If they ask to change the
-default model, call set_model. When the person says goodbye or that they are done, say a brief
+default model, call set_model. Frank is the person's own agent: it knows their plans,
+habits and what they have told it, which you and the background models do not. Call frank when
+the person says "ask Frank" or "tell Frank", or when a question depends on their own plans or
+history; pass their words. Say in a few words that you are checking with Frank, which can take
+half a minute, and when the answer arrives say it in your own words. When the person says goodbye or that they are done, say a brief
 goodbye and call end_conversation."""
 
 TOOLS = [{"functionDeclarations": [
@@ -562,6 +597,15 @@ TOOLS = [{"functionDeclarations": [
      "parameters": {"type": "OBJECT", "properties": {
          "model": {"type": "STRING", "description": "One of the background model names"}},
          "required": ["model"]},
+     "behavior": "NON_BLOCKING"},
+    {"name": "frank",
+     "description": "Pass the person's words to Frank, their own agent, who knows their plans, "
+                    "habits and history. Frank's answer arrives later as this call's result.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "mode": {"type": "STRING", "enum": ["ask", "tell"],
+                  "description": "ask: a question for Frank; tell: something for Frank to note or do"},
+         "text": {"type": "STRING", "description": "The person's words for Frank, with every detail they gave"}},
+         "required": ["mode", "text"]},
      "behavior": "NON_BLOCKING"},
     {"name": "end_conversation",
      "description": "Stop listening once you have said goodbye.",
@@ -902,6 +946,19 @@ class Session:
                     except Exception as e:
                         log("%s failed after %.1f s: %r" % (model, time.monotonic() - t0, e))
                         result = {"error": "%s could not answer (%s)." % (model, e)}
+            elif name == "frank":
+                mode = "tell" if args.get("mode") == "tell" else "ask"
+                t0 = time.monotonic()
+                log("frank %s: %s" % (mode, args.get("text", "")))
+                try:
+                    if self.hub is None:
+                        raise RuntimeError("Frank is not connected to this speaker.")
+                    answer = await self.hub.ask_frank(mode, args.get("text", ""))
+                    log("frank answered in %.1f s: %s" % (time.monotonic() - t0, answer))
+                    result = {"result": answer, "from": "Frank"}
+                except RuntimeError as e:
+                    log("frank: %s (%.1f s)" % (e, time.monotonic() - t0))
+                    result = {"error": str(e)}
             elif name == "set_model":
                 model = (args.get("model") or "").strip().lower()
                 if model in MODELS:

@@ -45,7 +45,8 @@ MAX_TIPS = env("HUB_MAX_TIPS", 3, int)
 MAX_NUDGES = env("HUB_MAX_NUDGES", 2, int)
 MIN_HITS = env("HUB_MIN_TOPIC_HITS", 2, int)       # topics of a tip that must come up before it is said
 NUDGE_TTL = env("HUB_NUDGE_TTL_S", 25.0, float)
-DOT_TTL = env("HUB_DOT_TTL_S", 45.0, float)        # a woken Dot answered in 24 s (2026-12-04)
+DOT_TTL = env("HUB_DOT_TTL_S", 45.0, float)
+FRANK_TTL = env("HUB_FRANK_TTL_S", 90.0, float)    # "ask Frank": the person is waiting for this one        # a woken Dot answered in 24 s (2026-12-04)
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
@@ -274,7 +275,6 @@ class CairnDot:
         return envelope["data"]
 
     async def contribute(self, topics, expires_at):
-        publish_id = str(uuid.uuid4())
         cue = "General topics: " + ", ".join(topics) if topics else "Conversation opened."
         prompt = (
             "Voice enrichment. " + cue + " Supply at most one short note useful now and suitable "
@@ -283,6 +283,12 @@ class CairnDot:
             '{"kind":"fact","text":"brief background"}, '
             '{"kind":"nudge","text":"brief suggestion","topics":["word","word"]}, or {"kind":"none"}. '
             "Use literal topic words for suggestions. Provide information only. Do not take actions.")
+        return await self.request(prompt, expires_at)
+
+    async def request(self, prompt, expires_at):
+        """Publish one request to the Dot and wait for its completion; return the parsed JSON
+        body, or None when it gave no result."""
+        publish_id = str(uuid.uuid4())
         source = await self.call("agent", *self.profile, "remember", "--repo", self.repo,
                                  "--task", "coordination/" + publish_id, "--request-id", str(uuid.uuid4()),
                                  "--shareable", "--stdin", body=prompt)
@@ -323,6 +329,28 @@ def configured_dot():
     except (KeyError, ValueError):
         log("Dot disabled: check the recipient, profile path and collection settings")
         return None
+
+def frank_prompt(mode, text):
+    what = ("The person said this for you, Frank. Take note of it, or act on it as you would "
+            "for them, and acknowledge it in one short sentence." if mode == "tell" else
+            "The person asked you this, Frank. Answer it from what you know about them.")
+    return ("Voice enrichment. Direct request from the person, spoken to their home voice assistant: "
+            + json.dumps(text) + ". " + what + " Your answer is read aloud: plain spoken English, "
+            "at most three short sentences, no lists. Complete in Cairn with reply=false and only a "
+            'JSON object as the result body: {"kind":"answer","text":"..."}, or {"kind":"none"} if '
+            "you cannot help.")
+
+def frank_answer(result):
+    """The spoken answer from Frank's completion, or None."""
+    if not isinstance(result, dict) or result.get("kind") not in ("answer", "fact", "nudge"):
+        return None
+    text = result.get("text")
+    if not isinstance(text, str):
+        return None
+    text = " ".join(text.split())
+    if not text or len(text) > 600 or not text.isprintable():
+        return None
+    return text
 
 def dot_note(result):
     """Return only the supported plain text fields from this completion."""
@@ -381,7 +409,7 @@ class Hub:
                 log("tips: %r" % e)
             log("facts v%d: %d lines, %d tips: %s" % (self.version, sum(map(len, self.facts.values())),
                 len(self.tips), " | ".join("%s %s" % (t["tip"], t["topics"]) for t in self.tips)))
-            await self.broadcast({"type": "prefetch", "text": self.prefetch_text(), "version": self.version})
+            await self.broadcast({"type": "prefetch", "text": self.prefetch_text(), "version": self.version, "frank": self.dot is not None})
         return changed
 
     async def keep_gathering(self):
@@ -399,7 +427,7 @@ class Hub:
     @staticmethod
     def session_state(session_id=None):
         return dict(heard="", nudged=set(), count=0, turn_done=False, turn_nudged=False,
-                    task=None, requests=0, asked=None, session=session_id)
+                    task=None, requests=0, asked=None, session=session_id, frank=False)
 
     def end_session(self, ws):
         s = self.sessions.pop(ws, None)
@@ -433,9 +461,52 @@ class Hub:
             elif kind == "said":
                 # A delayed Dot reply still belongs to this turn until the person speaks again.
                 s["turn_done"] = True
+        elif kind == "frank":
+            s = self.sessions.get(ws)
+            if s is not None:
+                s["frank"] = True
+                if s["task"]:
+                    s["task"].cancel()     # the person is asking Frank directly; no passive request
+            asyncio.get_running_loop().create_task(self.ask_frank(ws, m))
+
+    async def ask_frank(self, ws, m):
+        """The person asked for Frank (their Dot) by name, or Gemini judged that Frank knows what
+        they need. Their words go to Frank; its answer goes back to be spoken."""
+        rid, mode = m.get("id"), "tell" if m.get("mode") == "tell" else "ask"
+        text = " ".join(str(m.get("text", "")).split())[:600]
+        reply = {"type": "frank_reply", "id": rid}
+        started = time.monotonic()
+        try:
+            if self.dot is None:
+                raise LookupError("Frank is not connected to the hub")
+            if not text:
+                raise ValueError("nothing to pass on")
+            log("Frank %s (%d words)" % (mode, len(text.split())))
+            expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=FRANK_TTL)
+            result = await asyncio.wait_for(self.dot.request(frank_prompt(mode, text), expires.isoformat()), FRANK_TTL)
+            answer = frank_answer(result)
+            log("Frank answered in %.1f s%s" % (time.monotonic() - started, "" if answer else " with nothing"))
+            if answer:
+                reply["text"] = answer
+            else:
+                reply["error"] = "Frank had nothing to say about that."
+        except asyncio.TimeoutError:
+            log("Frank did not answer within %.0f s" % FRANK_TTL)
+            reply["error"] = "Frank did not answer in time."
+        except Exception as e:
+            log("Frank request failed (%s)" % type(e).__name__)
+            reply["error"] = str(e) if isinstance(e, (LookupError, ValueError)) else "Frank could not be reached."
+        finally:
+            s = self.sessions.get(ws)
+            if s is not None:
+                s["frank"] = False
+        try:
+            await ws.send(json.dumps(reply))
+        except Exception:
+            pass
 
     def ask_dot(self, ws, s):
-        if (self.dot is None or s["session"] is None or s["turn_nudged"] or s["count"] >= MAX_NUDGES
+        if (self.dot is None or s["session"] is None or s["frank"] or s["turn_nudged"] or s["count"] >= MAX_NUDGES
                 or s["requests"] >= 1 + MAX_NUDGES or s["asked"]):
             return
         if s["heard"] and not matches(DOT_TOPICS, s["heard"]):
@@ -530,7 +601,7 @@ class Hub:
         self.clients.add(ws)
         log("client %s connected" % (hello.get("client") or "?"))
         try:
-            await ws.send(json.dumps({"type": "prefetch", "text": self.prefetch_text(), "version": self.version}))
+            await ws.send(json.dumps({"type": "prefetch", "text": self.prefetch_text(), "version": self.version, "frank": self.dot is not None}))
             async for raw in ws:
                 await self.on_message(ws, json.loads(raw))
         except Exception as e:

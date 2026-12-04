@@ -250,7 +250,7 @@ def test_whole_session_against_a_stand_in_gemini(monkeypatch, tmp_path):
 
     s = log["setup"]
     assert s["model"] == "models/gemini-4-live"
-    assert [f["name"] for f in s["tools"][0]["functionDeclarations"]] == ["ask_model", "set_model", "end_conversation"]
+    assert [f["name"] for f in s["tools"][0]["functionDeclarations"]] == ["ask_model", "set_model", "frank", "end_conversation"]
     assert all(f["behavior"] == "NON_BLOCKING" for f in s["tools"][0]["functionDeclarations"])
     assert "gpt" in s["systemInstruction"]["parts"][0]["text"]
     assert log["clock"]["turnComplete"] is False         # context only: no reply to it
