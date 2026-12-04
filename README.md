@@ -300,7 +300,13 @@ spoken.
   under the same "Voice enrichment" summary and waits up to `HUB_FRANK_TTL_S` (90 s) for
   `{"kind":"answer","text":"…"}`. The answer returns as the tool's result and Gemini says it.
   Unlike the passive cues, these are the person's own words, and Cairn keeps them as a shared
-  note. The board waits up to `ASSIST_FRANK_WAIT_S` (100 s).
+  note. The board waits up to `ASSIST_FRANK_WAIT_S` (100 s). The hub logs each request under
+  the first 8 characters of the board's request id (`Frank 3fa9c1d2 ask: …`): the word count,
+  the Cairn event, one result line with the time each stage was reached and what came back
+  (`reply kind answer, accepted`, `reply kind none`, `reply refused: <reason>` or
+  `delivery <state> without a result`), and `the board spoke N words` once the answer was said,
+  but never the words or Frank's text. Read one round trip with
+  `journalctl --user -u rsp-hub | grep 'Frank 3fa9c1d2'`.
 - **Connection.** The board connects to `ASSIST_HUB` (a WebSocket) with `ASSIST_HUB_TOKEN`, both
   in `/etc/default/rsp-assistant.local`. Without the hub the conversation works as before.
 

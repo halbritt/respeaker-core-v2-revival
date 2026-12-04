@@ -22,7 +22,7 @@ and the tips that are spoken. Settings come from the environment (see rsp-hub.en
   rsp-hub                 # the service
   rsp-hub --show          # gather once and print what a session would be given
 """
-import argparse, asyncio, datetime, hmac, json, math, os, re, stat, sys, time, urllib.error, urllib.request, uuid
+import argparse, asyncio, contextvars, datetime, hmac, json, math, os, re, stat, sys, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
 def env(name, default, cast=str):
@@ -48,6 +48,7 @@ NUDGE_TTL = env("HUB_NUDGE_TTL_S", 25.0, float)
 DOT_TTL = env("HUB_DOT_TTL_S", 45.0, float)
 FRANK_TTL = env("HUB_FRANK_TTL_S", 90.0, float)    # "ask Frank": the person is waiting for this one        # a woken Dot answered in 24 s (2026-12-04)
 DOT_SUMMARY = "Voice enrichment"                   # the Cairn summary of every request to the Dot
+DOT_POLL = 1.0                                     # how often to ask Cairn whether the Dot has answered
 DOT_WAKE_FILE = os.path.expanduser(env("HUB_DOT_WAKE_FILE", ""))   # the connector's subscriptions; empty = no watch
 DOT_WAKE_SUMMARY = env("HUB_DOT_WAKE_SUMMARY", DOT_SUMMARY)
 DOT_WAKE_CHECK = os.environ.get("HUB_DOT_WAKE_CHECK_S", "")       # read by wake_interval()
@@ -274,7 +275,11 @@ class CairnDot:
             code = envelope.get("status", "")
             if not isinstance(code, str) or not re.fullmatch("[A-Z_]{1,60}", code):
                 code = "FAILED"
-            log("Dot Cairn %s: %s" % (args[0], code))
+            trace = FRANK_TRACE.get()
+            if trace is None:
+                log("Dot Cairn %s: %s" % (args[0], code))
+            else:
+                trace.status = "%s: %s" % (args[0], code)
             raise RuntimeError("Cairn request failed")
         return envelope["data"]
 
@@ -291,7 +296,9 @@ class CairnDot:
 
     async def request(self, prompt, expires_at):
         """Publish one request to the Dot and wait for its completion; return the parsed JSON
-        body, or None when it gave no result."""
+        body, or None when it gave no result. For a direct request ("ask Frank") it records in
+        the FrankTrace in FRANK_TRACE how far it got: published, the delivery's end, the read."""
+        trace = FRANK_TRACE.get()
         publish_id = str(uuid.uuid4())
         source = await self.call("agent", *self.profile, "remember", "--repo", self.repo,
                                  "--task", "coordination/" + publish_id, "--request-id", str(uuid.uuid4()),
@@ -301,9 +308,12 @@ class CairnDot:
                                 "--admission-expires-at", expires_at, "--response-deadline", expires_at,
                                 "--response-policy", "all", "--version", str(source["version"]), source["record_id"])
         event_id = event["event_id"]
-        log("Dot request %s published" % event_id)
+        if trace is None:
+            log("Dot request %s published" % event_id)
+        else:
+            trace.on_published(event_id)
         while True:
-            await asyncio.sleep(1)
+            await asyncio.sleep(DOT_POLL)
             status = await self.call("event-status", *self.profile, event_id)
             delivery, = status["deliveries"]
             if (status["event"]["event_id"] != event_id or delivery["consumer"] != self.target
@@ -311,6 +321,8 @@ class CairnDot:
                 raise ValueError("unrelated delivery")
             if delivery["state"] not in ("pending", "leased"):
                 break
+        if trace is not None:
+            trace.on_ended(delivery["state"])
         if delivery["state"] != "handled" or not delivery.get("result"):
             return None
         ref = delivery["result"]
@@ -319,7 +331,15 @@ class CairnDot:
         if (result["record_id"] != ref["record_id"] or record["version"] != ref["version"]
                 or record["observed_writer"] != self.target or not record["payload_available"]):
             raise ValueError("unrelated result")
-        return json.loads(record["body"])
+        try:
+            body = json.loads(record["body"])
+        except ValueError:
+            if trace is not None:
+                trace.not_json = True
+            raise
+        if trace is not None:
+            trace.read = True
+        return body
 
 def configured_dot():
     if env("HUB_DOT", "0") != "1":
@@ -461,17 +481,89 @@ def frank_prompt(mode, text):
             'JSON object as the result body: {"kind":"answer","text":"..."}, or {"kind":"none"} if '
             "you cannot help.")
 
-def frank_answer(result):
-    """The spoken answer from Frank's completion, or None."""
-    if not isinstance(result, dict) or result.get("kind") not in ("answer", "fact", "nudge"):
-        return None
+FRANK_KINDS = ("answer", "fact", "nudge")              # the kinds whose text is spoken
+
+def judge_reply(result):
+    """(the spoken answer or None, the verdict for the log). The verdict is fixed words only:
+    never text from the reply, and a kind only when it is one of the known ones."""
+    if not isinstance(result, dict):
+        return None, "reply refused: not an object"
+    kind = result.get("kind")
+    if kind == "none":
+        return None, "reply kind none"
+    known = [k for k in FRANK_KINDS if k == kind]
+    if not known:
+        return None, "reply refused: unknown kind"
     text = result.get("text")
     if not isinstance(text, str):
-        return None
+        return None, "reply refused: no text"
     text = " ".join(text.split())
-    if not text or len(text) > 600 or not text.isprintable():
-        return None
-    return text
+    if not text:
+        return None, "reply refused: empty"
+    if len(text) > 600:
+        return None, "reply refused: too long"
+    if not text.isprintable():
+        return None, "reply refused: not printable"
+    return text, "reply kind %s, accepted%s" % (known[0], "" if known[0] == "answer" else " (not the answer format)")
+
+def frank_answer(result):
+    """The spoken answer from Frank's completion, or None."""
+    return judge_reply(result)[0]
+
+# The trace of the direct request being made in this task; CairnDot.request fills it in. A
+# context variable, so stand-in Dots (tests, tools) keep the plain request(prompt, expires_at).
+FRANK_TRACE = contextvars.ContextVar("frank_trace", default=None)
+
+class FrankTrace:
+    """One "ask Frank" or "tell Frank" for the log: a short id from the board's request id, and
+    the stages it reached on one monotonic clock, as offsets from its arrival. Only fixed words,
+    Cairn identifiers and numbers go into its lines: never the person's words or Frank's text."""
+
+    def __init__(self, rid, mode):
+        self.id = re.sub("[^0-9A-Za-z]", "", str(rid or ""))[:8] or "-"
+        self.mode = mode
+        self.start = time.monotonic()
+        self.published = self.ended = None      # monotonic times
+        self.event = self.state = self.status = None
+        self.sent = self.read = self.not_json = False
+
+    def log(self, what):
+        log("Frank %s %s: %s" % (self.id, self.mode, what))
+
+    def since(self, t=None):
+        return (time.monotonic() if t is None else t) - self.start
+
+    def on_published(self, event_id):
+        self.published = time.monotonic()
+        try:
+            self.event = str(uuid.UUID(str(event_id)))
+        except ValueError:
+            self.event = "?"
+        self.log("published as event %s (+%.1f s)" % (self.event, self.since(self.published)))
+
+    def on_ended(self, state):
+        self.ended = time.monotonic()
+        self.state = state if isinstance(state, str) and re.fullmatch("[a-z_]{1,20}", state) else "other"
+
+    def stages(self):
+        parts = []
+        if self.published is not None:
+            parts.append("published +%.1f s" % self.since(self.published))
+        if self.ended is not None:
+            parts.append("%s +%.1f s" % (self.state, self.since(self.ended)))
+        if self.event:
+            parts.append("event " + self.event)
+        return " (%s)" % ", ".join(parts) if parts else ""
+
+    def reached(self, in_time=False):
+        """How far a request got that ended without a reply to judge."""
+        if self.published is None:
+            return "not published" + (" (Cairn %s)" % self.status if self.status else "")
+        cairn = "; Cairn %s" % self.status if self.status else ""
+        if self.ended is None:
+            return "published but not handled%s%s%s" % (" in time" if in_time else "", self.stages(), cairn)
+        return "%s but the result %s%s%s" % (self.state, "was not read in time" if in_time else "could not be read",
+                                              self.stages(), cairn)
 
 def dot_note(result):
     """Return only the supported plain text fields from this completion."""
@@ -504,6 +596,7 @@ class Hub:
         self.facts, self.tips, self.version = {}, [], 0
         self.clients = set()
         self.sessions = {}            # client -> {"heard": text this turn, "nudged": set, "count": n}
+        self.spoken = {}              # client -> (Frank log id, when its reply was sent) until it speaks
 
     def prefetch_text(self):
         lines = [f for name in sorted(self.facts) for f in self.facts[name]]
@@ -579,6 +672,7 @@ class Hub:
         kind = m.get("type")
         if kind == "session":
             self.end_session(ws)
+            self.spoken.pop(ws, None)          # a reply's speech belongs to its own conversation
             if m.get("state") == "open":
                 sid = m.get("id") if m.get("quiet_offers") is True else None
                 s = self.sessions[ws] = self.session_state(sid)
@@ -600,9 +694,11 @@ class Hub:
                 await self.consider(ws, s)
                 self.ask_dot(ws, s)
             elif kind == "said":
+                self.frank_spoke(ws, m)
                 # A delayed Dot reply still belongs to this turn until the person speaks again.
                 s["turn_done"] = True
         elif kind == "frank":
+            self.spoken.pop(ws, None)          # what is said next may answer this one instead
             s = self.sessions.get(ws)
             if s is not None:
                 s["frank"] = True
@@ -612,35 +708,47 @@ class Hub:
 
     async def ask_frank(self, ws, m):
         """The person asked for Frank (their Dot) by name, or Gemini judged that Frank knows what
-        they need. Their words go to Frank; its answer goes back to be spoken."""
+        they need. Their words go to Frank; its answer goes back to be spoken. The log shows the
+        round trip under a short id: words counted, never logged; the reply judged, never quoted."""
         rid, mode = m.get("id"), "tell" if m.get("mode") == "tell" else "ask"
         text = " ".join(str(m.get("text", "")).split())[:600]
         reply = {"type": "frank_reply", "id": rid}
-        started = time.monotonic()
+        trace = FrankTrace(rid, mode)
         try:
             if self.dot is None:
+                trace.log("not sent (no Dot configured)")
                 raise LookupError("Frank is not connected to the hub")
             if not text:
+                trace.log("not sent (nothing to pass on)")
                 raise ValueError("nothing to pass on")
-            log("Frank %s (%d words)" % (mode, len(text.split())))
+            trace.log("%d words" % len(text.split()))
+            FRANK_TRACE.set(trace)              # this task makes only this one request
+            trace.sent = True
             expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=FRANK_TTL)
             result = await asyncio.wait_for(self.dot.request(frank_prompt(mode, text), expires.isoformat()), FRANK_TTL)
-            answer = frank_answer(result)
-            log("Frank answered in %.1f s%s" % (time.monotonic() - started, "" if answer else " with nothing"))
+            answer, verdict = judge_reply(result)
+            if trace.ended is not None and not trace.read:
+                trace.log("finished in %.1f s%s; delivery %s without a result" % (trace.since(), trace.stages(), trace.state))
+            else:
+                trace.log("answered in %.1f s%s; %s" % (trace.since(), trace.stages(), verdict))
             if answer:
                 reply["text"] = answer
             else:
                 reply["error"] = "Frank had nothing to say about that."
         except asyncio.TimeoutError:
             # The request went out anyway: a Dot in an open chat answers without being woken.
-            if self.wake_status() == "none":
-                log("Frank did not answer within %.0f s; no active wake subscription" % FRANK_TTL)
+            asleep = self.wake_status() == "none"
+            trace.log("did not answer within %.0f s, %s%s" % (FRANK_TTL, trace.reached(in_time=True),
+                                                             "; no active wake subscription" if asleep else ""))
+            if asleep:
                 reply["error"] = "Frank did not answer in time; Frank is not being woken right now."
             else:
-                log("Frank did not answer within %.0f s" % FRANK_TTL)
                 reply["error"] = "Frank did not answer in time."
         except Exception as e:
-            log("Frank request failed (%s)" % type(e).__name__)
+            if trace.not_json:
+                trace.log("answered in %.1f s%s; reply refused: not JSON" % (trace.since(), trace.stages()))
+            elif trace.sent:
+                trace.log("request failed (%s), %s" % (type(e).__name__, trace.reached()))
             reply["error"] = str(e) if isinstance(e, (LookupError, ValueError)) else "Frank could not be reached."
         finally:
             s = self.sessions.get(ws)
@@ -649,7 +757,18 @@ class Hub:
         try:
             await ws.send(json.dumps(reply))
         except Exception:
-            pass
+            log("Frank %s: the board had gone; reply not delivered" % trace.id)
+        else:
+            self.spoken[ws] = (trace.id, time.monotonic())
+
+    def frank_spoke(self, ws, m):
+        """The board's first words after a Frank reply: logged once, for that reply and that
+        board connection only. The words are counted, not logged."""
+        pending = self.spoken.pop(ws, None)
+        if pending is not None:
+            lid, sent = pending
+            log("Frank %s: the board spoke %d words, %.1f s after the reply" % (
+                lid, len(str(m.get("text", "")).split()), time.monotonic() - sent))
 
     def ask_dot(self, ws, s):
         if (self.dot is None or s["session"] is None or s["frank"] or s["turn_nudged"] or s["count"] >= MAX_NUDGES
@@ -755,6 +874,7 @@ class Hub:
         finally:
             self.clients.discard(ws)
             self.end_session(ws)
+            self.spoken.pop(ws, None)
 
 async def serve():
     import websockets

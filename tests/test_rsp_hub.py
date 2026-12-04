@@ -9,6 +9,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
+import sys
 import threading
 import time
 import uuid
@@ -734,3 +736,248 @@ def test_wake_summary_is_the_one_the_hub_publishes_and_the_runbook_names(monkeyp
     bullet = " ".join(bullet.split())                              # line wrapping is free
     assert bullet.count("`cairn.inbox.requested` with the exact summary filter `%s`" % H.DOT_SUMMARY) == 1
     assert "subscription active until" in bullet and "HUB_DOT_WAKE_CHECK_S" in bullet
+
+
+# ---- the evidence of an ask/tell Frank round trip in the hub log ---------------------------
+# A stand-in for the cairn CLI, so the real CairnDot runs: it answers each step from a plan.
+FAKE_CAIRN = r'''
+import json, os, sys
+plan_file = os.environ["FAKE_CAIRN_PLAN"]
+plan = json.load(open(plan_file))
+args = sys.argv[1:]
+sys.stdin.read()
+step = args[3] if args[0] == "agent" else args[0]          # agent --token-file F remember|history
+
+def answer(data=None, status=None):
+    print(json.dumps({"ok": False, "status": status} if status else {"ok": True, "data": data}))
+    sys.exit(1 if status else 0)
+
+if step in plan.get("fail", {}):
+    answer(status=plan["fail"][step])
+event = {"event_id": plan["event"]}
+if step == "remember":
+    answer({"record_id": "source-record", "version": 1})
+if step == "publish":
+    answer(event)
+if step == "event-status":
+    polls = plan_file + ".polls"
+    n = int(open(polls).read()) if os.path.exists(polls) else 0
+    open(polls, "w").write(str(n + 1))
+    state = plan["states"][min(n, len(plan["states"]) - 1)]
+    delivery = {"event": event, "consumer": plan["target"], "state": state}
+    if state == "handled" and plan.get("result", True):
+        delivery["result"] = {"record_id": "result-record", "version": 1}
+    answer({"event": event, "deliveries": [delivery]})
+if step == "history":
+    answer({"record_id": "result-record", "versions": [{"version": 1, "payload_available": True,
+            "observed_writer": plan.get("writer", plan["target"]), "body": plan["body"]}]})
+answer(status="UNKNOWN_STEP")
+'''
+EVENT = "0f1e2d3c-4b5a-4968-8776-655443322110"
+WORDS = "words canary 5c1d"                    # what the person said; never in the log
+REPLY = "Reply canary 7e2a"                    # what Frank answered; never in the log
+NOTHING = {"error": "Frank had nothing to say about that."}
+
+
+def real_dot(monkeypatch, tmp_path, plan, **env):
+    """A hub whose Dot is the real CairnDot over the stand-in cairn CLI."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "cairn").write_text("#!%s\n%s" % (sys.executable, FAKE_CAIRN))
+    (bin_dir / "cairn").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    H = load_hub(monkeypatch, tmp_path, **env)
+    monkeypatch.setattr(H, "DOT_POLL", 0.02)
+    dot = H.CairnDot(str(uuid.uuid4()), str(tmp_path / "profile"), str(tmp_path / "collection"))
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps({"event": EVENT, "target": dot.target, "states": ["pending", "handled"],
+                                     "body": json.dumps({"kind": "answer", "text": REPLY}), **plan}))
+    monkeypatch.setenv("FAKE_CAIRN_PLAN", str(plan_file))
+    return H, H.Hub(ha=None, agents=[], tips=lambda f: [], dot=dot)
+
+
+async def ask_async(hub, capsys, peer=None, mode="ask"):
+    """One request through the hub; return (its log id, its log lines, what the board was sent)."""
+    peer = peer or FakeClient()
+    rid = uuid.uuid4().hex
+    await hub.ask_frank(peer, {"type": "frank", "id": rid, "mode": mode, "text": WORDS})
+    err = capsys.readouterr().err
+    assert WORDS not in err and REPLY not in err and "canary" not in err
+    return rid[:8], err.splitlines(), peer.sent
+
+
+def ask(hub, capsys, peer=None, mode="ask"):
+    return asyncio.run(ask_async(hub, capsys, peer, mode))
+
+
+TOTAL = r"(?P<total>[\d.]+)"
+STAGES = r"\(published \+(?P<pub>[\d.]+) s, (?P<state>\w+) \+(?P<end>[\d.]+) s, event %s\)" % EVENT
+
+
+def times_add_up(m):
+    """One monotonic clock: published, then the delivery's end, then the result line."""
+    published, ended = float(m["pub"]), float(m["end"])
+    assert 0 <= published <= ended <= (float(m["total"]) if "total" in m.groupdict() else ended)
+
+
+@pytest.mark.parametrize("body,verdict,sent", [
+    (json.dumps({"kind": "answer", "text": REPLY}), "reply kind answer, accepted", {"text": REPLY}),
+    (json.dumps({"kind": "fact", "text": REPLY}), "reply kind fact, accepted (not the answer format)", {"text": REPLY}),
+    (json.dumps({"kind": "nudge", "text": REPLY, "topics": ["ride"]}),
+     "reply kind nudge, accepted (not the answer format)", {"text": REPLY}),
+    (json.dumps({"kind": "none", "text": REPLY}), "reply kind none", NOTHING),
+    ("Not JSON: " + REPLY, "reply refused: not JSON", {"error": "Expecting value: line 1 column 1 (char 0)"}),
+    (json.dumps([REPLY]), "reply refused: not an object", NOTHING),
+    ("null", "reply refused: not an object", NOTHING),
+    (json.dumps({"kind": "canary kind", "text": REPLY}), "reply refused: unknown kind", NOTHING),
+    (json.dumps({"kind": "answer"}), "reply refused: no text", NOTHING),
+    (json.dumps({"kind": "answer", "text": [REPLY]}), "reply refused: no text", NOTHING),
+    (json.dumps({"kind": "answer", "text": " \n\t "}), "reply refused: empty", NOTHING),
+    (json.dumps({"kind": "answer", "text": REPLY + " x" * 300}), "reply refused: too long", NOTHING),
+    (json.dumps({"kind": "answer", "text": REPLY + "\x07"}), "reply refused: not printable", NOTHING),
+])
+def test_frank_result_line_tells_each_reply_apart(monkeypatch, tmp_path, capsys, body, verdict, sent):
+    H, hub = real_dot(monkeypatch, tmp_path, {"body": body})
+    lid, lines, board = ask(hub, capsys)
+    assert board == [{"type": "frank_reply", "id": board[0]["id"], **sent}]      # what is spoken is unchanged
+    assert lines[:2] == ["Frank %s ask: 3 words" % lid, "Frank %s ask: published as event %s (+%s s)" % (
+        lid, EVENT, lines[1].rsplit("+", 1)[1].split(" ")[0])]
+    m = re.fullmatch(r"Frank %s ask: answered in %s s %s; (?P<verdict>.*)" % (lid, TOTAL, STAGES), lines[2])
+    assert m and m["state"] == "handled" and m["verdict"] == verdict, lines
+    times_add_up(m)
+    assert len(lines) == 3 and all(l.startswith("Frank %s " % lid) for l in lines)
+
+
+@pytest.mark.parametrize("plan,line,sent", [
+    ({"states": ["pending", "expired"]}, r"finished in %s s %s; delivery expired without a result" % (TOTAL, STAGES),
+     NOTHING),
+    ({"states": ["handled"], "result": False},
+     r"finished in %s s %s; delivery handled without a result" % (TOTAL, STAGES), NOTHING),
+    ({"writer": "agent/someone-else"},
+     r"request failed \(ValueError\), handled but the result could not be read %s" % STAGES,
+     {"error": "unrelated result"}),
+])
+def test_frank_delivery_without_a_usable_result(monkeypatch, tmp_path, capsys, plan, line, sent):
+    H, hub = real_dot(monkeypatch, tmp_path, plan)
+    lid, lines, board = ask(hub, capsys, mode="tell")
+    assert board == [{"type": "frank_reply", "id": board[0]["id"], **sent}]
+    m = re.fullmatch(r"Frank %s tell: %s" % (lid, line), lines[-1])
+    assert m, lines
+    times_add_up(m)
+
+
+@pytest.mark.parametrize("plan,env,line,sent", [
+    ({"fail": {"publish": "RECIPIENT_STOPPED"}}, {},
+     "request failed (RuntimeError), not published (Cairn publish: RECIPIENT_STOPPED)", "Frank could not be reached."),
+    ({"fail": {"remember": "UNAUTHORIZED"}}, {},
+     "request failed (RuntimeError), not published (Cairn agent: UNAUTHORIZED)", "Frank could not be reached."),
+    ({"fail": {"event-status": "NOT_FOUND"}}, {}, "request failed (RuntimeError), published but not handled "
+     "(published +X s, event %s); Cairn event-status: NOT_FOUND" % EVENT, "Frank could not be reached."),
+    ({"states": ["pending"]}, {"HUB_FRANK_TTL_S": "1"},
+     "did not answer within 1 s, published but not handled in time (published +X s, event %s)" % EVENT,
+     "Frank did not answer in time."),
+])
+def test_frank_failures_say_how_far_the_request_got(monkeypatch, tmp_path, capsys, plan, env, line, sent):
+    H, hub = real_dot(monkeypatch, tmp_path, plan, **env)
+    lid, lines, board = ask(hub, capsys)
+    assert board == [{"type": "frank_reply", "id": board[0]["id"], "error": sent}]
+    assert re.sub(r"\+[\d.]+ s", "+X s", lines[-1]) == "Frank %s ask: %s" % (lid, line)
+    assert not [l for l in lines if not l.startswith("Frank %s " % lid)]      # no bare "Dot Cairn" line
+
+
+def test_frank_not_sent_and_board_gone(monkeypatch, tmp_path, capsys):
+    H = load_hub(monkeypatch, tmp_path)
+
+    class GoneBoard(FakeClient):
+        async def send(self, text):
+            raise ConnectionError("closed")
+
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [], dot=FrankDot({"kind": "answer", "text": REPLY}))
+    lid, lines, board = ask(hub, capsys, peer=GoneBoard())        # Frank answered; the board had disconnected
+    assert lines[0] == "Frank %s ask: 3 words" % lid
+    assert re.fullmatch(r"Frank %s ask: answered in [\d.]+ s; reply kind answer, accepted" % lid, lines[1])
+    assert lines[2:] == ["Frank %s: the board had gone; reply not delivered" % lid] and hub.spoken == {}
+    hub.dot = None
+    lid, lines, board = ask(hub, capsys)
+    assert lines == ["Frank %s ask: not sent (no Dot configured)" % lid]
+    assert board == [{"type": "frank_reply", "id": board[0]["id"], "error": "Frank is not connected to the hub"}]
+    hub.dot = FrankDot({"kind": "answer", "text": REPLY})
+    peer = FakeClient()
+    asyncio.run(hub.ask_frank(peer, {"type": "frank", "id": "ab12cd34ef", "mode": "ask", "text": " "}))
+    assert capsys.readouterr().err.splitlines() == ["Frank ab12cd34 ask: not sent (nothing to pass on)"]
+    assert peer.sent == [{"type": "frank_reply", "id": "ab12cd34ef", "error": "nothing to pass on"}]
+
+
+def test_the_board_spoke_line_belongs_to_one_reply_and_one_board(monkeypatch, tmp_path, capsys):
+    H = load_hub(monkeypatch, tmp_path)
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [], dot=FrankDot({"kind": "answer", "text": REPLY}))
+    board, other = FakeClient(), FakeClient()
+    said = {"type": "said", "text": "Frank says: " + REPLY}       # 5 words
+
+    async def main():
+        lid, lines, _ = await ask_async(hub, capsys, peer=board)
+        assert re.fullmatch(r"Frank %s ask: answered in [\d.]+ s; reply kind answer, accepted" % lid, lines[-1])
+        await hub.on_message(other, said)                          # another board connection
+        await hub.on_message(board, said)
+        await hub.on_message(board, said)                          # once
+        spoke = capsys.readouterr().err.splitlines()
+        assert len(spoke) == 1 and re.fullmatch(r"Frank %s: the board spoke 5 words, [\d.]+ s after the reply" % lid,
+                                                spoke[0]), spoke
+        # words said while a newer request waits are not the earlier reply's
+        await ask_async(hub, capsys, peer=board)
+        await hub.on_message(board, {"type": "frank", "id": "c0ffee11next", "mode": "ask", "text": WORDS})
+        await hub.on_message(board, said)                          # Frank takes 0.2 s: no reply yet
+        assert "the board spoke" not in capsys.readouterr().err
+        await asyncio.sleep(0.5)
+        assert hub.spoken[board][0] == "c0ffee11"                   # the newer reply is now the one
+        capsys.readouterr()
+        # nor are the words of the next conversation
+        await hub.on_message(board, {"type": "session", "state": "open", "id": "s2"})
+        await hub.on_message(board, said)
+        assert "the board spoke" not in capsys.readouterr().err and board not in hub.spoken
+        hub.end_session(board)
+
+    asyncio.run(main())
+    assert REPLY not in capsys.readouterr().err
+
+
+def test_passive_dot_requests_log_as_before(monkeypatch, tmp_path, capsys):
+    H, hub = real_dot(monkeypatch, tmp_path, {"body": json.dumps({"kind": "fact", "text": REPLY})})
+    expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=20)).isoformat()
+    assert asyncio.run(hub.dot.contribute(["ride"], expires)) == {"kind": "fact", "text": REPLY}
+    assert capsys.readouterr().err.splitlines() == ["Dot request %s published" % EVENT]
+    H2, hub2 = real_dot(monkeypatch, tmp_path / "second", {"fail": {"publish": "RECIPIENT_STOPPED"}})
+    with pytest.raises(RuntimeError):
+        asyncio.run(hub2.dot.contribute(["ride"], expires))
+    assert capsys.readouterr().err.splitlines() == ["Dot Cairn publish: RECIPIENT_STOPPED"]
+
+
+def original_frank_answer(result):
+    """frank_answer as it was before the reply was judged for the log (a152345)."""
+    if not isinstance(result, dict) or result.get("kind") not in ("answer", "fact", "nudge"):
+        return None
+    text = result.get("text")
+    if not isinstance(text, str):
+        return None
+    text = " ".join(text.split())
+    if not text or len(text) > 600 or not text.isprintable():
+        return None
+    return text
+
+
+def test_judging_the_reply_does_not_change_what_is_spoken(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    replies = [None, [], "text", 3, {}, {"text": "x"}, {"kind": "none", "text": "x"}, {"kind": "Answer", "text": "x"},
+               {"kind": ["answer"], "text": "x"}, {"kind": {"a": 1}, "text": "x"}, {"kind": "answer", "text": 5},
+               {"kind": "answer", "text": ""}, {"kind": "answer", "text": " Two  meetings,\nthen a ride. "},
+               {"kind": "fact", "text": "x" * 600}, {"kind": "nudge", "text": "x" * 601},
+               {"kind": "answer", "text": "a\x07b"}, {"kind": "answer", "text": "a b"},
+               {"kind": "answer", "text": "a b"}, {"kind": "answer", "text": "x " * 300}]
+    verdicts = {"reply kind answer, accepted", "reply kind fact, accepted (not the answer format)",
+                "reply kind nudge, accepted (not the answer format)", "reply kind none", "reply refused: not an object",
+                "reply refused: unknown kind", "reply refused: no text", "reply refused: empty",
+                "reply refused: too long", "reply refused: not printable"}
+    for r in replies:
+        answer, verdict = H.judge_reply(r)
+        assert answer == H.frank_answer(r) == original_frank_answer(r), r
+        assert verdict in verdicts and (answer is not None) == verdict.endswith(("accepted", "format)")), r
