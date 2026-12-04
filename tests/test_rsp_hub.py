@@ -861,6 +861,12 @@ def test_frank_result_line_tells_each_reply_apart(monkeypatch, tmp_path, capsys,
      {"error": "Frank did not answer in time."}),                     # Frank never handled it
     ({"states": ["handled"], "result": False},
      r"finished in %s s %s; delivery handled without a result" % (TOTAL, STAGES), NOTHING),
+    ({"states": ["pending", "ignored"]}, r"finished in %s s %s; delivery ignored without a result" % (TOTAL, STAGES),
+     NOTHING),                                                         # Frank set it aside
+    *[({"states": ["pending", state]}, r"finished in %s s %s; delivery %s without a result" % (TOTAL, STAGES, logged),
+       {"error": "Frank could not be reached."})                       # Frank did not deal with it
+      for state, logged in (("failed", "failed"), ("cancelled", "cancelled"), ("mystery", "mystery"),
+                            ("Not-A-State", "other"))],
     ({"writer": "agent/someone-else"},
      r"request failed \(ValueError\), handled but the result could not be read %s" % STAGES,
      {"error": "Frank could not be reached."}),

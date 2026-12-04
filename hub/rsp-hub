@@ -1042,7 +1042,9 @@ class Hub:
                 reply["text"] = answer
             elif expired:
                 reply["error"] = FRANK_LATE_ASLEEP if asleep else FRANK_LATE
-            elif no_result or not verdict.startswith("reply refused"):
+            elif no_result:                    # only in handled or ignored did Frank deal with it
+                reply["error"] = FRANK_NOTHING_TO_SAY if trace.state in ("handled", "ignored") else FRANK_UNREACHABLE
+            elif not verdict.startswith("reply refused"):
                 reply["error"] = FRANK_NOTHING_TO_SAY      # Frank chose to say nothing (kind none)
             else:
                 reply["error"] = FRANK_UNUSABLE            # Frank answered; the hub could not use it
