@@ -1,0 +1,192 @@
+# rsp-frank-bridge
+
+A small MCP server for voice only. When the person says "ask Frank …" or "tell Frank …", rsp-hub
+passes their words to the bridge, the bridge hands them to Frank (the person's Dot in ChatGPT)
+inside an MCP Events event, and Frank answers with one tool call. Nothing about a request
+outlives it.
+
+```text
+rsp-hub --request (Unix socket)--> rsp-frank-bridge --voice.requested (signed HTTPS POST)--> ChatGPT
+rsp-hub <--answer (same socket)--- rsp-frank-bridge <--answer tool (MCP, through the tunnel)--- Frank
+```
+
+It is one Python 3 file with no dependency beyond the standard library. It runs as the stdio
+command of its own OpenAI tunnel profile: JSON-RPC 2.0, one message per line on stdin and
+stdout, log lines on stderr. It exits when stdin closes. It opens no network port. Its only
+network traffic is the HTTPS POST to the callback ChatGPT gives when it subscribes. The tunnel
+client dials out; there is no inbound or public endpoint.
+
+## Retention
+
+- The person's words and Frank's answer exist only in memory, and only until the request is
+  answered, cancelled or expired. They are never written to disk and never logged.
+- The state directory holds the subscriptions only: id, callback URL, signing secrets (the
+  current one and, for five minutes after a change, the previous one), and the start, expiry
+  and verification times. The callback URL and the secrets never reach a log line.
+- Log lines carry the first 8 characters of the hub's request id, the mode, the word count,
+  the outcome and times.
+- The Cairn path in rsp-hub is the fallback when the bridge cannot take a request. That path
+  keeps the person's words as a shared Cairn note, and the hub logs each fallback.
+
+## What ChatGPT sees
+
+- **Capabilities** `tools` and `events`, from `initialize` (protocol 2025-03-26 to 2025-11-25)
+  and from `server/discover` (2026-07-28). `ping` and `notifications/initialized` are handled.
+- **One tool, `answer`**, input `{"id": string, "text": string}`, both required and nothing
+  else. Annotations: not read-only, not destructive, idempotent, closed world.
+  - For an id in flight, it passes the text to the hub, forgets the request and returns
+    `delivered`.
+  - Empty text means Frank cannot help, and the hub hears `none`.
+  - The text must be printable and at most 600 characters after its whitespace is collapsed.
+    Otherwise the call gets an error result and the request stays open. The text is checked
+    first, so this error says nothing about the id.
+  - Any other id, whether unknown, expired, cancelled or already answered, gets the same error
+    result, `no such request`.
+  - Ids are 128 random bits, made by the bridge, and used once.
+- **One event, `voice.requested`**, webhook delivery only, no subscription arguments. Its
+  payload is `{"id", "mode": "ask"|"tell", "text", "answer_by"}`, where `answer_by` is RFC 3339.
+  The event body is `{"eventId", "name", "timestamp", "data", "cursor": null}`.
+- **Subscribe and unsubscribe** follow OpenAI's MCP Events page and Cairn's connector (cairn
+  93da2e77, `mcpapi/event_*.go`):
+  - **Callback checks.** The callback must be `https` on `openai.com` or `chatgpt.com` or one of
+    their subdomains, on port 443, with no user info or fragment, and at most 4096 characters.
+    Every address its host resolves to must be public. Only a checked address is dialled, and
+    TLS is verified for the host name. Redirects are not followed. Every POST has a 5 s limit.
+  - **Secret.** `whsec_` followed by base64 of 24 to 64 bytes.
+  - **Verification.** A signed challenge goes to the callback before a subscription is active.
+    A good verification is reused for 5 minutes. A failure returns JSON-RPC error `-32015` with
+    `data.reason` set to `challenge_failed`, or `timeout` when the callback did not answer in
+    time.
+  - **Subscription id.** It derives from the event name, its (empty) arguments and the callback
+    URL, so a refresh keeps the id and extends the expiry.
+  - **Secret rotation.** A new secret replaces the old one. For 5 minutes, deliveries carry
+    both signatures.
+  - **Lifetime.** With `ttlMs` absent or null, or larger than the default, the subscription
+    gets `FRANK_BRIDGE_TTL_H`. A smaller `ttlMs` is granted as asked.
+  - **Result.** `{"id", "refreshBefore", "cursor": null, "truncated": false}`. A cursor on a
+    refresh is ignored, because this event has no replay.
+  - **Limit.** At most 4 subscriptions.
+  - **State.** Saved by atomic replace in `FRANK_BRIDGE_STATE`, mode 600 in a mode 700
+    directory.
+- **Delivery.**
+  - One POST per request to every active subscription, signed with Standard Webhooks v1
+    (`webhook-id`, `webhook-timestamp`, `webhook-signature`). The POST also carries
+    `X-MCP-Subscription-Id`.
+  - After a transport error or a 5xx, the same event id is tried once more, with a fresh
+    timestamp and signature, while the request's time lasts.
+  - There is no retry after a 4xx. A `410` drops that subscription.
+  - The request is accepted once one callback answers 2xx.
+
+## The hub socket (fixed; RESPEAKER-42 and RESPEAKER-43 share it)
+
+- A Unix stream socket owned by the bridge: `FRANK_BRIDGE_SOCKET` here, `HUB_FRANK_BRIDGE` on the
+  hub; default `$XDG_RUNTIME_DIR/rsp-frank-bridge/hub.sock`. The directory is mode 700, the
+  socket mode 600, and only a peer with the bridge's own user id is accepted (`SO_PEERCRED`).
+- One JSON object per line, UTF-8, at most 8 KiB. One request per connection. The hub must send
+  its line within 5 s of connecting.
+- Hub to bridge: `{"type":"request","id":"<32 hex>","mode":"ask"|"tell","text":"<1 to 600 characters>","ttl_s":<5 to 120>}`
+- Bridge to hub, first line: `{"type":"refused","id":…,"reason":"no_subscription"|"callback_failed"|"busy"|"bad_request"}`
+  and close (`id` is null when the request's own id was unusable); or `{"type":"accepted","id":…}`
+  once a callback returned 2xx.
+- After `accepted`, exactly one of `{"type":"answer","id":…,"text":…}`, `{"type":"none","id":…}`
+  (Frank answered with empty text) or `{"type":"expired","id":…}` (`ttl_s` passed), then close.
+- The hub closing the connection cancels the request: the bridge forgets it at once and a later
+  `answer` call for it fails.
+- Status: `{"type":"status"}` gets `{"type":"status","subscribed":true|false,"expires":"<RFC 3339>"|null,"in_flight":n}`
+  and close.
+- At most 4 requests in flight; more get `busy`.
+
+## Settings
+
+Environment variables; `rsp-frank-bridge.env` is an example.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `FRANK_BRIDGE_STATE` | `~/.local/state/rsp-frank-bridge` | owner-only directory for the subscriptions |
+| `FRANK_BRIDGE_SOCKET` | `$XDG_RUNTIME_DIR/rsp-frank-bridge/hub.sock` | the hub's socket; its directory is separate from the state |
+| `FRANK_BRIDGE_TTL_H` | `24` | subscription lifetime when ChatGPT asks for none or for more |
+
+The bridge refuses to start (exit 2, one log line) when either directory is open to group or
+others, is not the user's own, or is locked by another bridge, or when the saved state cannot be
+read.
+
+## The log
+
+One line each for:
+
+- start (`waiting for ChatGPT and the hub; …`) and stop
+- subscribe (`active until …`), refresh (`refreshed until …`, with the rotation note),
+  unsubscribe (`stopped; …`), expiry (`expired; …`) and a dropped subscription (`dropped: …`),
+  each with the expiry that now holds
+- a verification that failed
+- each request: `request 1a2b3c4d ask, 7 words: accepted in 0.41 s`, then `answered in 12.3 s`,
+  `Frank answered with nothing …`, `expired …` or `cancelled by the hub …`
+- each refusal and each callback failure
+
+A Dot that answers with nothing, or not at all, is the same failure as a `{"kind":"none"}` on
+the Cairn path, so these are counted: `empty answers so far`, `expired so far`, refused answer
+texts and answers for no request in flight. The counts give the kind, never the text.
+
+## Tunnel profile (example; placeholders in angle brackets)
+
+```yaml
+config_version: 1
+control_plane:
+  base_url: https://api.openai.com
+  tunnel_id: <the bridge's own tunnel id>
+  api_key: file:<the existing runtime key file>
+health:
+  listen_addr: 127.0.0.1:0
+  url_file: <state directory>/tunnel-client/rsp-frank-bridge-health.url
+admin_ui:
+  open_browser: false
+log:
+  level: info
+  format: json
+mcp:
+  commands:
+    - channel: main
+      command: /usr/bin/python3 -B <install directory>/rsp-frank-bridge
+```
+
+The profile's user service supplies the settings with `EnvironmentFile=` (a copy of
+`rsp-frank-bridge.env`), and the bridge inherits them through the tunnel client. A failed
+stdio child ends the tunnel, so a bridge that refuses to start shows in the service's state.
+
+## Turning it off
+
+- **For the hub:** empty `HUB_FRANK_BRIDGE` in the hub's settings and restart rsp-hub. Requests
+  then take the Cairn path, or none when `HUB_FRANK_FALLBACK=0`.
+- **The bridge:** stop and disable the tunnel profile's service. The hub's status check then
+  logs `Frank bridge: not reachable` and falls back.
+- **The subscription:** ask Frank to stop the voice.requested subscription, or delete
+  `subscriptions.json` while the bridge is stopped.
+
+## Owner setup (draft from RESPEAKER-44; to be confirmed on the owner's first run)
+
+1. Owner: create the tunnel in the OpenAI platform's tunnel settings and give the lead its id.
+   The runtime key stays in its existing private file.
+2. Lead: install the tunnel profile and its user service from the infrastructure repository,
+   with the bridge as the stdio command and the bridge's settings. Check the tunnel's health,
+   and that the bridge log says `waiting for ChatGPT and the hub`.
+3. Owner: in ChatGPT's plugin settings, add a custom MCP server, choose Tunnel, select the new
+   tunnel and "No authentication". Create and install the plugin for the Dot.
+4. Owner: check that the plugin page lists the tool `answer` and the event `voice.requested`.
+5. Owner, in the Dot's chat: ask it to subscribe to `voice.requested`, and for every event to
+   call `answer` once, at once, with the event's id and a reply of at most three short spoken
+   sentences, using no other tool unless the question needs it. Choose immediate delivery,
+   without batching, if offered. If ChatGPT asks to approve the answer tool, allow it always.
+6. Lead: the bridge log shows `subscription … active until …`, and the hub log shows
+   `Frank bridge: subscription active until …`. Set `HUB_FRANK_BRIDGE` and restart the hub.
+
+## Tests
+
+`tests/test_frank_bridge.py` runs the real bridge process against `tests/frank_standin.py`.
+There, `StandInDot` plays ChatGPT and Frank:
+
+- it drives the bridge over its stdio
+- it serves the callback, answers the challenge and checks every signature
+- it calls `answer`
+
+`Hub` is the hub's end of the socket. The tests replace only `resolve()` and `dial()` inside the
+loaded module, so every callback check stays on. There is no setting or flag that loosens them.

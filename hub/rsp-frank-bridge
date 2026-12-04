@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""rsp-frank-bridge - the voice-only MCP server between rsp-hub and Frank, the person's Dot in
+ChatGPT. "Ask Frank" and "tell Frank" reach the Dot inside an MCP Events event, and the Dot
+answers with one tool call.
+
+  rsp-hub --request (Unix socket)--> rsp-frank-bridge --voice.requested (signed POST)--> ChatGPT
+  rsp-hub <--answer (same socket)--- rsp-frank-bridge <--answer tool (MCP, over the tunnel)--- Frank
+
+It runs as the stdio command of an OpenAI tunnel profile: JSON-RPC 2.0, one message per line on
+stdin and stdout, log lines on stderr. It exits when stdin closes. It opens no network port; its
+only network traffic is the HTTPS POST to the callback ChatGPT supplies when it subscribes.
+
+Retention: the words of a request and Frank's answer exist only in memory, only until the request
+is answered, cancelled or expired. They are never written to disk or to the log. The state
+directory holds the subscriptions only: id, callback URL, signing secrets and their times. The
+callback URL and the secrets never reach the log.
+
+Settings (environment; see rsp-frank-bridge.env and rsp-frank-bridge.md):
+  FRANK_BRIDGE_STATE    owner-only directory for the subscriptions (~/.local/state/rsp-frank-bridge)
+  FRANK_BRIDGE_SOCKET   the hub's socket ($XDG_RUNTIME_DIR/rsp-frank-bridge/hub.sock)
+  FRANK_BRIDGE_TTL_H    subscription lifetime when ChatGPT asks for none or for more (24 hours)
+"""
+import asyncio, base64, binascii, datetime, fcntl, hashlib, hmac, ipaddress, json, os, re, secrets
+import signal, socket, ssl, stat, struct, sys, time, urllib.parse, uuid
+
+EVENT = "voice.requested"
+MAX_SUBSCRIPTIONS = 4
+MAX_IN_FLIGHT = 4
+MAX_TEXT = 600
+POST_TIMEOUT = 5.0             # each callback POST, connection included
+RETRY_PAUSE = 0.5
+ACCEPT_WITHIN_S = 11.0         # the hub's first line, accepted or refused, comes within this; the
+                               # hub gives up at 15 s and falls back
+VERIFY_REUSE_S = 300           # a verified callback is not challenged again for 5 minutes
+ROTATION_S = 300               # after a new secret, deliveries carry both signatures this long
+MAX_HUB_LINE = 8192
+HUB_READ_S = 5.0               # the hub must send its line this soon after connecting
+HUB_WRITE_S = 5.0
+MAX_MCP_LINE = 1 << 20
+MAX_RESPONSE_HEAD = 16384
+MAX_CHALLENGE_BODY = 4096
+PROTOCOLS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"]
+CALLBACK_DOMAINS = ("openai.com", "chatgpt.com")
+STATE_FILE = "subscriptions.json"
+
+
+def log(msg):
+    print("rsp-frank-bridge: " + msg, file=sys.stderr, flush=True)
+
+
+def rfc3339(t, ms=False):
+    d = datetime.datetime.fromtimestamp(t, datetime.timezone.utc)
+    return d.isoformat(timespec="milliseconds" if ms else "seconds").replace("+00:00", "Z")
+
+
+def short(sub_id):
+    return sub_id[:12]
+
+
+def spoken(text):
+    """Text with its whitespace collapsed, if it is printable and at most MAX_TEXT characters."""
+    if not isinstance(text, str):
+        return None
+    text = " ".join(text.split())
+    return text if len(text) <= MAX_TEXT and text.isprintable() else None
+
+
+# ---- the callback: where ChatGPT may be reached, and how --------------------------------------
+HOST = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
+
+def callback_target(url):
+    """(host, request target) for a callback ChatGPT may give: https on an OpenAI or ChatGPT
+    domain, port 443, no user info or fragment, at most 4096 characters. None otherwise."""
+    if not isinstance(url, str) or not 0 < len(url) <= 4096 or "#" in url:
+        return None
+    if any(not 0x21 <= ord(c) <= 0x7e for c in url):      # no spaces or controls in a request line
+        return None
+    try:
+        u = urllib.parse.urlsplit(url)
+        port = u.port
+    except ValueError:
+        return None
+    host = u.hostname or ""
+    if u.scheme != "https" or "@" in u.netloc or port not in (None, 443) or not HOST.fullmatch(host):
+        return None
+    if not any(host == d or host.endswith("." + d) for d in CALLBACK_DOMAINS):
+        return None
+    return host, (u.path or "/") + ("?" + u.query if u.query else "")
+
+
+# Ranges Python counts as global that are still not a public host (the same list as Cairn's).
+NOT_PUBLIC = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24",
+    "203.0.113.0/24", "240.0.0.0/4", "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20")]
+GLOBAL_UNICAST_V6 = ipaddress.ip_network("2000::/3")
+
+def public(ip):
+    """True for a public unicast address: not private, local, shared, reserved or multicast."""
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if not ip.is_global or ip.is_multicast or (ip.version == 6 and ip not in GLOBAL_UNICAST_V6):
+        return False
+    return not any(ip in n for n in NOT_PUBLIC)
+
+
+TLS = ssl.create_default_context()
+
+async def resolve(host):
+    """Every address the callback's host name resolves to."""
+    infos = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    return [ipaddress.ip_address(i[4][0].split("%")[0]) for i in infos]
+
+async def dial(ip, port, host):
+    """A TLS connection to the checked address, verified for the callback's host name."""
+    return await asyncio.open_connection(str(ip), port, ssl=TLS, server_hostname=host,
+                                         ssl_handshake_timeout=POST_TIMEOUT)
+
+
+def signing_key(secret):
+    """The key of a whsec_ secret (base64 of 24 to 64 bytes, canonical), or None."""
+    if not isinstance(secret, str) or not secret.startswith("whsec_"):
+        return None
+    try:
+        key = base64.b64decode(secret[6:], validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    if not 24 <= len(key) <= 64 or base64.b64encode(key).decode() != secret[6:]:
+        return None
+    return key
+
+
+def signature(secret, msg_id, stamp, body):
+    mac = hmac.new(signing_key(secret), ("%s.%s." % (msg_id, stamp)).encode() + body, hashlib.sha256)
+    return "v1," + base64.b64encode(mac.digest()).decode()
+
+
+class CallbackError(Exception):
+    """A POST that did not get through. The reason is a fixed word, never a URL or a secret."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+async def read_head(reader):
+    lines, size = [], 0
+    while True:
+        line = await reader.readline()
+        size += len(line)
+        if not line.endswith(b"\n") or size > MAX_RESPONSE_HEAD:
+            raise CallbackError("bad_response")
+        if line in (b"\r\n", b"\n"):
+            break
+        lines.append(line.decode("latin-1").rstrip("\r\n"))
+    m = re.fullmatch(r"HTTP/1\.[01] (\d{3})(?: .*)?", lines[0] if lines else "")
+    if not m:
+        raise CallbackError("bad_response")
+    headers = {}
+    for h in lines[1:]:
+        name, _, value = h.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    return int(m.group(1)), headers
+
+
+async def read_body(reader, headers, limit):
+    if "chunked" in headers.get("transfer-encoding", "").lower():
+        body = b""
+        while True:
+            size = int((await reader.readline()).split(b";")[0].strip() or b"x", 16)
+            if size == 0:
+                return body
+            if len(body) + size > limit:
+                raise CallbackError("bad_response")
+            body += await reader.readexactly(size)
+            await reader.readexactly(2)
+    if "content-length" in headers:
+        n = int(headers["content-length"])
+        if not 0 <= n <= limit:
+            raise CallbackError("bad_response")
+        return await reader.readexactly(n)
+    body = b""
+    while len(body) <= limit:
+        chunk = await reader.read(limit + 1 - len(body))
+        if not chunk:
+            return body
+        body += chunk
+    raise CallbackError("bad_response")
+
+
+async def post(sub, msg_id, body, timeout=POST_TIMEOUT, want_body=False):
+    """POST one signed body to the subscription's callback. Returns (status, body or None).
+    Only checked public addresses are dialled, redirects are not followed, and the response is
+    read only as far as needed."""
+    target = callback_target(sub["url"])
+    if target is None:
+        raise CallbackError("invalid")
+    host, path = target
+
+    async def exchange():
+        addresses = list(dict.fromkeys(await resolve(host)))
+        if not addresses or not all(public(ip) for ip in addresses):
+            raise CallbackError("not_public")
+        stream = None
+        for ip in addresses:
+            try:
+                stream = await dial(ip, 443, host)
+                break
+            except OSError:
+                continue
+        if stream is None:
+            raise CallbackError("unreachable")
+        reader, writer = stream
+        try:
+            stamp = str(int(time.time()))
+            signatures = " ".join(signature(s, msg_id, stamp, body) for s in sub_secrets(sub))
+            head = ("POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: rsp-frank-bridge\r\n"
+                    "Content-Type: application/json\r\nContent-Length: %d\r\nwebhook-id: %s\r\n"
+                    "webhook-timestamp: %s\r\nwebhook-signature: %s\r\nX-MCP-Subscription-Id: %s\r\n"
+                    "Connection: close\r\n\r\n" % (path, host, len(body), msg_id, stamp, signatures, sub["id"]))
+            writer.write(head.encode("ascii") + body)
+            await writer.drain()
+            status, headers = await read_head(reader)
+            raw = await read_body(reader, headers, MAX_CHALLENGE_BODY) if want_body and 200 <= status < 300 else None
+            return status, raw
+        finally:
+            writer.close()
+
+    try:
+        return await asyncio.wait_for(exchange(), max(0.01, timeout))
+    except CallbackError:
+        raise
+    except asyncio.TimeoutError:
+        raise CallbackError("timeout") from None
+    except (OSError, ValueError, EOFError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        raise CallbackError("unreachable") from None
+
+
+def sub_secrets(sub, now=None):
+    """The secrets to sign with: the current one, and the previous one inside its window."""
+    now = time.time() if now is None else now
+    out = [sub["secret"]]
+    if sub.get("previous") and now < sub.get("previous_until", 0):
+        out.append(sub["previous"])
+    return out
+
+
+async def verify(sub):
+    """Send the signed challenge. None when the callback echoed it; else the reason."""
+    challenge = secrets.token_urlsafe(32)
+    body = json.dumps({"type": "verification", "challenge": challenge}, separators=(",", ":")).encode()
+    try:
+        status, raw = await post(sub, "verify_" + str(uuid.uuid4()), body, want_body=True)
+    except CallbackError as e:
+        return "timeout" if e.reason == "timeout" else "challenge_failed"
+    try:
+        echoed = json.loads(raw)["challenge"] if raw is not None else None
+    except (ValueError, TypeError, KeyError):
+        echoed = None
+    if not 200 <= status < 300 or not isinstance(echoed, str):
+        return "challenge_failed"
+    return None if hmac.compare_digest(echoed.encode(), challenge.encode()) else "challenge_failed"
+
+
+# ---- subscriptions, kept in an owner-only directory ------------------------------------------
+class Refused(Exception):
+    """The bridge will not start; the message names the setting, never a path or a secret."""
+
+
+def owner_only_dir(path, what):
+    """Create path if needed (mode 700); refuse it unless it is our own directory, closed to
+    group and others. Returns an open descriptor, locked for this process."""
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        st = os.lstat(path)
+    except OSError as e:
+        raise Refused("%s cannot be created or read (%s)" % (what, type(e).__name__)) from None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise Refused("%s must be a directory of this user's with mode 700, closed to group and others" % what)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise Refused("%s is in use by another rsp-frank-bridge" % what) from None
+    return fd
+
+
+class Subscriptions:
+    FIELDS = {"id": str, "url": str, "secret": str, "previous": (str, type(None)), "previous_until": (int, float),
+              "started": (int, float), "expires": (int, float), "verified": (int, float)}
+
+    def __init__(self, directory):
+        self.dir = directory
+        self.subs = {}
+        self.fd = owner_only_dir(directory, "FRANK_BRIDGE_STATE")
+        try:
+            with open(os.path.join(directory, STATE_FILE), encoding="utf-8") as f:
+                saved = json.load(f)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            raise Refused("the subscription state in FRANK_BRIDGE_STATE cannot be read") from None
+        items = saved.get("subscriptions") if isinstance(saved, dict) else None
+        if not isinstance(items, list) or not all(self.well_formed(s) for s in items):
+            raise Refused("the subscription state in FRANK_BRIDGE_STATE cannot be read")
+        self.subs = {s["id"]: s for s in items}
+
+    def well_formed(self, s):
+        return (isinstance(s, dict) and set(s) == set(self.FIELDS)
+                and all(isinstance(s[k], t) for k, t in self.FIELDS.items())
+                and callback_target(s["url"]) is not None and signing_key(s["secret"]) is not None)
+
+    def save(self, subs):
+        """Replace the state file atomically (owner-only), then adopt subs."""
+        tmp = os.path.join(self.dir, ".pending-%s" % secrets.token_hex(8))
+        raw = json.dumps({"subscriptions": list(subs.values())}, separators=(",", ":")).encode()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, os.path.join(self.dir, STATE_FILE))
+            os.fsync(self.fd)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        self.subs = subs
+
+    def active(self, now=None):
+        now = time.time() if now is None else now
+        return {k: v for k, v in self.subs.items() if now < v["expires"]}
+
+    def prune(self):
+        """Forget expired subscriptions and spent previous secrets; log each expiry."""
+        now = time.time()
+        keep, changed, expired = {}, False, []
+        for k, v in self.subs.items():
+            if now >= v["expires"]:
+                expired.append(k)
+                continue
+            if v["previous"] and now >= v["previous_until"]:
+                v = dict(v, previous=None, previous_until=0)
+                changed = True
+            keep[k] = v
+        if changed or expired:
+            self.save(keep)
+        for k in expired:
+            log("subscription %s expired; %s" % (short(k), self.summary()))
+
+    def summary(self):
+        a = self.active()
+        if not a:
+            return "no active subscription"
+        return "%d active subscription%s, until %s" % (len(a), "" if len(a) == 1 else "s",
+                                                     rfc3339(max(v["expires"] for v in a.values())))
+
+
+def subscription_id(name, arguments, url):
+    """Deterministic from the event, its (canonical) arguments and the callback: a refresh keeps it."""
+    identity = json.dumps(["rsp-frank-bridge", name, arguments or {}, url], sort_keys=True, separators=(",", ":"))
+    return "sub_" + hashlib.sha256(identity.encode()).hexdigest()
+
+
+# ---- MCP ------------------------------------------------------------------------------------
+class RpcError(Exception):
+    def __init__(self, code, message, data=None):
+        super().__init__(message)
+        self.code, self.message, self.data = code, message, data
+
+
+CAPABILITIES = {"tools": {}, "events": {}}
+SERVER_INFO = {"name": "rsp-frank-bridge", "version": "1"}
+INSTRUCTIONS = ("Voice requests from the person's home voice assistant. Subscribe to voice.requested; "
+                "for every event, call answer once, at once, with the event's id.")
+
+EVENTS = {"events": [{
+    "name": EVENT,
+    "description": ("The person spoke to their home voice assistant and asked for Frank. mode ask: a question "
+                    "to answer from what you know about them. mode tell: something they said for you to take "
+                    "note of or act on as you would for them. Reply with the answer tool before answer_by."),
+    "delivery": ["webhook"],
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    "payloadSchema": {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "description": "pass it to the answer tool"},
+            "mode": {"type": "string", "enum": ["ask", "tell"]},
+            "text": {"type": "string", "description": "the person's words, transcribed"},
+            "answer_by": {"type": "string", "format": "date-time", "description": "after this the answer is not heard"},
+        },
+        "required": ["id", "mode", "text", "answer_by"],
+        "additionalProperties": False,
+    },
+}]}
+
+ANSWER_TOOL = {
+    "name": "answer",
+    "title": "Answer a voice request",
+    "description": ("Give the spoken answer to the voice request with this id (from a voice.requested event). "
+                    "Call it once per request. The text is read aloud: plain spoken English, at most three "
+                    "short sentences, no lists. For a tell, acknowledge it in one short sentence. Use empty "
+                    "text if you cannot help."),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "description": "the id from the voice.requested event"},
+            "text": {"type": "string", "maxLength": MAX_TEXT, "description": "what the voice says; empty if you cannot help"},
+        },
+        "required": ["id", "text"],
+        "additionalProperties": False,
+    },
+    "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+}
+
+
+def tool_result(text, error=False):
+    return {"content": [{"type": "text", "text": text}], "isError": error}
+
+
+NO_SUCH_REQUEST = "no such request"     # the same for unknown, expired, cancelled and answered ids
+
+
+class Bridge:
+    def __init__(self, subs, ttl_s):
+        self.subs = subs
+        self.ttl_s = ttl_s
+        self.lock = asyncio.Lock()       # one subscription change at a time
+        self.inflight = {}               # answer id -> future for the answer text
+        self.hub_ids = set()
+        self.empty_answers = 0
+        self.expired_requests = 0
+        self.refused_answers = 0
+        self.unknown_answers = 0
+        self.out = None
+        self.out_lock = asyncio.Lock()
+        self.tasks = set()
+
+    def spawn(self, coro):
+        t = asyncio.ensure_future(coro)
+        self.tasks.add(t)
+        t.add_done_callback(self.tasks.discard)
+        return t
+
+    # -- stdio JSON-RPC
+    async def write(self, msg):
+        line = (json.dumps(msg, separators=(",", ":")) + "\n").encode()
+        async with self.out_lock:
+            try:
+                self.out.write(line)
+                await self.out.drain()
+            except (ConnectionError, OSError):
+                pass                     # the tunnel has gone; stdin closing ends the bridge
+
+    async def read_mcp(self, reader):
+        """Read stdin to its end, one JSON-RPC message per line; each handled in its own task."""
+        buf, discarding = b"", False
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                return
+            buf += chunk
+            while True:
+                i = buf.find(b"\n")
+                if i < 0:
+                    if len(buf) > MAX_MCP_LINE:
+                        buf, discarding = b"", True
+                    break
+                line, buf = buf[:i], buf[i + 1:]
+                if discarding:
+                    discarding = False
+                    log("MCP: a message over %d bytes was refused" % MAX_MCP_LINE)
+                    self.spawn(self.write({"jsonrpc": "2.0", "id": None,
+                                           "error": {"code": -32600, "message": "message too large"}}))
+                elif line.strip():
+                    self.spawn(self.dispatch(line))
+
+    async def dispatch(self, line):
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            return await self.write({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method", ""), str):
+            rid = msg.get("id") if isinstance(msg, dict) and isinstance(msg.get("id"), (str, int)) else None
+            return await self.write({"jsonrpc": "2.0", "id": rid, "error": {"code": -32600, "message": "invalid request"}})
+        method, rid = msg.get("method"), msg.get("id")
+        if method is None or "id" not in msg:
+            return                       # a notification, or a response to nothing we asked
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        try:
+            result = await self.call(method, params)
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            if str(meta.get("io.modelcontextprotocol/protocolVersion", "")) >= "2026-07-28":
+                result = dict(result, resultType="complete")
+            reply = {"jsonrpc": "2.0", "id": rid, "result": result}
+        except RpcError as e:
+            error = {"code": e.code, "message": e.message}
+            if e.data is not None:
+                error["data"] = e.data
+            reply = {"jsonrpc": "2.0", "id": rid, "error": error}
+        except Exception as e:           # the type only: a message could carry a request's words
+            log("MCP %s failed (%s)" % (method if re.fullmatch(r"[a-z/._]{1,40}", method) else "?", type(e).__name__))
+            reply = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "internal error"}}
+        await self.write(reply)
+
+    async def call(self, method, params):
+        if method == "initialize":
+            asked = params.get("protocolVersion")
+            return {"protocolVersion": asked if asked in PROTOCOLS else "2025-11-25", "capabilities": CAPABILITIES,
+                    "serverInfo": SERVER_INFO, "instructions": INSTRUCTIONS}
+        if method == "server/discover":
+            return {"resultType": "complete", "supportedVersions": PROTOCOLS, "capabilities": CAPABILITIES,
+                    "serverInfo": SERVER_INFO, "instructions": INSTRUCTIONS, "ttlMs": 0, "cacheScope": "public"}
+        if method == "ping":
+            return {}
+        if method == "tools/list":
+            return {"tools": [ANSWER_TOOL]}
+        if method == "tools/call":
+            return self.answer(params)
+        if method == "events/list":
+            return EVENTS
+        if method in ("events/subscribe", "events/unsubscribe"):
+            return await self.change(method, params)
+        raise RpcError(-32601, "method not found")
+
+    # -- the answer tool
+    def answer(self, params):
+        if params.get("name") != "answer":
+            raise RpcError(-32602, "unknown tool")
+        args = params.get("arguments")
+        if not isinstance(args, dict) or set(args) != {"id", "text"} or not all(isinstance(v, str) for v in args.values()):
+            return tool_result("answer needs exactly a string id and a string text", error=True)
+        text = spoken(args["text"])      # checked first: a refusal says nothing about the id
+        if text is None:
+            self.refused_answers += 1
+            log("answer refused: over %d characters or not printable; a request it names stays open (%d so far)"
+                % (MAX_TEXT, self.refused_answers))
+            return tool_result("the answer must be printable text of at most %d characters" % MAX_TEXT, error=True)
+        future = self.inflight.get(args["id"])
+        if future is None or future.done():
+            self.unknown_answers += 1
+            log("answer for no request in flight (late, repeated or unknown; %d so far)" % self.unknown_answers)
+            return tool_result(NO_SUCH_REQUEST, error=True)
+        del self.inflight[args["id"]]
+        future.set_result(text)
+        return tool_result("delivered")
+
+    # -- subscriptions
+    def subscription_params(self, params, subscribe):
+        delivery = params.get("delivery")
+        url = delivery.get("url") if isinstance(delivery, dict) else None
+        if (params.get("name") != EVENT or params.get("arguments") not in (None, {}) or not isinstance(delivery, dict)
+                or delivery.get("mode") != "webhook" or callback_target(url) is None):
+            raise RpcError(-32602, "invalid event subscription")
+        if not subscribe:
+            return url, None, None
+        if signing_key(delivery.get("secret")) is None:
+            raise RpcError(-32602, "invalid signing secret")
+        ttl = self.ttl_s
+        if params.get("ttlMs") is not None:
+            ms = params["ttlMs"]
+            if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not ms > 0 or ms != ms or ms == float("inf"):
+                raise RpcError(-32602, "invalid ttlMs")
+            ttl = min(ttl, ms / 1000.0)
+        return url, delivery["secret"], ttl
+
+    async def change(self, method, params):
+        url, secret, ttl = self.subscription_params(params, method == "events/subscribe")
+        sid = subscription_id(EVENT, params.get("arguments"), url)
+        async with self.lock:
+            try:
+                self.subs.prune()
+            except OSError:
+                raise RpcError(-32603, "subscription storage unavailable") from None
+            now = time.time()
+            current = self.subs.subs.get(sid)
+            if method == "events/unsubscribe":
+                if current is not None:
+                    self.store({k: v for k, v in self.subs.subs.items() if k != sid})
+                    log("subscription %s stopped; %s" % (short(sid), self.subs.summary()))
+                return {}
+            if current is None and len(self.subs.subs) >= MAX_SUBSCRIPTIONS:
+                raise RpcError(-32602, "subscription capacity reached")
+            sub = dict(current) if current else {"id": sid, "url": url, "secret": secret, "previous": None,
+                                                 "previous_until": 0, "started": now, "expires": now, "verified": 0}
+            rotated = current is not None and current["secret"] != secret
+            if rotated:
+                sub.update(previous=current["secret"], previous_until=now + ROTATION_S, secret=secret)
+            if current is None or now - sub["verified"] >= VERIFY_REUSE_S:
+                reason = await verify(sub)
+                if reason:
+                    log("subscription %s refused: the callback failed verification (%s)" % (short(sid), reason))
+                    raise RpcError(-32015, "callback verification failed", {"reason": reason})
+                sub["verified"] = time.time()
+            sub["expires"] = now + ttl
+            self.store(dict(self.subs.subs, **{sid: sub}))
+            log("subscription %s %s until %s%s" % (short(sid), "refreshed" if current else "active", rfc3339(sub["expires"]),
+                "; new signing secret, both signatures for %d minutes" % (ROTATION_S // 60) if rotated else ""))
+            return {"id": sid, "refreshBefore": rfc3339(sub["expires"]), "cursor": None, "truncated": False}
+
+    def store(self, subs):
+        try:
+            self.subs.save(subs)
+        except OSError:
+            raise RpcError(-32603, "subscription storage unavailable") from None
+
+    async def watch_expiry(self):
+        while True:
+            await asyncio.sleep(1)
+            async with self.lock:
+                try:
+                    self.subs.prune()
+                except OSError as e:
+                    log("subscription state cannot be saved (%s)" % type(e).__name__)
+
+    async def drop(self, sid, why):
+        async with self.lock:
+            if sid in self.subs.subs:
+                try:
+                    self.store({k: v for k, v in self.subs.subs.items() if k != sid})
+                except RpcError:
+                    log("subscription %s: %s, but the state cannot be saved" % (short(sid), why))
+                    return
+                log("subscription %s dropped: %s; %s" % (short(sid), why, self.subs.summary()))
+
+    # -- the hub's socket
+    async def serve_hub(self, reader, writer):
+        task = asyncio.current_task()
+        self.tasks.add(task)
+        try:
+            if peer_uid(writer.get_extra_info("socket")) != os.getuid():
+                log("hub socket: refused a peer with another user id")
+                return
+            try:
+                line = await asyncio.wait_for(reader.readline(), HUB_READ_S)
+            except asyncio.TimeoutError:
+                return
+            except (ValueError, asyncio.LimitOverrunError):
+                return await self.refuse(writer, None, "bad_request", "a line over %d bytes" % MAX_HUB_LINE)
+            try:
+                m = json.loads(line) if line.endswith(b"\n") else None
+            except ValueError:
+                m = None
+            if isinstance(m, dict) and m.get("type") == "status" and set(m) == {"type"}:
+                a = self.subs.active()
+                return await self.send(writer, {"type": "status", "subscribed": bool(a), "in_flight": len(self.inflight),
+                                                "expires": rfc3339(max(v["expires"] for v in a.values())) if a else None})
+            if isinstance(m, dict) and m.get("type") == "request":
+                return await self.request(m, reader, writer)
+            await self.refuse(writer, None, "bad_request", "not a request")
+        except (ConnectionError, OSError):
+            pass
+        except Exception as e:           # the type only: a message could carry a request's words
+            log("hub socket: %s" % type(e).__name__)
+        finally:
+            self.tasks.discard(task)
+            writer.close()
+
+    async def send(self, writer, msg):
+        writer.write((json.dumps(msg, separators=(",", ":")) + "\n").encode())
+        await asyncio.wait_for(writer.drain(), HUB_WRITE_S)
+
+    async def refuse(self, writer, hid, reason, why=""):
+        log("request %s refused: %s%s" % (hid[:8] if hid else "-", reason, " (%s)" % why if why else ""))
+        try:
+            await self.send(writer, {"type": "refused", "id": hid, "reason": reason})
+        except (ConnectionError, OSError, asyncio.TimeoutError):
+            pass
+
+    async def request(self, m, reader, writer):
+        hid = m.get("id") if isinstance(m.get("id"), str) and re.fullmatch(r"[0-9a-f]{32}", m["id"]) else None
+        text = spoken(m.get("text"))
+        ttl = m.get("ttl_s")
+        if (hid is None or set(m) != {"type", "id", "mode", "text", "ttl_s"} or m.get("mode") not in ("ask", "tell")
+                or not text or isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not 5 <= ttl <= 120):
+            return await self.refuse(writer, hid, "bad_request", "malformed")
+        if hid in self.hub_ids:
+            return await self.refuse(writer, hid, "bad_request", "id already in flight")
+        if len(self.inflight) >= MAX_IN_FLIGHT:
+            return await self.refuse(writer, hid, "busy")
+        targets = list(self.subs.active())
+        if not targets:
+            return await self.refuse(writer, hid, "no_subscription")
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        deadline = started + ttl
+        accept_by = started + min(ttl, ACCEPT_WITHIN_S)
+        aid = secrets.token_hex(16)                         # 128 random bits, used once
+        answer = loop.create_future()
+        self.inflight[aid] = answer
+        self.hub_ids.add(hid)
+        mode = m["mode"]
+        tag = "request %s %s, %d words" % (hid[:8], mode, len(text.split()))
+        wall = time.time()
+        body = json.dumps({"eventId": "evt_" + aid, "name": EVENT, "timestamp": rfc3339(wall, ms=True),
+                           "data": {"id": aid, "mode": mode, "text": text, "answer_by": rfc3339(wall + ttl)},
+                           "cursor": None}, separators=(",", ":"), ensure_ascii=False).encode()
+        text = None
+        closed = asyncio.ensure_future(until_closed(reader))
+        posts = [asyncio.ensure_future(self.deliver(sid, "evt_" + aid, body, accept_by, tag)) for sid in targets]
+        body = None
+        try:
+            pending, accepted = set(posts) | {closed}, False
+            while not accepted and pending - {closed}:
+                done, pending = await asyncio.wait(pending, timeout=max(0, accept_by - loop.time()),
+                                                   return_when=asyncio.FIRST_COMPLETED)
+                if closed in done:
+                    return log("%s: cancelled by the hub before a callback took it, after %.1f s" % (tag, loop.time() - started))
+                if not done:
+                    break
+                accepted = any(t.result() for t in done)
+            if not accepted:
+                return await self.refuse(writer, hid, "callback_failed", "no callback took the event")
+            took = loop.time() - started
+            await self.send(writer, {"type": "accepted", "id": hid})
+            log("%s: accepted in %.2f s" % (tag, took))
+            done, _ = await asyncio.wait({answer, closed}, timeout=max(0, deadline - loop.time()),
+                                         return_when=asyncio.FIRST_COMPLETED)
+            total = loop.time() - started
+            if answer in done:
+                said = answer.result()
+                if said:
+                    await self.send(writer, {"type": "answer", "id": hid, "text": said})
+                    log("%s: answered in %.1f s" % (tag, total))
+                else:
+                    self.empty_answers += 1
+                    await self.send(writer, {"type": "none", "id": hid})
+                    log("%s: Frank answered with nothing after %.1f s (empty answers so far: %d)" % (tag, total, self.empty_answers))
+            elif closed in done:
+                log("%s: cancelled by the hub after %.1f s" % (tag, total))
+            else:
+                self.expired_requests += 1
+                await self.send(writer, {"type": "expired", "id": hid})
+                log("%s: expired after %.1f s with no answer (expired so far: %d)" % (tag, total, self.expired_requests))
+        except (ConnectionError, OSError, asyncio.TimeoutError):
+            log("%s: the hub connection was lost" % tag)
+        finally:
+            self.inflight.pop(aid, None)
+            self.hub_ids.discard(hid)
+            for t in posts + [closed]:
+                t.cancel()
+
+    async def deliver(self, sid, event_id, body, deadline, tag):
+        """POST the event to one subscription; once more after a transport error or a 5xx while
+        time is left before deadline (the hub's first line). True when the callback took it."""
+        try:
+            return await self.attempts(sid, event_id, body, deadline, tag)
+        except Exception as e:           # never let a delivery task fail with a message
+            log("%s: callback %s failed (%s)" % (tag, short(sid), type(e).__name__))
+            return False
+
+    async def attempts(self, sid, event_id, body, deadline, tag):
+        loop = asyncio.get_running_loop()
+        for attempt in (1, 2):
+            sub = self.subs.active().get(sid)
+            left = deadline - loop.time()
+            if sub is None or left <= 0:
+                return False
+            try:
+                status, _ = await post(sub, event_id, body, timeout=min(POST_TIMEOUT, left))
+            except CallbackError as e:
+                status, what, again = None, e.reason, True
+            else:
+                if 200 <= status < 300:
+                    return True
+                what, again = "HTTP %d" % status, status >= 500
+            if status == 410:            # dropped aside: a subscription change must not hold up the hub
+                self.spawn(self.drop(sid, "the callback answered 410 Gone"))
+                return False
+            again = again and attempt == 1 and deadline - loop.time() > RETRY_PAUSE
+            log("%s: callback %s %s%s" % (tag, short(sid), what, ", trying once more" if again else ""))
+            if not again:
+                return False
+            await asyncio.sleep(RETRY_PAUSE)
+        return False
+
+
+class BlockingOut:
+    def write(self, data):
+        sys.stdout.buffer.write(data)
+
+    async def drain(self):
+        sys.stdout.buffer.flush()
+
+
+async def until_closed(reader):
+    """Returns when the hub closes its end; anything more it sends is ignored."""
+    while await reader.read(1024):
+        pass
+
+
+def peer_uid(sock):
+    """The user id of the process at the other end of a Unix socket (SO_PEERCRED)."""
+    creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    return struct.unpack("3i", creds)[1]
+
+
+def settings():
+    state = os.path.expanduser(os.environ.get("FRANK_BRIDGE_STATE") or "~/.local/state/rsp-frank-bridge")
+    sock = os.environ.get("FRANK_BRIDGE_SOCKET", "")
+    if not sock:
+        runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+        if not runtime:
+            raise Refused("set FRANK_BRIDGE_SOCKET or XDG_RUNTIME_DIR")
+        sock = os.path.join(runtime, "rsp-frank-bridge", "hub.sock")
+    try:
+        ttl_h = float(os.environ.get("FRANK_BRIDGE_TTL_H") or 24)
+    except ValueError:
+        ttl_h = 24.0
+    if not 0 < ttl_h < 10000:
+        ttl_h = 24.0
+    return state, os.path.expanduser(sock), ttl_h * 3600
+
+
+def open_socket_dir(path):
+    """The socket's directory (mode 700, locked) and a clear path for the socket."""
+    fd = owner_only_dir(os.path.dirname(path) or ".", "the directory of FRANK_BRIDGE_SOCKET")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return fd
+    if not stat.S_ISSOCK(st.st_mode):
+        os.close(fd)
+        raise Refused("FRANK_BRIDGE_SOCKET names something that is not a socket")
+    os.unlink(path)                      # left by an earlier bridge; the lock says it is gone
+    return fd
+
+
+async def run(subs, sock_path, ttl_s):
+    loop = asyncio.get_running_loop()
+    bridge = Bridge(subs, ttl_s)
+    stop = asyncio.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+    old = os.umask(0o177)
+    try:
+        server = await asyncio.start_unix_server(bridge.serve_hub, sock_path, limit=MAX_HUB_LINE)
+    finally:
+        os.umask(old)
+    os.chmod(sock_path, 0o600)
+    reader = asyncio.StreamReader(limit=MAX_MCP_LINE)
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    try:
+        transport, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, sys.stdout)
+        bridge.out = asyncio.StreamWriter(transport, protocol, None, loop)
+    except ValueError:                   # stdout is a file, not a pipe
+        bridge.out = BlockingOut()
+    log("waiting for ChatGPT and the hub; %s" % subs.summary())
+    reading = asyncio.ensure_future(bridge.read_mcp(reader))
+    expiry = asyncio.ensure_future(bridge.watch_expiry())
+    stopping = asyncio.ensure_future(stop.wait())
+    await asyncio.wait({reading, stopping}, return_when=asyncio.FIRST_COMPLETED)
+    server.close()
+    for t in [reading, expiry, stopping, *bridge.tasks]:
+        t.cancel()
+    await asyncio.gather(reading, expiry, stopping, *list(bridge.tasks), return_exceptions=True)
+    try:
+        os.unlink(sock_path)
+    except OSError:
+        pass
+    log("stopped (stdin closed)" if reading.done() and not reading.cancelled() else "stopped")
+
+
+def main(argv=None):
+    import argparse
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args(argv)
+    try:
+        state, sock_path, ttl_s = settings()
+        subs = Subscriptions(state)
+        sock_fd = open_socket_dir(sock_path)
+    except Refused as e:
+        log("not starting: %s" % e)
+        return 2
+    try:
+        asyncio.run(run(subs, sock_path, ttl_s))
+    finally:
+        os.close(sock_fd)
+        os.close(subs.fd)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

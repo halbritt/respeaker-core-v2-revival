@@ -18,6 +18,7 @@ PYTHON_TARGETS = [
     "board/rsp-listen",
     "board/rsp-assistant",
     "hub/rsp-hub",
+    "hub/rsp-frank-bridge",
     "tools/bin/rsp-serial",
     "tools/bin/rsp-frank-trial",
     "newos/debug-initrd/usblog.py",
