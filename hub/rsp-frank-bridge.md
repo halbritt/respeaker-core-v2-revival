@@ -72,8 +72,9 @@ client dials out; there is no inbound or public endpoint.
   - One POST per request to every active subscription, signed with Standard Webhooks v1
     (`webhook-id`, `webhook-timestamp`, `webhook-signature`). The POST also carries
     `X-MCP-Subscription-Id`.
-  - After a transport error or a 5xx, the same event id is tried once more, with a fresh
-    timestamp and signature, while the request's time lasts.
+  - Each POST has 5 s. After a transport error or a 5xx, the same event id is tried once more,
+    after 0.5 s, with a fresh timestamp and signature, if there is still time before the first
+    line is due to the hub (below).
   - There is no retry after a 4xx. A `410` drops that subscription.
   - The request is accepted once one callback answers 2xx.
 
@@ -88,6 +89,10 @@ client dials out; there is no inbound or public endpoint.
 - Bridge to hub, first line: `{"type":"refused","id":…,"reason":"no_subscription"|"callback_failed"|"busy"|"bad_request"}`
   and close (`id` is null when the request's own id was unusable); or `{"type":"accepted","id":…}`
   once a callback returned 2xx.
+- The first line comes within 12 s of the request line in every case; the bridge stops trying
+  the callbacks after 11 s (or after `ttl_s`, when that is shorter) and refuses with
+  `callback_failed`. The hub closes the connection and falls back if nothing has come after
+  15 s, and the bridge then cancels the request as below.
 - After `accepted`, exactly one of `{"type":"answer","id":…,"text":…}`, `{"type":"none","id":…}`
   (Frank answered with empty text) or `{"type":"expired","id":…}` (`ttl_s` passed), then close.
 - The hub closing the connection cancels the request: the bridge forgets it at once and a later
