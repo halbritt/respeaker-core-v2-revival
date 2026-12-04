@@ -88,7 +88,7 @@ class StandInDot:
         self.paths = {self.path}            # callback paths of every subscription made
         self.secret = new_secret()
         self.keys = [self.secret]           # every one of these must sign each request
-        self.challenge = "echo"             # echo / wrong / redirect / error
+        self.challenge = "echo"             # echo / wrong / redirect / error / hang (never answers)
         self.hang = False                   # the callback takes events but never answers
         self.event_status = []              # statuses for the next events (then 200)
         self.env = dict(env or {})
@@ -246,7 +246,8 @@ class StandInDot:
             headers = {k.strip().lower(): v.strip() for k, _, v in (h.partition(":") for h in lines[1:] if h)}
             body = await reader.readexactly(int(headers.get("content-length", "0")))
             status, reply = self.receive(method, target, headers, body)
-            if self.hang and status != 302 and json.loads(body).get("type") != "verification":
+            verification = json.loads(body).get("type") == "verification"
+            if (self.hang and status != 302 and not verification) or (self.challenge == "hang" and verification):
                 await asyncio.sleep(60)
             if status == 302:
                 head = "HTTP/1.1 302 Found\r\nLocation: https://other.chatgpt.com/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

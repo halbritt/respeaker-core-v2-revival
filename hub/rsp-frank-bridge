@@ -20,7 +20,7 @@ Settings (environment; see rsp-frank-bridge.env and rsp-frank-bridge.md):
   FRANK_BRIDGE_SOCKET   the hub's socket ($XDG_RUNTIME_DIR/rsp-frank-bridge/hub.sock)
   FRANK_BRIDGE_TTL_H    subscription lifetime when ChatGPT asks for none or for more (24 hours)
 """
-import asyncio, base64, binascii, datetime, fcntl, hashlib, hmac, ipaddress, json, os, re, secrets
+import asyncio, base64, binascii, datetime, errno, fcntl, hashlib, hmac, ipaddress, json, math, os, re, secrets
 import signal, socket, ssl, stat, struct, sys, time, urllib.parse, uuid
 
 EVENT = "voice.requested"
@@ -42,6 +42,8 @@ MAX_CHALLENGE_BODY = 4096
 PROTOCOLS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"]
 CALLBACK_DOMAINS = ("openai.com", "chatgpt.com")
 STATE_FILE = "subscriptions.json"
+MAX_STATE_BYTES = 65536        # four subscriptions need well under a quarter of this
+MAX_STAMP = 253402300800       # 10000-01-01T00:00:00Z: every saved time must print as RFC 3339
 
 
 def log(msg):
@@ -166,7 +168,10 @@ async def read_body(reader, headers, limit):
     if "chunked" in headers.get("transfer-encoding", "").lower():
         body = b""
         while True:
-            size = int((await reader.readline()).split(b";")[0].strip() or b"x", 16)
+            m = re.fullmatch(rb"([0-9A-Fa-f]{1,8})(?:;[^\r\n]*)?\r?\n", await reader.readline())
+            if not m:
+                raise CallbackError("bad_response")
+            size = int(m.group(1), 16)
             if size == 0:
                 return body
             if len(body) + size > limit:
@@ -269,14 +274,18 @@ class Refused(Exception):
 def owner_only_dir(path, what):
     """Create path if needed (mode 700); refuse it unless it is our own directory, closed to
     group and others. Returns an open descriptor, locked for this process."""
+    unsafe = "%s must be a directory of this user's with mode 700, closed to group and others" % what
     try:
         os.makedirs(path, mode=0o700, exist_ok=True)
-        st = os.lstat(path)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EEXIST):
+            raise Refused(unsafe) from None
         raise Refused("%s cannot be created or read (%s)" % (what, type(e).__name__)) from None
+    st = os.fstat(fd)                    # what was opened, not what the name points at now
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-        raise Refused("%s must be a directory of this user's with mode 700, closed to group and others" % what)
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        os.close(fd)
+        raise Refused(unsafe)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -289,26 +298,52 @@ class Subscriptions:
     FIELDS = {"id": str, "url": str, "secret": str, "previous": (str, type(None)), "previous_until": (int, float),
               "started": (int, float), "expires": (int, float), "verified": (int, float)}
 
+    STAMPS = ("previous_until", "started", "expires", "verified")
+    UNREADABLE = "the subscription state in FRANK_BRIDGE_STATE cannot be read"
+
     def __init__(self, directory):
         self.dir = directory
         self.subs = {}
         self.fd = owner_only_dir(directory, "FRANK_BRIDGE_STATE")
         try:
-            with open(os.path.join(directory, STATE_FILE), encoding="utf-8") as f:
-                saved = json.load(f)
+            self.subs = self.load()
+        except Refused:
+            os.close(self.fd)
+            raise
+
+    def load(self):
+        """The saved subscriptions, each field checked; Refused (naming nothing from the file)
+        for anything else, so whatever the file holds the start is clean."""
+        try:
+            fd = os.open(os.path.join(self.dir, STATE_FILE), os.O_RDONLY | os.O_NOFOLLOW)
         except FileNotFoundError:
-            return
-        except (OSError, ValueError):
-            raise Refused("the subscription state in FRANK_BRIDGE_STATE cannot be read") from None
-        items = saved.get("subscriptions") if isinstance(saved, dict) else None
-        if not isinstance(items, list) or not all(self.well_formed(s) for s in items):
-            raise Refused("the subscription state in FRANK_BRIDGE_STATE cannot be read")
-        self.subs = {s["id"]: s for s in items}
+            return {}
+        except OSError:
+            raise Refused(self.UNREADABLE) from None
+        try:
+            raw = os.read(fd, MAX_STATE_BYTES + 1)
+        except OSError:
+            raise Refused(self.UNREADABLE) from None
+        finally:
+            os.close(fd)
+        try:
+            saved = json.loads(raw) if len(raw) <= MAX_STATE_BYTES else None
+        except (ValueError, RecursionError):
+            saved = None
+        items = saved.get("subscriptions") if isinstance(saved, dict) and set(saved) == {"subscriptions"} else None
+        if (not isinstance(items, list) or len(items) > MAX_SUBSCRIPTIONS
+                or not all(self.well_formed(s) for s in items) or len({s["id"] for s in items}) != len(items)):
+            raise Refused(self.UNREADABLE)
+        return {s["id"]: s for s in items}
 
     def well_formed(self, s):
         return (isinstance(s, dict) and set(s) == set(self.FIELDS)
                 and all(isinstance(s[k], t) for k, t in self.FIELDS.items())
-                and callback_target(s["url"]) is not None and signing_key(s["secret"]) is not None)
+                and callback_target(s["url"]) is not None
+                and s["id"] == subscription_id(EVENT, None, s["url"])       # so sub_ and 64 hex digits
+                and signing_key(s["secret"]) is not None
+                and (s["previous"] is None or signing_key(s["previous"]) is not None)
+                and all(saved_time(s[k]) for k in self.STAMPS))
 
     def save(self, subs):
         """Replace the state file atomically (owner-only), then adopt subs."""
@@ -354,6 +389,11 @@ class Subscriptions:
             return "no active subscription"
         return "%d active subscription%s, until %s" % (len(a), "" if len(a) == 1 else "s",
                                                      rfc3339(max(v["expires"] for v in a.values())))
+
+
+def saved_time(t):
+    """A time from the state file that rfc3339() can print: finite, not a bool, year 1970 to 9999."""
+    return isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and 0 <= t < MAX_STAMP
 
 
 def subscription_id(name, arguments, url):
@@ -467,7 +507,7 @@ class Bridge:
                         buf, discarding = b"", True
                     break
                 line, buf = buf[:i], buf[i + 1:]
-                if discarding:
+                if discarding or len(line) > MAX_MCP_LINE:
                     discarding = False
                     log("MCP: a message over %d bytes was refused" % MAX_MCP_LINE)
                     self.spawn(self.write({"jsonrpc": "2.0", "id": None,
@@ -784,15 +824,19 @@ class BlockingOut:
 
 
 async def until_closed(reader):
-    """Returns when the hub closes its end; anything more it sends is ignored."""
-    while await reader.read(1024):
+    """Returns when the hub closes its end, cleanly or with a reset; anything more it sends is
+    ignored."""
+    try:
+        while await reader.read(1024):
+            pass
+    except (ConnectionError, OSError):
         pass
 
 
 def peer_uid(sock):
     """The user id of the process at the other end of a Unix socket (SO_PEERCRED)."""
-    creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-    return struct.unpack("3i", creds)[1]
+    creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+    return struct.unpack("iII", creds)[1]          # struct ucred: pid_t, uid_t, gid_t
 
 
 def settings():
@@ -864,11 +908,14 @@ async def run(subs, sock_path, ttl_s):
 def main(argv=None):
     import argparse
     argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args(argv)
+    subs = None
     try:
         state, sock_path, ttl_s = settings()
         subs = Subscriptions(state)
         sock_fd = open_socket_dir(sock_path)
     except Refused as e:
+        if subs is not None:
+            os.close(subs.fd)
         log("not starting: %s" % e)
         return 2
     try:

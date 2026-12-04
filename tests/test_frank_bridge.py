@@ -4,19 +4,27 @@ cancel; late, repeated and refused answers; the callback checks; verification; s
 refresh, rotation, expiry, 410 and restarts; the start checks; and that neither the words nor
 the answer is kept or logged, nor the callback URL or the secret logged."""
 import asyncio
+import base64
+import datetime
+import gc
+import hashlib
 import importlib.machinery
 import importlib.util
 import ipaddress
 import json
+import math
 import os
+import secrets
 import socket
+import ssl
 import stat
+import struct
 import time
 import uuid
 
 import pytest
 
-from frank_standin import BRIDGE, PUBLIC_ADDRESS, Hub, StandInDot, exchange, new_secret, request
+from frank_standin import BRIDGE, CALLBACK_HOST, PUBLIC_ADDRESS, Hub, StandInDot, exchange, new_secret, request
 
 
 def load_bridge():
@@ -310,6 +318,19 @@ def test_subscribing_is_refused_unless_the_callback_checks_out(tmp_path, case):
     with_dot(tmp_path, body, subscribe=False, addresses=addresses)
 
 
+def test_a_callback_that_does_not_answer_the_challenge_is_a_timeout(tmp_path):
+    async def body(dot):
+        dot.challenge = "hang"
+        started = time.monotonic()
+        res = await dot.subscribe()
+        assert res["error"] == {"code": -32015, "message": "callback verification failed", "data": {"reason": "timeout"}}
+        assert 4.5 < time.monotonic() - started < 7 and dot.verifications == 1
+        assert "failed verification (timeout)" in dot.log and (await status(dot))["subscribed"] is False
+        assert not (tmp_path / "bridge-state" / "subscriptions.json").exists()
+        dot.check()
+    with_dot(tmp_path, body, subscribe=False)
+
+
 def test_a_bad_signature_seen_by_the_stand_in_fails_the_test(tmp_path):
     async def body(dot):
         dot.keys = [new_secret()]                       # the stand-in now expects another key
@@ -322,8 +343,9 @@ def test_a_bad_signature_seen_by_the_stand_in_fails_the_test(tmp_path):
 
 # ---- the subscription's life ----------------------------------------------------------------
 def test_refresh_keeps_the_id_and_extends_the_expiry_and_ttl_rules(tmp_path):
-    def until(res):
-        return time.mktime(time.strptime(res["result"]["refreshBefore"], "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
+    def until(res):                                      # UTC whatever TZ says, summer time included
+        return datetime.datetime.strptime(res["result"]["refreshBefore"], "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
 
     async def body(dot):
         first = await dot.subscribe(ttl_ms=60_000)
@@ -419,18 +441,123 @@ def test_410_drops_the_subscription(tmp_path):
 
 # ---- starting -------------------------------------------------------------------------------
 @pytest.mark.parametrize("which", ["state", "socket"])
-def test_an_unsafe_directory_stops_the_start(tmp_path, which):
+@pytest.mark.parametrize("how", ["mode 750", "a link to a safe directory"])
+def test_an_unsafe_directory_stops_the_start(tmp_path, which, how):
     async def main():
         dot = StandInDot(tmp_path)
         d = dot.state if which == "state" else dot.socket.parent
-        d.mkdir(mode=0o700)
-        os.chmod(d, 0o750)
+        if how == "mode 750":
+            d.mkdir(mode=0o700)
+            os.chmod(d, 0o750)
+        else:
+            (tmp_path / "elsewhere").mkdir(mode=0o700)
+            d.parent.mkdir(mode=0o700, exist_ok=True)
+            d.symlink_to(tmp_path / "elsewhere")
         try:
             assert not await dot.start()
             assert dot.returncode == 2 and "not starting" in dot.log and "mode 700" in dot.log
+            assert "Traceback" not in dot.log
         finally:
             await dot.close()
     asyncio.run(main())
+
+
+def saved_record(B, url, **change):
+    now = time.time()
+    rec = {"id": B.subscription_id(B.EVENT, None, url), "url": url, "secret": new_secret(), "previous": None,
+           "previous_until": 0, "started": now, "expires": now + 3600, "verified": now}
+    rec.update(change)
+    return rec
+
+
+MARK = "zz-planted-marker"
+URL = "https://%s/mcp-events/%s" % (CALLBACK_HOST, MARK)
+
+
+def hostile(B, case):
+    """The bytes of a subscriptions.json for each case."""
+    good = saved_record(B, URL)
+    more = [saved_record(B, URL + str(i)) for i in range(5)]
+    records = {
+        "valid": [good],
+        "previous not a secret": [dict(good, previous="not-a-secret-" + MARK, previous_until=time.time() + 300)],
+        "expires 1e20": [dict(good, expires=1e20)],
+        "expires infinite": [dict(good, expires=math.inf)],
+        "expires NaN": [dict(good, expires=math.nan)],
+        "expires true": [dict(good, expires=True)],
+        "started negative": [dict(good, started=-1)],
+        "verified a string": [dict(good, verified="0")],
+        "id with a header in it": [dict(good, id="sub_1\r\nX-Evil: " + MARK)],
+        "id not ASCII": [dict(good, id="sub_" + "\u00e9" * 64)],
+        "id of another callback": [dict(good, id=B.subscription_id(B.EVENT, None, URL + "x"))],
+        "url not allowed": [dict(good, url="https://example.com/" + MARK)],
+        "secret too short": [dict(good, secret="whsec_" + base64.b64encode(b"k" * 8).decode())],
+        "a field missing": [{k: v for k, v in good.items() if k != "verified"}],
+        "a field more": [dict(good, note=MARK)],
+        "five subscriptions": more,
+        "the same one twice": [good, good],
+    }
+    if case in records:
+        return json.dumps({"subscriptions": records[case]}).encode()
+    return {"not JSON": b'{"subscriptions": [' + MARK.encode(), "a list": b"[]",
+            "no list": json.dumps({"subscriptions": {"a": good}}).encode(),
+            "a key more": json.dumps({"subscriptions": [good], MARK: 1}).encode(),
+            "nested deep": b"[" * 60000, "over 64 KiB": json.dumps({"subscriptions": [good]}).encode() + b" " * 70000,
+            "not UTF-8": b'{"subscriptions": ["\xff\xfe"]}'}[case]
+
+
+HOSTILE = ["previous not a secret", "expires 1e20", "expires infinite", "expires NaN", "expires true",
+           "started negative", "verified a string", "id with a header in it", "id not ASCII",
+           "id of another callback", "url not allowed", "secret too short", "a field missing", "a field more",
+           "five subscriptions", "the same one twice", "not JSON", "a list", "no list", "a key more",
+           "nested deep", "over 64 KiB", "not UTF-8"]
+
+
+@pytest.mark.parametrize("case", ["valid"] + HOSTILE)
+def test_whatever_the_state_file_holds_the_start_is_clean(tmp_path, case):
+    """A corrupt or planted subscriptions.json ends in a clean refusal (exit 2) naming nothing
+    from the file, never a traceback; a valid one starts."""
+    B = load_bridge()
+
+    async def main():
+        dot = StandInDot(tmp_path)
+        dot.state.mkdir(mode=0o700)
+        f = dot.state / "subscriptions.json"
+        f.write_bytes(hostile(B, case))
+        os.chmod(f, 0o600)
+        try:
+            started = await dot.start()
+            if case == "valid":
+                assert started and "1 active subscription, until" in dot.log
+                assert (await status(dot))["subscribed"] is True
+                log = await dot.stop()
+            else:
+                assert not started and dot.returncode == 2
+                log = dot.log
+                assert log == "rsp-frank-bridge: not starting: the subscription state in FRANK_BRIDGE_STATE cannot be read\n"
+            assert "Traceback" not in log and MARK not in log and "X-Evil" not in log
+        finally:
+            await dot.close()
+    asyncio.run(main())
+
+
+def test_a_refused_state_file_releases_its_lock(tmp_path):
+    B = load_bridge()
+    d = tmp_path / "state"
+    d.mkdir(mode=0o700)
+    (d / "subscriptions.json").write_bytes(hostile(B, "expires 1e20"))
+    for _ in range(2):                                   # not "in use": the first refusal let go
+        with pytest.raises(B.Refused, match="cannot be read"):
+            B.Subscriptions(str(d))
+    (d / "subscriptions.json").write_bytes(hostile(B, "valid"))
+    subs = B.Subscriptions(str(d))
+    assert len(subs.active()) == 1 and B.saved_time(time.time()) and not B.saved_time(True)
+    os.close(subs.fd)
+    (tmp_path / "real.json").write_bytes(hostile(B, "valid"))
+    (d / "subscriptions.json").unlink()
+    (d / "subscriptions.json").symlink_to(tmp_path / "real.json")
+    with pytest.raises(B.Refused, match="cannot be read"):          # a planted link is not followed
+        B.Subscriptions(str(d))
 
 
 def test_a_second_instance_is_refused(tmp_path):
@@ -511,3 +638,259 @@ def test_a_silent_hub_blocks_nothing(tmp_path):
         assert await silent.read(10) is None             # dropped after HUB_READ_S
         silent.close()
     with_dot(tmp_path, body)
+
+
+def test_a_hub_that_resets_the_connection_cancels_quietly(tmp_path):
+    """A hub that goes away with unread lines resets the socket: the request is cancelled and
+    nothing but the cancel reaches the log."""
+    async def body(dot):
+        dot.reply = lambda mode, text: None
+        raw = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        raw.connect(str(dot.socket))
+        raw.sendall(json.dumps(request(WORDS)).encode() + b"\n")
+        assert await dot.wait_log("accepted in", 5)
+        await asyncio.sleep(0.2)                         # "accepted" now waits, unread, in the kernel
+        raw.close()                                      # unread data: the bridge sees a reset
+        assert await dot.wait_log("cancelled by the hub after", 5)
+        assert (await status(dot))["in_flight"] == 0
+        log = await dot.stop()
+        assert "never retrieved" not in log and "Traceback" not in log and "Error" not in log
+    with_dot(tmp_path, body)
+
+
+# ---- pieces of the bridge, in-process ---------------------------------------------------------
+def test_a_reset_is_a_close_and_leaves_no_task_exception():
+    """In a separate process the warning only shows when the cycle collector runs, so the
+    process test above cannot catch it; here the collector is run."""
+    B = load_bridge()
+
+    async def main():
+        seen = []
+        asyncio.get_running_loop().set_exception_handler(lambda loop, context: seen.append(context.get("message")))
+        for exc in (ConnectionResetError(104, "reset"), BrokenPipeError(32, "pipe"), OSError(5, "io")):
+            reader = asyncio.StreamReader()
+            reader.set_exception(exc)
+            closed = asyncio.ensure_future(B.until_closed(reader))
+            done, _ = await asyncio.wait({closed}, timeout=1)    # as request() waits on it, never asking why
+            assert closed in done
+            del closed, done, reader
+            gc.collect()
+            await asyncio.sleep(0)
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"anything more is ignored")
+        reader.feed_eof()
+        await B.until_closed(reader)
+        return seen
+    assert asyncio.run(main()) == []
+
+
+def test_a_line_over_the_limit_is_refused_wherever_the_newline_falls(tmp_path):
+    """read_mcp() checks a line's length when it completes, not only while it waits."""
+    B = load_bridge()
+
+    def ping(n, rid):                                    # a valid ping exactly n bytes long
+        msg = {"jsonrpc": "2.0", "id": rid, "method": "ping", "params": {"pad": ""}}
+        msg["params"]["pad"] = "x" * (n - len(json.dumps(msg, separators=(",", ":"))))
+        line = json.dumps(msg, separators=(",", ":")).encode()
+        assert len(line) == n
+        return line
+
+    async def main():
+        subs = B.Subscriptions(str(tmp_path / "state"))
+        bridge = B.Bridge(subs, 3600)
+        dispatched, written = [], []
+
+        async def dispatch(line):
+            dispatched.append(json.loads(line)["id"])
+
+        async def write(msg):
+            written.append(msg)
+        bridge.dispatch, bridge.write = dispatch, write
+        reader = asyncio.StreamReader(limit=B.MAX_MCP_LINE)
+        stream = ping(B.MAX_MCP_LINE, 1) + b"\n" + ping(B.MAX_MCP_LINE + 1000, 2) + b"\n" + ping(B.MAX_MCP_LINE + 1, 3) + b"\n"
+        stream += ping(B.MAX_MCP_LINE + 200_000, 4) + b"\n" + ping(100, 5) + b"\n"
+        for i in range(0, len(stream), 65536):           # the bridge reads 64 KiB at a time
+            reader.feed_data(stream[i:i + 65536])
+        reader.feed_eof()
+        await bridge.read_mcp(reader)
+        await asyncio.gather(*list(bridge.tasks))
+        os.close(subs.fd)
+        return dispatched, written
+
+    dispatched, written = asyncio.run(main())
+    assert dispatched == [1, 5]
+    assert written == [{"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "message too large"}}] * 3
+
+
+def test_a_chunk_size_that_is_not_hex_digits_is_a_bad_response():
+    B = load_bridge()
+
+    async def read(raw):
+        reader = asyncio.StreamReader()
+        reader.feed_data(raw)
+        reader.feed_eof()
+        return await B.read_body(reader, {"transfer-encoding": "chunked"}, 4096)
+
+    assert asyncio.run(read(b"5\r\nhello\r\n3;x=y\r\nabc\r\n0\r\n\r\n")) == b"helloabc"
+    for raw in (b"-1\r\n", b"+5\r\nhello\r\n", b"0x5\r\n", b"\r\n", b"5 5\r\n", b"123456789\r\n", b"5"):
+        with pytest.raises(B.CallbackError, match="bad_response"):
+            asyncio.run(read(raw))
+
+
+def test_peer_uid_reads_an_unsigned_uid():
+    B = load_bridge()
+
+    class Sock:
+        def getsockopt(self, level, name, size):
+            assert (level, name, size) == (socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            return struct.pack("iII", 4321, 2**31 + 5, 2**32 - 2)
+    assert B.peer_uid(Sock()) == 2**31 + 5
+
+
+# ---- the real dial(), TLS included ------------------------------------------------------------
+def der(tag, *parts):
+    body = b"".join(parts)
+    n = len(body)
+    size = bytes([n]) if n < 0x80 else bytes([0x80 | ((n.bit_length() + 7) // 8)]) + n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([tag]) + size + body
+
+
+def der_int(v):
+    return der(0x02, v.to_bytes(v.bit_length() // 8 + 1, "big"))
+
+
+def der_oid(dotted):
+    nums = [int(x) for x in dotted.split(".")]
+    out = b""
+    for n in [40 * nums[0] + nums[1]] + nums[2:]:
+        part = [n & 0x7F]
+        while n > 0x7F:
+            n >>= 7
+            part.append(0x80 | (n & 0x7F))
+        out += bytes(reversed(part))
+    return der(0x06, out)
+
+
+def seq(*parts):
+    return der(0x30, *parts)
+
+
+def probable_prime(n, rounds=24):
+    d, r = n - 1, 0
+    while d % 2 == 0:
+        d, r = d // 2, r + 1
+    for _ in range(rounds):
+        x = pow(secrets.randbelow(n - 3) + 2, d, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(r - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+SMALL_PRIMES = [p for p in range(3, 2000, 2) if all(p % q for q in range(3, int(p ** 0.5) + 1, 2))]
+
+
+def rsa_key(bits=2048):
+    """A throwaway RSA key, made here: (n, e, d, p, q). Only for a test certificate."""
+    def prime():
+        while True:
+            c = secrets.randbits(bits // 2) | (3 << (bits // 2 - 2)) | 1
+            if all(c % p for p in SMALL_PRIMES) and probable_prime(c):
+                return c
+    e = 65537
+    while True:
+        p, q = prime(), prime()
+        if p != q and math.gcd(e, (p - 1) * (q - 1)) == 1:
+            return p * q, e, pow(e, -1, (p - 1) * (q - 1)), p, q
+
+
+def pem(label, data):
+    lines = base64.encodebytes(data).decode().replace("\n", "")
+    body = "\n".join(lines[i:i + 64] for i in range(0, len(lines), 64))
+    return "-----BEGIN %s-----\n%s\n-----END %s-----\n" % (label, body, label)
+
+
+def certificate(subject, issuer, key, signer, ca, names=()):
+    """An X.509 v3 certificate for key, signed by signer, strict enough for OpenSSL's
+    X509_STRICT (which Python's default context sets)."""
+    n, e = key[:2]
+    public = seq(der_int(n), der_int(e))
+    rsa, sha256_rsa = seq(der_oid("1.2.840.113549.1.1.1"), b"\x05\x00"), seq(der_oid("1.2.840.113549.1.1.11"), b"\x05\x00")
+    ski = hashlib.sha1(public).digest()
+    aki = hashlib.sha1(seq(der_int(signer[0]), der_int(signer[1]))).digest()
+
+    def name(cn):
+        return seq(der(0x31, seq(der_oid("2.5.4.3"), der(0x0C, cn.encode()))))
+
+    def ext(oid, value, critical=False):
+        return seq(der_oid(oid), *([b"\x01\x01\xff"] if critical else []), der(0x04, value))
+
+    def utc(t):
+        return der(0x17, time.strftime("%y%m%d%H%M%SZ", time.gmtime(t)).encode())
+    exts = [ext("2.5.29.19", seq(b"\x01\x01\xff") if ca else seq(), critical=True),
+            ext("2.5.29.15", der(0x03, b"\x01\x06") if ca else der(0x03, b"\x05\xa0"), critical=True),
+            ext("2.5.29.14", der(0x04, ski)), ext("2.5.29.35", seq(der(0x80, aki)))]
+    if names:
+        exts += [ext("2.5.29.17", seq(*(der(0x82, h.encode()) for h in names))),
+                 ext("2.5.29.37", seq(der_oid("1.3.6.1.5.5.7.3.1")))]
+    now = time.time()
+    tbs = seq(der(0xA0, der_int(2)), der_int(secrets.randbits(63) | 1), sha256_rsa, name(issuer),
+              seq(utc(now - 3600), utc(now + 86400)), name(subject), seq(rsa, der(0x03, b"\x00" + public)),
+              der(0xA3, seq(*exts)))
+    k = (signer[0].bit_length() + 7) // 8
+    info = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(tbs).digest()
+    em = b"\x00\x01" + b"\xff" * (k - len(info) - 3) + b"\x00" + info
+    sig = pow(int.from_bytes(em, "big"), signer[2], signer[0]).to_bytes(k, "big")
+    return pem("CERTIFICATE", seq(tbs, sha256_rsa, der(0x03, b"\x00" + sig)))
+
+
+def private_key(key):
+    n, e, d, p, q = key
+    return pem("RSA " + "PRIVATE KEY", seq(*(der_int(v) for v in (0, n, e, d, p, q, d % (p - 1), d % (q - 1), pow(q, -1, p)))))
+
+
+def test_the_real_dial_verifies_the_certificate_and_the_host_name(tmp_path):
+    """The other tests replace dial(); here the real one, with the bridge's own TLS context,
+    meets a local TLS server whose certificate is made in the test (nothing committed)."""
+    ca_key, leaf_key = rsa_key(), rsa_key()
+    ca = certificate("rsp-frank-bridge test authority", "rsp-frank-bridge test authority", ca_key, ca_key, True)
+    leaf = certificate(CALLBACK_HOST, "rsp-frank-bridge test authority", leaf_key, ca_key, False, names=[CALLBACK_HOST])
+    chain, keyfile = tmp_path / "chain.pem", tmp_path / "server.key"
+    chain.write_text(leaf)
+    keyfile.touch(mode=0o600)
+    keyfile.write_text(private_key(leaf_key))
+    server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_tls.load_cert_chain(chain, keyfile)
+
+    B = load_bridge()
+    assert B.TLS.verify_mode == ssl.CERT_REQUIRED and B.TLS.check_hostname
+    B.TLS.load_verify_locations(cadata=ca)               # the test authority, in this copy only
+    system_only = load_bridge()                          # the bridge as shipped: the system's authorities
+
+    async def main():
+        asyncio.get_running_loop().set_exception_handler(lambda loop, context: None)   # refused handshakes
+
+        async def serve(reader, writer):
+            writer.write(b"hello\n")
+            await writer.drain()
+            writer.close()
+        server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=server_tls)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            reader, writer = await B.dial(ipaddress.ip_address("127.0.0.1"), port, CALLBACK_HOST)
+            assert await reader.readline() == b"hello\n"
+            writer.close()
+            with pytest.raises(ssl.SSLCertVerificationError, match="match"):
+                await B.dial(ipaddress.ip_address("127.0.0.1"), port, "other." + CALLBACK_HOST)
+            with pytest.raises(ssl.SSLCertVerificationError, match="unable to get local issuer"):
+                await system_only.dial(ipaddress.ip_address("127.0.0.1"), port, CALLBACK_HOST)
+            assert issubclass(ssl.SSLCertVerificationError, OSError)   # post() then tries the next address
+        finally:
+            server.close()
+            await server.wait_closed()
+    asyncio.run(main())

@@ -111,9 +111,15 @@ Environment variables; `rsp-frank-bridge.env` is an example.
 | `FRANK_BRIDGE_SOCKET` | `$XDG_RUNTIME_DIR/rsp-frank-bridge/hub.sock` | the hub's socket; its directory is separate from the state |
 | `FRANK_BRIDGE_TTL_H` | `24` | subscription lifetime when ChatGPT asks for none or for more |
 
-The bridge refuses to start (exit 2, one log line) when either directory is open to group or
-others, is not the user's own, or is locked by another bridge, or when the saved state cannot be
-read.
+The bridge refuses to start (exit 2, one log line) in these cases:
+
+- either directory is open to group or others, is not the user's own, is a link, or is locked
+  by another bridge;
+- the saved state fails a check: every field of every subscription is checked (id, callback,
+  secrets, times), as are the count and the file's size; a link in place of the file is not
+  followed.
+
+The log line names nothing from the file.
 
 ## The log
 
@@ -195,3 +201,5 @@ There, `StandInDot` plays ChatGPT and Frank:
 
 `Hub` is the hub's end of the socket. The tests replace only `resolve()` and `dial()` inside the
 loaded module, so every callback check stays on. There is no setting or flag that loosens them.
+One test runs the real `dial()`, with the bridge's own TLS context, against a local TLS server.
+Its certificate is made in the test, so no key or certificate is committed.
