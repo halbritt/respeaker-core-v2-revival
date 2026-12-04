@@ -631,3 +631,30 @@ def test_rsp_stt_tap_drops_a_client_that_falls_behind(rsp_stt_loader):
 
 def test_rsp_stt_tap_is_off_by_default(rsp_stt_loader):
     assert rsp_stt_loader().TAP is None
+
+
+def test_later_replies_are_timed_from_the_sentence_they_answer(monkeypatch, tmp_path):
+    """rsp-stt reports where speech ended 1.5 s late, often after the reply began: the wait
+    is logged then, never measured from an earlier sentence."""
+    A = load(monkeypatch, tmp_path)
+    lines = []
+    monkeypatch.setattr(A, "log", lines.append)
+    clock = [1000.0]
+    monkeypatch.setattr(A.time, "time", lambda: clock[0])
+    s = A.Session("hi", heard_at=999.0)
+    s.sent_at = 999.5
+    s.first_sound()                                   # reply 1, at 1000.0
+    s.turn = 1
+    clock[0] = 1010.0
+    s.gemini_end = 1009.2
+    s.first_sound()                                   # reply 2: the person's end is not known yet
+    assert lines[-1] == "reply 2: first sound 0.80 s after Gemini heard the end"
+    s.on_event("speech_end", {"end_at": 1008.5})       # arrives late
+    assert lines[-1] == "reply 2: first sound 1.50 s after the person stopped"
+    s.on_event("speech_end", {"end_at": 1008.6})       # once only
+    assert len(lines) == 3
+    s.turn = 2
+    s.on_event("speech_end", {"end_at": 1019.0})       # known in time for reply 3
+    clock[0] = 1020.0
+    s.first_sound()
+    assert lines[-1].startswith("reply 3: first sound 1.00 s after the person stopped")

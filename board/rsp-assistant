@@ -530,6 +530,9 @@ class Session:
         self.person_end = heard_at   # clock time the person last stopped talking (rsp-stt)
         self.gemini_end = None       # clock time Gemini heard them stop
         self.timed = -1              # the last turn whose first sound was timed
+        self.sound_at = 0.0          # clock time of the last reply's first sound
+        self.prev_sound_at = 0.0     # ...and of the one before: the person spoke between them
+        self.untimed = False         # the last reply waits for rsp-stt's (late) speech_end
 
     def touch(self):
         self.active = time.monotonic()
@@ -592,8 +595,14 @@ class Session:
     def on_event(self, kind, d):
         """rsp-stt's speech_start / speech_end, while this session runs."""
         if kind == "speech_end":
-            if d.get("end_at"):
-                self.person_end = d["end_at"]
+            end = d.get("end_at")
+            if end:
+                self.person_end = end
+                # rsp-stt reports the end 1.5 s late, often after the reply has begun
+                if self.untimed and self.prev_sound_at < end < self.sound_at:
+                    self.untimed = False
+                    log("reply %d: first sound %.2f s after the person stopped" % (
+                        self.timed + 1, self.sound_at - end))
             if self.barge:
                 self.barge_end = time.monotonic()
             return
@@ -679,14 +688,17 @@ class Session:
             return
         self.timed = self.turn
         now = time.time()
+        self.prev_sound_at, self.sound_at = self.sound_at, now
         if self.turn == 0:
             parts = ["%.2f s after the text was sent" % (now - self.sent_at)]
             if self.heard_at:
                 parts.insert(0, "%.2f s after the person stopped" % (now - self.heard_at))
         else:
             parts = []
-            if self.person_end:
+            fresh = self.person_end and self.person_end > self.prev_sound_at
+            if fresh:
                 parts.append("%.2f s after the person stopped" % (now - self.person_end))
+            self.untimed = not fresh
             if self.gemini_end:
                 parts.append("%.2f s after Gemini heard the end" % (now - self.gemini_end))
         log("reply %d: first sound %s" % (self.turn + 1, ", ".join(parts) or "(no reference)"))
