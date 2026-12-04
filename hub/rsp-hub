@@ -485,10 +485,14 @@ BRIDGE_CHECK = 60.0                 # how often to ask the bridge for its status
 BRIDGE_STATUS_WAIT = 5.0            # how long one status question may take
 BRIDGE_ENDS = {"expired": "expired at the bridge", "lost connection": "lost connection after accepted",
                "protocol error": "protocol error after accepted", "the board had gone": "the board had gone"}
+# How long the bridge may take to send its first line (accepted or refused) after the request:
+# one callback POST with a 5 s timeout and one retry fits. A silent bridge is a failure before
+# accepted. When less of the deadline is left, the deadline applies instead.
+BRIDGE_FIRST_LINE = 15.0
 
 class BridgeError(Exception):
-    """`why` is fixed words for the log: not reachable, closed, protocol error, refused <reason>,
-    lost connection."""
+    """`why` is fixed words for the log: not reachable, closed, silent, protocol error,
+    refused <reason>, lost connection."""
     def __init__(self, why):
         super().__init__(why)
         self.why = why
@@ -562,7 +566,12 @@ class FrankBridge:
         reader, writer = await self.connect()
         try:
             await self.send(writer, {"type": "request", "id": rid, "mode": mode, "text": text, "ttl_s": ttl_s})
-            first = await self.receive(reader, rid)
+            try:
+                first = await asyncio.wait_for(self.receive(reader, rid), BRIDGE_FIRST_LINE)
+            except asyncio.TimeoutError:
+                # Closing cancels it at the bridge; if its callback did reach the Dot, the Dot may
+                # also get the Cairn request: the bridge refuses the late answer, Cairn's is spoken.
+                raise BridgeDown("silent") from None
             if first["type"] == "refused":
                 reason = first.get("reason")
                 raise BridgeDown("refused " + reason if reason in BRIDGE_REASONS else "protocol error")

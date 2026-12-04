@@ -1156,9 +1156,13 @@ class FakeBridge:
             for step in self.script:
                 if step == "close":
                     return
-                if isinstance(step, (int, float)):
-                    await asyncio.sleep(step)
-                    continue
+                if isinstance(step, (int, float)):                  # a pause, unless the hub closes
+                    try:
+                        await asyncio.wait_for(reader.read(), step)
+                    except asyncio.TimeoutError:
+                        continue
+                    self.closed.append(m["id"])
+                    return
                 writer.write(step if isinstance(step, bytes) else json.dumps(
                     {k: m["id"] if v is ID else v for k, v in step.items()}).encode() + b"\n")
                 await writer.drain()
@@ -1447,8 +1451,9 @@ def test_one_deadline_covers_the_bridge_and_the_fallback(monkeypatch, tmp_path, 
 
 
 def test_a_silent_bridge_cannot_hold_the_request_past_the_deadline(monkeypatch, tmp_path, capsys, bridge_path):
-    """Connected, but never a first line: the deadline still holds, the connection is closed,
-    and with no time left there is nothing to fall back to. The loop keeps running meanwhile."""
+    """Connected, but never a first line, and the deadline is shorter than BRIDGE_FIRST_LINE:
+    the deadline applies, the connection is closed, and with no time left there is nothing to
+    fall back to. The loop keeps running meanwhile."""
     dot = FrankDot(CAIRN_ANSWER)
     H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, dot=dot, HUB_FRANK_TTL_S="0.5")
     ticks = []
@@ -1463,7 +1468,7 @@ def test_a_silent_bridge_cannot_hold_the_request_past_the_deadline(monkeypatch, 
         tick = asyncio.create_task(ticker())
         sent = await bridge_ask(hub)
         tick.cancel()
-        assert await until(lambda: fb.requests)
+        assert await until(lambda: fb.closed)
         await fb.stop()
         return fb, sent
 
@@ -1472,6 +1477,59 @@ def test_a_silent_bridge_cannot_hold_the_request_past_the_deadline(monkeypatch, 
     assert dot.prompts == [] and len(ticks) >= 5
     assert frank_lines(capsys.readouterr().err)[-1] == (
         "Frank r1 ask: did not answer within 0 s, not accepted in time (bridge %s)" % fb.requests[0]["id"][:8])
+
+
+@pytest.mark.parametrize("fallback", ["1", "0"])
+def test_a_bridge_silent_past_the_first_line_limit_counts_as_down(monkeypatch, tmp_path, capsys, bridge_path, fallback):
+    """No first line within BRIDGE_FIRST_LINE of the request line: the hub closes the connection
+    and treats it like the other failures before accepted."""
+    dot = FrankDot(CAIRN_ANSWER)
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, dot=dot, HUB_FRANK_TTL_S="10", HUB_FRANK_FALLBACK=fallback)
+    assert H.BRIDGE_FIRST_LINE == 15.0                             # a constant, not a setting
+    monkeypatch.setattr(H, "BRIDGE_FIRST_LINE", 0.3)
+
+    async def main():
+        fb = await FakeBridge(bridge_path, [30]).start()
+        started = time.monotonic()
+        sent = await bridge_ask(hub)
+        took = time.monotonic() - started
+        assert await until(lambda: fb.closed)
+        await fb.stop()
+        return fb, sent, took
+
+    fb, sent, took = asyncio.run(main())
+    assert fb.closed == [fb.requests[0]["id"]]                     # closed, so the bridge forgets it
+    err = capsys.readouterr().err
+    lines = frank_lines(err)
+    if fallback == "1":
+        assert sent == [{"type": "frank_reply", "id": "r1", "text": CAIRN_ANSWER["text"]}]
+        assert len(dot.prompts) == 1 and 0.3 <= took < 1.5
+        assert re.fullmatch(r"Frank r1 ask: bridge silent; asking through Cairn instead, which keeps the words \(9\.\d s left\)", lines[1])
+        assert re.fullmatch(r"Frank r1 ask: answered in 0\.\d s \(cairn after bridge silent\); reply kind answer, accepted", lines[-1])
+    else:
+        assert sent == [{"type": "frank_reply", "id": "r1", "error": "Frank could not be reached."}]
+        assert dot.prompts == [] and "Cairn" not in err
+        assert lines[-1] == "Frank r1 ask: request failed (BridgeDown), not taken (bridge silent, no fallback)"
+    assert_private(err)
+
+
+def test_a_first_line_just_inside_the_limit_keeps_the_bridge(monkeypatch, tmp_path, capsys, bridge_path):
+    """The limit is on the first line only: accepted at 0.35 s of 0.5 s, the answer later."""
+    dot = FrankDot(CAIRN_ANSWER)
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, dot=dot, HUB_FRANK_TTL_S="10")
+    monkeypatch.setattr(H, "BRIDGE_FIRST_LINE", 0.5)
+
+    async def main():
+        fb = await FakeBridge(bridge_path, [0.35, ACCEPTED, 0.4, {"type": "answer", "id": ID, "text": BRIDGE_ANSWER}]).start()
+        sent = await bridge_ask(hub)
+        assert await until(lambda: fb.closed)
+        await fb.stop()
+        return fb, sent
+
+    fb, sent = asyncio.run(main())
+    assert sent == [{"type": "frank_reply", "id": "r1", "text": BRIDGE_ANSWER}] and dot.prompts == []
+    assert re.fullmatch(r"Frank r1 ask: answered in 0\.\d s \(bridge %s, accepted \+0\.[34] s\); reply kind answer, accepted" % fb.requests[0]["id"][:8],
+                        frank_lines(capsys.readouterr().err)[-1])
 
 
 class GoneClient(FakeClient):

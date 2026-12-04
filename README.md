@@ -309,9 +309,10 @@ spoken.
 
   With `HUB_FRANK_BRIDGE` empty (the default) every request goes through Cairn. With it set,
   a request goes to the bridge first. When the bridge cannot take it (no socket, a protocol
-  error, or a refusal before it accepted), the hub asks through Cairn with the time that is
-  left, if the Dot is configured and `HUB_FRANK_FALLBACK=1` (the default). Each fallback is
-  logged, because it puts the words into Cairn. `HUB_FRANK_FALLBACK=0` never falls back.
+  error, no first line within 15 s, or a refusal before it accepted), the hub asks through
+  Cairn with the time that is left, if the Dot is configured and `HUB_FRANK_FALLBACK=1` (the
+  default). Each fallback is logged, because it puts the words into Cairn.
+  `HUB_FRANK_FALLBACK=0` never falls back.
   Once the bridge has accepted, there is no second attempt.
 
   The hub logs each request under the first 8 characters of the board's request id
