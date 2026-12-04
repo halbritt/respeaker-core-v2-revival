@@ -8,6 +8,7 @@ import importlib.util
 import json
 import re
 import socket
+import statistics
 import subprocess
 import sys
 import time
@@ -188,7 +189,10 @@ def test_a_trial_that_times_out_and_a_late_reply_for_it_is_ignored(monkeypatch, 
     assert third[4] == "answer: Answer canary 3."
     assert "Stale answer" not in out
     (summary,) = [SUMMARY.match(l).groups() for l in out.splitlines() if SUMMARY.match(l)]
-    assert summary[:2] == ("3", "2")
+    answered = [float(second[3]), float(third[3])]          # the timed-out trial is left out
+    assert summary == ("3", "2", "%.2f" % round(statistics.median(answered), 2),
+                       "%.2f" % min(answered), "%.2f" % max(answered))
+    assert float(summary[4]) < float(first[3])
 
 
 @pytest.mark.parametrize("where", ["prefetch", "reply"])
@@ -228,6 +232,38 @@ def test_a_wrong_token_or_no_hub_exits_2(monkeypatch, tmp_path):
     code, out, err, _ = asyncio.run(run_tool("--hub", "ws://127.0.0.1:%d" % port, "--token-file", str(t.token_file)))
     assert code == 2 and "cannot connect" in err
     t.assert_private(out + err)
+
+
+@pytest.mark.parametrize("option", [("--wait", "nan"), ("--gap", "nan"), ("--wait", "inf"), ("--gap", "inf"),
+                                    ("--wait", "0"), ("--gap", "-1"), ("-n", "0")])
+def test_numbers_out_of_range_are_refused_before_anything_else(tmp_path, option):
+    # Refused by the usage check; otherwise the missing token file would be the error.
+    code, out, err, _ = asyncio.run(run_tool("--hub", "ws://127.0.0.1:9", "--token-file", str(tmp_path / "none"), *option))
+    assert code == 2 and "usage:" in err and "cannot" not in err and out == ""
+
+
+def test_a_hub_that_closes_at_once_gets_a_clear_message(tmp_path):
+    websockets = pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+    T = load_tool()
+    token_file = tmp_path / "token"
+    token_file.write_text("test-" + uuid.uuid4().hex)
+
+    async def shut(ws):
+        await ws.close(1011, "going away")
+
+    async def main():
+        async with serve(shut, "127.0.0.1", 0) as server:
+            url = "ws://127.0.0.1:%d" % server.sockets[0].getsockname()[1]
+            async with websockets.connect(url) as ws:
+                await ws.wait_closed()                    # closed before the hello is sent
+                with pytest.raises(T.Failed, match="closed the connection before it answered the hello"):
+                    await T.greet(ws, token_file.read_text())
+            return await run_tool("--hub", url, "--token-file", str(token_file))
+
+    code, out, err, _ = asyncio.run(main())
+    assert code == 2 and "closed the connection before it answered the hello (code 1011, going away)" in err
+    assert token_file.read_text() not in out + err
 
 
 def test_a_hub_that_closes_mid_trial_ends_the_run(monkeypatch, tmp_path):

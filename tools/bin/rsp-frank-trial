@@ -20,7 +20,7 @@ in them.
 Exit status: 0 every trial was answered, 1 some trial was not, 2 the hub could not be reached,
 refused the token or closed the connection, 3 the hub says Frank is not connected.
 """
-import argparse, asyncio, json, os, statistics, sys, time, uuid
+import argparse, asyncio, json, math, os, statistics, sys, time, uuid
 
 # General questions any assistant can answer: no person, place, name or date in them.
 QUESTIONS = [
@@ -65,21 +65,23 @@ def closed_reason(e):
 async def greet(ws, token):
     """Send hello; return the frank flag of the hub's first prefetch. Its text is not kept."""
     import websockets
-    await ws.send(json.dumps({"type": "hello", "token": token, "client": "rsp-frank-trial"}))
     deadline = time.monotonic() + HELLO_WAIT
-    while True:
-        try:
-            raw = await asyncio.wait_for(ws.recv(), max(0.0, deadline - time.monotonic()))
-        except asyncio.TimeoutError:
-            raise Failed("the hub did not answer the hello within %.0f s" % HELLO_WAIT) from None
-        except websockets.ConnectionClosed as e:
-            rcvd = getattr(e, "rcvd", None)
-            if rcvd is not None and rcvd.code == 1008:
-                raise Failed("the hub refused the token (%s)" % closed_reason(e)) from None
-            raise Failed("the hub closed the connection after the hello (%s)" % closed_reason(e)) from None
-        m = parse(raw)
-        if m.get("type") == "prefetch":
-            return m.get("frank") is True
+    try:
+        await ws.send(json.dumps({"type": "hello", "token": token, "client": "rsp-frank-trial"}))
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise asyncio.TimeoutError
+            m = parse(await asyncio.wait_for(ws.recv(), left))
+            if m.get("type") == "prefetch":
+                return m.get("frank") is True
+    except asyncio.TimeoutError:
+        raise Failed("the hub did not answer the hello within %.0f s" % HELLO_WAIT) from None
+    except websockets.ConnectionClosed as e:
+        rcvd = getattr(e, "rcvd", None)
+        if rcvd is not None and rcvd.code == 1008:
+            raise Failed("the hub refused the token (%s)" % closed_reason(e)) from None
+        raise Failed("the hub closed the connection before it answered the hello (%s)" % closed_reason(e)) from None
 
 
 def parse(raw):
@@ -190,8 +192,8 @@ def main(argv=None):
     p.add_argument("--show-answers", action="store_true", help="print Frank's answers")
     p.add_argument("--json", action="store_true", help="print the trials and the summary as one JSON object")
     a = p.parse_args(argv)
-    if a.n < 1 or a.gap < 0 or a.wait <= 0:
-        p.error("-n must be at least 1, --gap at least 0 and --wait more than 0")
+    if a.n < 1 or not (math.isfinite(a.gap) and math.isfinite(a.wait)) or a.gap < 0 or a.wait <= 0:
+        p.error("-n must be at least 1, --gap a finite number at least 0 and --wait a finite number above 0")
     if any(not " ".join(t.split()) for _, t in a.prompts or []):
         p.error("--ask and --tell need some text")
 
