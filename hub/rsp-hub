@@ -1031,12 +1031,17 @@ class Hub:
             result = await self.frank_request(ws, mode, text, trace)
             answer, verdict = judge_reply(result)
             no_result = trace.ended is not None and not trace.read
+            expired = no_result and trace.state == "expired"         # Frank never handled it
+            asleep = expired and trace.cairn and self.wake_status() == "none"
             if no_result:
-                trace.log("finished in %.1f s%s; delivery %s without a result" % (trace.since(), trace.stages(), trace.state))
+                trace.log("finished in %.1f s%s; delivery %s without a result%s" % (
+                    trace.since(), trace.stages(), trace.state, "; no active wake subscription" if asleep else ""))
             else:
                 trace.log("answered in %.1f s%s; %s" % (trace.since(), trace.stages(), verdict))
             if answer:
                 reply["text"] = answer
+            elif expired:
+                reply["error"] = FRANK_LATE_ASLEEP if asleep else FRANK_LATE
             elif no_result or not verdict.startswith("reply refused"):
                 reply["error"] = FRANK_NOTHING_TO_SAY      # Frank chose to say nothing (kind none)
             else:

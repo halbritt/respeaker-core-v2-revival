@@ -858,7 +858,7 @@ def test_frank_result_line_tells_each_reply_apart(monkeypatch, tmp_path, capsys,
 
 @pytest.mark.parametrize("plan,line,sent", [
     ({"states": ["pending", "expired"]}, r"finished in %s s %s; delivery expired without a result" % (TOTAL, STAGES),
-     NOTHING),
+     {"error": "Frank did not answer in time."}),                     # Frank never handled it
     ({"states": ["handled"], "result": False},
      r"finished in %s s %s; delivery handled without a result" % (TOTAL, STAGES), NOTHING),
     ({"writer": "agent/someone-else"},
@@ -872,6 +872,21 @@ def test_frank_delivery_without_a_usable_result(monkeypatch, tmp_path, capsys, p
     m = re.fullmatch(r"Frank %s tell: %s" % (lid, line), lines[-1])
     assert m, lines
     times_add_up(m)
+
+
+@pytest.mark.parametrize("wake", ["none", "active", "unknown"])
+def test_an_expired_delivery_did_not_answer_in_time(monkeypatch, tmp_path, capsys, wake):
+    """Frank never handled the request: the board hears that Frank did not answer in time, and
+    that Frank is not being woken when the wake watch says so, as for the hub's own deadline."""
+    H, hub = real_dot(monkeypatch, tmp_path, {"states": ["pending", "expired"]})
+    hub.wake = H.WakeWatch(str(tmp_path / "subscriptions.json"), WAKE)
+    hub.wake.state = wake
+    lid, lines, board = ask(hub, capsys)
+    asleep = wake == "none"
+    assert board == [{"type": "frank_reply", "id": board[0]["id"], "error": H.FRANK_LATE_ASLEEP if asleep else H.FRANK_LATE}]
+    m = re.fullmatch(r"Frank %s ask: finished in %s s %s; delivery expired without a result%s" % (
+        lid, TOTAL, STAGES, "; no active wake subscription" if asleep else ""), lines[-1])
+    assert m and m["state"] == "expired", lines
 
 
 @pytest.mark.parametrize("plan,env,line,sent", [
