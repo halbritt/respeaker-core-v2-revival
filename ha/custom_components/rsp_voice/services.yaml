@@ -1,0 +1,39 @@
+start_conversation:
+  name: Start conversation
+  description: >-
+    Speak a message on the ReSpeaker speaker using Gemini Live and optionally
+    listen for a spoken reply.
+  target:
+    entity:
+      integration: rsp_voice
+      domain: assist_satellite
+  fields:
+    message:
+      name: Message
+      description: Text for the speaker to say (1 to 600 characters).
+      required: true
+      selector:
+        text:
+    extra_system_prompt:
+      name: Extra system prompt
+      description: Optional context passed to the assistant for the conversation.
+      required: false
+      selector:
+        text:
+    listen:
+      name: Listen for reply
+      description: Whether to open the microphone after speaking.
+      required: false
+      default: true
+      selector:
+        boolean:
+    expires_in:
+      name: Expires in
+      description: Maximum seconds to wait for the speaker to start speaking.
+      required: false
+      default: 30
+      selector:
+        number:
+          min: 5
+          max: 120
+          unit_of_measurement: s

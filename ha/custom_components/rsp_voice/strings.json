@@ -1,0 +1,24 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to ReSpeaker Hub",
+        "description": "Enter the rsp-hub WebSocket URL and dedicated HA client token.",
+        "data": {
+          "url": "Hub WebSocket URL",
+          "token": "Client token",
+          "name": "Device name"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to rsp-hub.",
+      "invalid_auth": "Invalid authentication token.",
+      "invalid_url": "URL must begin with ws:// or wss://.",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This ReSpeaker Hub is already configured."
+    }
+  }
+}

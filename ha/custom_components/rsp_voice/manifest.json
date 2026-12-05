@@ -1,0 +1,11 @@
+{
+  "domain": "rsp_voice",
+  "name": "ReSpeaker Voice",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["media_source"],
+  "documentation": "https://github.com/halbritt/respeaker-core-v2-revival",
+  "iot_class": "local_push",
+  "requirements": [],
+  "version": "0.1.0"
+}
