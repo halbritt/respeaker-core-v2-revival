@@ -298,6 +298,53 @@ These are the steps of the first live run (RESPEAKER-44).
   `subscription … refused: the callback failed verification (…)`, with `challenge_failed` or
   `timeout`.
 
+### Starts (Frank's `speak`)
+
+**Not yet run live.** These steps come from the RESPEAKER-53 design; the lead's ticket for the
+first live run confirms or corrects them.
+
+1. Lead: deploy the bridge, the hub and the board with starts. Set `HUB_FRANK_START=1` in the
+   hub's settings and keep the limits at their defaults (`HUB_FRANK_START_QUIET=22:00-07:00`,
+   `HUB_FRANK_START_AT_HOME=1`, `HUB_FRANK_START_GAP_S=600`, `HUB_FRANK_START_PER_DAY=6`);
+   restart the hub. Its start line ends `Frank starts on`, then it logs
+   `Frank starts: attending the bridge` and `client … connected, takes starts` for the board,
+   and the bridge logs `the hub began attending`.
+2. Owner: in ChatGPT's plugin settings, open the plugin's connection and select Refresh, then
+   start a new conversation. OpenAI's plugin page gives these two steps for a change to tool
+   names, descriptions or schemas. The plugin page should then list the tools `answer` and
+   `speak` and the event `voice.requested`.
+3. Owner: if ChatGPT asks to approve `speak`, allow it always.
+4. Owner: send Frank this message once (it is the owner's to change):
+
+   > The voice plugin has a new tool, speak. It makes my home speaker say your text aloud,
+   > without being asked, and then listen for my reply. Use it only for something I should hear
+   > now, not for routine updates. Write at most three short sentences of plain spoken English,
+   > and nothing you would not say in front of a guest. If speak returns an error, do not try
+   > again at once; keep it for our next chat unless it is urgent. When I answer through the
+   > speaker you get a voice.requested event whose data has re: the id speak gave you and your
+   > own words. Reply with answer as for any voice request. Do not use Cairn for this.
+
+5. Owner, the first trial, from a chat: ask Frank to say one sentence on the speaker, and answer
+   it aloud after the chime and the message. Lead: the hub logs
+   `Frank start 1a2b3c4d: … words; speaking after … s`, then the reply's
+   `Frank 3fa9c1d2 tell: … words, re 1a2b3c4d` with the same short id, and the bridge's line for
+   the request ends its tag with `, reply to 1a2b3c4d`. Frank's answer is then spoken.
+6. Owner, only if replies do not reach Frank with `re` after the Refresh (Frank answers without
+   knowing what it said, while the hub's and the bridge's lines show the start's id): send the
+   subscribing message of step 5 above again, because the event's data has gained a field since
+   Frank subscribed.
+
+Not known before the live run, and not promised here:
+
+- whether Frank can call `speak`, a tool that is not read-only, from a run nobody is watching,
+  without an approval
+- whether Refresh is enough for the event's changed data, or the subscription must be made again
+- what wakes Frank outside a chat to call `speak`: a scheduled task may not be able to use
+  plugin tools
+- whether the message of step 4 governs Frank's runs outside the chat it was sent in
+- how Gemini words Frank's message on the speaker
+- whether ChatGPT renews the subscription before it expires (RESPEAKER-39)
+
 ## Tests
 
 `tests/test_frank_bridge.py` runs the real bridge process against `tests/frank_standin.py`.

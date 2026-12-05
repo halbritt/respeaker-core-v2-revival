@@ -105,6 +105,7 @@ class StandInDot:
         self.env = dict(env or {})
         self.constants = dict(constants or {})
         self.payload_schema = None          # from events/list; every event's data must fit it
+        self.instructions = None            # the instructions initialize gave
         self.sub_id = None
         self.events, self.calls, self.problems, self.posts = [], [], [], []
         self.bodies, self.speaks = [], []
@@ -209,6 +210,7 @@ class StandInDot:
         init = await self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                                              "clientInfo": {"name": "stand-in", "version": "1"}})
         assert init["result"]["capabilities"] == {"tools": {}, "events": {}}, init
+        self.instructions = init["result"].get("instructions")
         await self.send_line(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')
         events = (await self.rpc("events/list", {}))["result"]["events"]
         assert [e["name"] for e in events] == ["voice.requested"] and events[0]["delivery"] == ["webhook"]

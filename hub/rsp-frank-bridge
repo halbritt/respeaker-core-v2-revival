@@ -428,7 +428,9 @@ class RpcError(Exception):
 CAPABILITIES = {"tools": {}, "events": {}}
 SERVER_INFO = {"name": "rsp-frank-bridge", "version": "1"}
 INSTRUCTIONS = ("Voice requests from the person's home voice assistant. Subscribe to voice.requested; "
-                "for every event, call answer once, at once, with the event's id.")
+                "for every event, call answer once, at once, with the event's id. The speak tool has the "
+                "speaker say your text; the person's reply comes as a voice.requested event whose re holds "
+                "the id speak returned and your text.")
 
 EVENTS = {"events": [{
     "name": EVENT,

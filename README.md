@@ -329,6 +329,59 @@ spoken.
   bridge's status at start and when it changes (`Frank bridge: subscription active until …`,
   `… no active subscription`, `… not reachable`). Read one round trip with
   `journalctl --user -u rsp-hub | grep 'Frank 3fa9c1d2'`.
+- **A conversation Frank starts.** Frank can also speak first, with the bridge's `speak` tool.
+  The bridge passes the text to the hub, the hub checks its limits and asks the board, and the
+  board plays a rising chime (with `ASSIST_CHIME`), has Gemini say the text as a message from
+  Frank, and then listens as after any reply (`ASSIST_IDLE`, 20 s). When the person answers,
+  Gemini passes it on with the `frank` tool. While that conversation is open, the hub adds `re`
+  (the start's id and Frank's text) to each of its requests to the bridge, so Frank gets the
+  answer as a reply to what it said, and Frank's answer is spoken as for "ask Frank". A slow
+  answer keeps the conversation open, as for any Frank request. Starts need the bridge
+  (`HUB_FRANK_BRIDGE`) and a board that takes them (the hub logs `client … connected, takes
+  starts`).
+  - *Settings* (hub environment; a value that cannot be read turns starts off, and the hub's
+    log names it): `HUB_FRANK_START` (`0`, off by default; `1` makes the hub keep a connection
+    to the bridge open for starts), `HUB_FRANK_START_QUIET` (`22:00-07:00`, local time, may pass
+    midnight; empty means none), `HUB_FRANK_START_AT_HOME` (`1`: no start while Home Assistant
+    says the person is not at home; one goes through when it does not know),
+    `HUB_FRANK_START_GAP_S` (`600`, the least time between two starts) and
+    `HUB_FRANK_START_PER_DAY` (`6`, the most starts on one local calendar day).
+  - *Limits*, checked in this order: quiet hours, at home, the gap and the day's count, a board
+    connected, no conversation open on it and no other start waiting. Only a start that the
+    board began to say counts toward the gap and the day. The board never interrupts: a
+    conversation that is open, or a wake waiting to begin, makes it answer busy. It must begin
+    within the start's time (30 s from Frank's call) or the start fails.
+  - *What Frank is told.* `speak` returns `speaking; id <32 hex>` with the note that a reply
+    arrives as a `voice.requested` event whose `re.id` is that id. It means the board has begun
+    to say it, not that anybody heard it. Every other case is an error with a fixed sentence:
+    `not now` (quiet hours, with `, not before <time>`; the person not at home, without a time
+    or a reason), `too soon, not before <time>`, `a conversation is open on the speaker`,
+    `the speaker cannot be reached right now` (no board, starts off, the hub not attending) or
+    `the speaker did not say it`. A text that is empty, longer than 600 characters or not
+    printable gets `the text is not usable: …` and goes nowhere.
+  - *What is kept.* The bridge holds Frank's text in memory until the hub's result (32 s at
+    most); its state directory holds the subscriptions only. The hub holds the text in memory
+    while the conversation it opened is open (15 minutes at most), to send it back as `re`, and
+    keeps the times of the starts that counted, without text. Neither the bridge nor the hub
+    logs Frank's text or the person's words. The board's journal records what is heard and said
+    in every conversation, so Frank's message as spoken, and the person's answer, are in it; its
+    line for the start has the word count only (`session: start by Frank (12 words)`). Frank's
+    message goes to Google inside the note to Gemini, and the room's sound goes to Google while
+    that conversation is open, as after a wake. The answer goes to Frank as any "ask Frank"
+    does. A reply that falls back to Cairn goes as an ordinary request, without `re`, and Cairn
+    keeps its words.
+  - *Reading the log.* `journalctl --user -u rsp-hub | grep 'Frank start'` gives one line per
+    start, under the first 8 characters of its id: `Frank start 1a2b3c4d: 12 words; speaking
+    after 2.1 s`, or `not sent (quiet hours until 07:00)`, `not sent (not at home)`,
+    `not sent (too soon, next 14:10)`, `no board`, `board busy` (with the reason in brackets
+    when the hub did not ask the board) or `the board did not say it` (with the reason in
+    brackets when there is one, such as `(the board disconnected)`). The bridge's line for the
+    same start begins `start 1a2b3c4d`.
+    Lines that begin `Frank starts:` give the state of the hub's connection to the bridge
+    (`attending the bridge`, `bridge not reachable`, `the bridge does not take starts`,
+    `attending connection lost …`), and the hub's start line ends `Frank starts on` or `off`. A
+    reply's request line carries the start's short id: `Frank 3fa9c1d2 tell: 7 words, re
+    1a2b3c4d`.
 - **Connection.** The board connects to `ASSIST_HUB` (a WebSocket) with `ASSIST_HUB_TOKEN`, both
   in `/etc/default/rsp-assistant.local`. Without the hub the conversation works as before.
 
