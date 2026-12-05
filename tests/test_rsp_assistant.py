@@ -251,7 +251,8 @@ def test_whole_session_against_a_stand_in_gemini(monkeypatch, tmp_path):
 
     s = log["setup"]
     assert s["model"] == "models/gemini-4-live"
-    assert [f["name"] for f in s["tools"][0]["functionDeclarations"]] == ["ask_model", "set_model", "frank", "end_conversation"]
+    assert [f["name"] for f in s["tools"][0]["functionDeclarations"]] == [
+        "ask_model", "set_model", "frank", "home", "end_conversation"]
     assert all(f["behavior"] == "NON_BLOCKING" for f in s["tools"][0]["functionDeclarations"])
     assert "gpt" in s["systemInstruction"]["parts"][0]["text"]
     assert log["clock"]["turnComplete"] is False         # context only: no reply to it
@@ -1751,3 +1752,310 @@ def test_later_replies_are_timed_from_the_sentence_they_answer(monkeypatch, tmp_
     clock[0] = 1020.0
     s.first_sound()
     assert lines[-1].startswith("reply 3: first sound 1.00 s after the person stopped")
+
+
+# ---- home tool (RESPEAKER-62) --------------------------------------------------------------
+HOME_QUERY = {"mode": "query", "domain": "lock", "action": "state", "target": "Front Lock"}
+HOME_ACT = {"mode": "act", "domain": "light", "action": "set", "area": "kitchen", "value": "50"}
+
+
+def test_home_tool_schema_and_setting(monkeypatch, tmp_path):
+    A = load(monkeypatch, tmp_path)
+    assert A.HOME_WAIT == 15.0
+    assert load(monkeypatch, tmp_path, ASSIST_HOME_WAIT_S="7.5").HOME_WAIT == 7.5
+    decls = {d["name"]: d for d in A.TOOLS[0]["functionDeclarations"]}
+    home = decls["home"]
+    assert home["behavior"] == "NON_BLOCKING"
+    params = home["parameters"]
+    assert params["required"] == ["mode", "domain"]
+    assert params["properties"]["mode"]["enum"] == ["query", "act"]
+    for key in ("domain", "action", "target", "area", "value"):
+        assert params["properties"][key]["type"] == "STRING"
+    assert "home" in A.WAITS
+    text = " ".join(A.instructions().split())
+    assert "Use home for home devices" in text
+    assert 'area="all"' in text
+
+
+def test_home_tool_fake_ws_query_act_and_errors(monkeypatch, tmp_path):
+    A = load(monkeypatch, tmp_path)
+    r = run_tool(A, A.Session("hi"), {"id": "1", "name": "home", "args": HOME_QUERY})
+    assert r == {"error": "The home hub is not connected to this speaker.", "scheduling": "WHEN_IDLE"}
+
+    async def exercise():
+        hub = A.HubLink("ws://127.0.0.1:1", "t")
+        s = A.Session("hi", hub=hub)
+
+        ws = FakeWS()
+        await s.tool(ws, {"id": "2", "name": "home", "args": HOME_QUERY})
+        assert ws.sent[-1]["toolResponse"]["functionResponses"][0]["response"] == {
+            "error": "Home Assistant is not reachable right now.", "scheduling": "WHEN_IDLE"}
+
+        hub.ws = FakeWS()
+        await s.tool(ws, {"id": "3", "name": "home", "args": HOME_QUERY})
+        assert ws.sent[-1]["toolResponse"]["functionResponses"][0]["response"] == {
+            "error": "Home Assistant is not reachable right now.", "scheduling": "WHEN_IDLE"}
+
+        hub.ha_ready = True
+        await s.tool(ws, {"id": "4", "name": "home", "args": {"mode": "query", "domain": "  "}})
+        assert ws.sent[-1]["toolResponse"]["functionResponses"][0]["response"] == {
+            "error": "A Home Assistant domain is needed.", "scheduling": "WHEN_IDLE"}
+
+        # query round-trip + whitespace/length normalization
+        long_val = " x " * 120
+        task = asyncio.create_task(s.tool(ws, {"id": "5", "name": "home", "args": {
+            "mode": "weird", "domain": " sensor\n", "action": "state",
+            "target": " Temp  Sensor ", "area": "", "value": long_val}}))
+        for _ in range(50):
+            if hub.ws.sent:
+                break
+            await asyncio.sleep(0.01)
+        sent_msg = hub.ws.sent.pop(0)
+        assert sent_msg["type"] == "home" and sent_msg["mode"] == "query"
+        assert sent_msg["domain"] == "sensor" and sent_msg["target"] == "Temp Sensor"
+        assert len(sent_msg["value"]) == 200
+        rid = sent_msg["id"]
+        hub.home_waiting.pop(rid).set_result({"type": "home_reply", "id": rid, "text": "It is 21 degrees."})
+        await task
+        assert ws.sent[-1]["toolResponse"]["functionResponses"][0]["response"] == {
+            "result": "It is 21 degrees.", "from": "Home Assistant", "scheduling": "WHEN_IDLE"}
+
+        # act error reply
+        task = asyncio.create_task(s.tool(ws, {"id": "6", "name": "home", "args": HOME_ACT}))
+        for _ in range(50):
+            if hub.ws.sent:
+                break
+            await asyncio.sleep(0.01)
+        sent_msg = hub.ws.sent.pop(0)
+        assert sent_msg["mode"] == "act" and sent_msg["area"] == "kitchen" and sent_msg["value"] == "50"
+        rid = sent_msg["id"]
+        hub.home_waiting.pop(rid).set_result({"type": "home_reply", "id": rid, "error": "No matching lights."})
+        await task
+        assert ws.sent[-1]["toolResponse"]["functionResponses"][0]["response"] == {
+            "error": "No matching lights.", "scheduling": "WHEN_IDLE"}
+
+    asyncio.run(exercise())
+
+
+class StandInHomeHub:
+    """Stand-in rsp-hub for Home Assistant RPC tests."""
+
+    def __init__(self, delay=0.05, home_ready=True, frank_ready=False, drop_after=None):
+        self.delay, self.home_ready, self.frank_ready = delay, home_ready, frank_ready
+        self.drop_after = drop_after
+        self.requests, self.replied, self.tasks = [], [], []
+        self.ws = None
+
+    async def handler(self, ws):
+        self.ws = ws
+        json.loads(await ws.recv())
+        await ws.send(json.dumps({"type": "prefetch", "text": "", "frank": self.frank_ready,
+                                  "home": self.home_ready}))
+        async for raw in ws:
+            m = json.loads(raw)
+            if m.get("type") in ("home", "frank"):
+                self.requests.append((time.time(), m))
+                if self.drop_after is not None and len(self.requests) >= self.drop_after:
+                    await ws.close()
+                    return
+                if m.get("type") == "home" and self.delay is not None:
+                    self.tasks.append(asyncio.create_task(self.reply_home(ws, m)))
+
+    async def reply_home(self, ws, m):
+        await asyncio.sleep(self.delay)
+        text = "The front lock is locked." if m["mode"] == "query" else "Set kitchen lights to 50 percent."
+        await ws.send(json.dumps({"type": "home_reply", "id": m["id"], "text": text}))
+        self.replied.append(time.time())
+
+
+def converse_with_home(monkeypatch, tmp_path, on_text, on_response, hub, **env):
+    pytest.importorskip("websockets")
+    import websockets
+    from websockets.asyncio.server import serve
+
+    tap = FakeTap(0)
+    seen = {"texts": [], "responses": [], "closed_at": None}
+    reactions = []
+
+    async def gemini(ws):
+        json.loads(await ws.recv())
+        await ws.send(json.dumps({"setupComplete": {}}))
+        try:
+            async for message in ws:
+                m, now = json.loads(message), time.time()
+                given = m.get("realtimeInput", {})
+                if "text" in given:
+                    seen["texts"].append((now, given["text"]))
+                    reactions.append(asyncio.create_task(on_text(ws, len(seen["texts"]) - 1, given["text"])))
+                elif "toolResponse" in m:
+                    (r,) = m["toolResponse"]["functionResponses"]
+                    seen["responses"].append((now, r))
+                    reactions.append(asyncio.create_task(on_response(ws, r)))
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            seen["closed_at"] = time.time()
+
+    async def main(A):
+        async with serve(hub.handler, "127.0.0.1", 0) as hs, serve(gemini, "127.0.0.1", 0) as gs:
+            A.GEMINI_URL = "ws://127.0.0.1:%d/" % gs.sockets[0].getsockname()[1]
+            link = A.HubLink("ws://127.0.0.1:%d" % hs.sockets[0].getsockname()[1], "t")
+            task = asyncio.create_task(link.run())
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if link.ws is not None and link.ha_ready == hub.home_ready:
+                    break
+            mic = A.Mic(tap.addr)
+            await asyncio.wait_for(A.converse("turn on the kitchen lights", mic=mic, hub=link), 20)
+            seen["ha_ready"] = link.ha_ready
+            seen["home_waiting"] = dict(link.home_waiting)
+            task.cancel()
+            for t in reactions + hub.tasks:
+                t.cancel()
+
+    monkeypatch.setenv("PATH", f"{fake_aplay(tmp_path)}{os.pathsep}{os.environ['PATH']}")
+    A = load(monkeypatch, tmp_path, ASSIST_TAP=tap.addr, ASSIST_WARM_S="0", ASSIST_SEARCH="0", **env)
+    try:
+        asyncio.run(main(A))
+    finally:
+        tap.srv.close()
+    return A, seen
+
+
+def test_home_end_to_end_roundtrip_keeps_session_open_without_frank_note(monkeypatch, tmp_path):
+    """toolCall -> HubLink home -> home_reply -> toolResponse(WHEN_IDLE); open call holds past
+    ASSIST_IDLE and does not emit Frank's SLOW_NOTE."""
+    hub = StandInHomeHub(delay=1.6, home_ready=True)
+
+    async def on_text(ws, n, text):
+        if n == 0:
+            await speak(ws, 0.2)
+            await call(ws, "h1", "home", HOME_QUERY)
+            await complete(ws)
+
+    async def on_response(ws, r):
+        if r["name"] == "home" and r["id"] == "h1":
+            await call(ws, "h2", "home", HOME_ACT)
+            await complete(ws)
+        elif r["name"] == "home" and r["id"] == "h2":
+            await speak(ws, 0.2)
+            await call(ws, "e", "end_conversation")
+            await complete(ws)
+
+    A, seen = converse_with_home(monkeypatch, tmp_path, on_text, on_response, hub,
+                                 ASSIST_IDLE="1", ASSIST_FRANK_SLOW_S="0.4", ASSIST_HOME_WAIT_S="5")
+    assert [text for _, text in seen["texts"]] == ["turn on the kitchen lights"]
+    home_resps = [r for _, r in seen["responses"] if r["name"] == "home"]
+    assert len(home_resps) == 2
+    assert home_resps[0]["response"] == {
+        "result": "The front lock is locked.", "from": "Home Assistant", "scheduling": "WHEN_IDLE"}
+    assert home_resps[1]["response"] == {
+        "result": "Set kitchen lights to 50 percent.", "from": "Home Assistant", "scheduling": "WHEN_IDLE"}
+    assert seen["home_waiting"] == {}
+
+
+@pytest.mark.parametrize("case", ["not_ready", "timeout"])
+def test_home_unavailable_and_timeout_errors(monkeypatch, tmp_path, case):
+    hub = StandInHomeHub(delay=None if case == "timeout" else 0.05, home_ready=(case != "not_ready"))
+
+    async def on_text(ws, n, text):
+        if n == 0:
+            await call(ws, "h", "home", HOME_QUERY)
+            await complete(ws)
+
+    async def on_response(ws, r):
+        if r["name"] == "home":
+            await call(ws, "e", "end_conversation")
+            await complete(ws)
+
+    A, seen = converse_with_home(monkeypatch, tmp_path, on_text, on_response, hub,
+                                 ASSIST_IDLE="5", ASSIST_HOME_WAIT_S="0.15", ASSIST_FRANK_SLOW_S="0")
+    (resp,) = [r["response"] for _, r in seen["responses"] if r["name"] == "home"]
+    expected = ("Home Assistant is not reachable right now."
+                if case == "not_ready" else "Home Assistant did not answer in time.")
+    assert resp == {"error": expected, "scheduling": "WHEN_IDLE"}
+    assert seen["home_waiting"] == {}
+
+
+def test_home_disconnect_and_prefetch_reset(monkeypatch, tmp_path):
+    """Hub disconnect resets ha_ready and resolves home_waiting separately from Frank's waiting;
+    prefetch with home=False turns ha_ready back off."""
+    pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+
+    A = load(monkeypatch, tmp_path)
+    hub = StandInHomeHub(delay=None, home_ready=True, frank_ready=True, drop_after=2)
+
+    async def main():
+        async with serve(hub.handler, "127.0.0.1", 0) as hs:
+            link = A.HubLink("ws://127.0.0.1:%d" % hs.sockets[0].getsockname()[1], "t")
+            task = asyncio.create_task(link.run())
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if link.ha_ready and link.frank:
+                    break
+            assert link.ha_ready and link.frank
+
+            await hub.ws.send(json.dumps({"type": "prefetch", "text": "", "frank": True, "home": False}))
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if not link.ha_ready:
+                    break
+            assert not link.ha_ready and link.frank
+
+            await hub.ws.send(json.dumps({"type": "prefetch", "text": "", "frank": True, "home": True}))
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if link.ha_ready:
+                    break
+
+            home_call = asyncio.create_task(link.ask_home(HOME_QUERY, wait=5))
+            frank_call = asyncio.create_task(link.ask_frank("ask", "hello", wait=5))
+            with pytest.raises(RuntimeError, match="The connection to the home hub was lost."):
+                await home_call
+            with pytest.raises(RuntimeError, match="The connection to Frank was lost."):
+                await frank_call
+            assert not link.ha_ready
+            assert link.home_waiting == {} and link.waiting == {}
+            task.cancel()
+
+    asyncio.run(main())
+
+
+def test_home_cancellation_and_goodbye_end_waits(monkeypatch, tmp_path, capsys):
+    """toolCallCancellation cancels an open home task and leaves a full idle window;
+    end_conversation cancels an open home call via end_waits()."""
+    A = load(monkeypatch, tmp_path, ASSIST_IDLE="1", ASSIST_FRANK_SLOW_S="0")
+    box = {}
+
+    class Hub:
+        async def ask_home(self, args, wait=None):
+            await asyncio.Event().wait()
+
+        def send(self, m):
+            pass
+
+    class Gemini(FakeWS):
+        async def __aiter__(self):
+            s = box["session"]
+            yield json.dumps({"toolCall": {"functionCalls": [{"id": "h", "name": "home", "args": HOME_QUERY}]}})
+            await asyncio.sleep(1.3)
+            yield json.dumps({"toolCallCancellation": {"ids": ["h"]}})
+            box["idle_after_cancel"] = not s.pending and time.monotonic() - s.active > A.IDLE
+            box["waits_after_cancel"] = dict(s.waits)
+            yield json.dumps({"toolCall": {"functionCalls": [{"id": "h2", "name": "home", "args": HOME_ACT}]}})
+            await asyncio.sleep(0.05)
+            yield json.dumps({"toolCall": {"functionCalls": [{"id": "e", "name": "end_conversation", "args": {}}]}})
+
+    async def main():
+        s = box["session"] = A.Session("hi", hub=Hub())
+        s.ws, s.closed_error = Gemini(), ConnectionError
+        await s.receive(s.ws)
+        await asyncio.sleep(0.05)
+        return s
+
+    s = asyncio.run(main())
+    assert box["idle_after_cancel"] is False
+    assert box["waits_after_cancel"] == {}
+    assert s.pending == {} and s.waits == {}
+    assert "home: cancelled, the conversation ended (" in capsys.readouterr().err

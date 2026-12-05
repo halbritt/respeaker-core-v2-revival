@@ -74,6 +74,7 @@ HUB_TOKEN = env("ASSIST_HUB_TOKEN", "")
 NUDGE_GAP = env("ASSIST_NUDGE_GAP_MS", 500, int) / 1000.0   # quiet after the board stops before a nudge
 FRANK_WAIT = env("ASSIST_FRANK_WAIT_S", 100.0, float)       # how long "ask Frank" may take (via the hub)
 FRANK_SLOW = env("ASSIST_FRANK_SLOW_S", 15.0, float)        # no answer from Frank this long: say so once (0 = never)
+HOME_WAIT = env("ASSIST_HOME_WAIT_S", 15.0, float)          # how long a "home" call waits for rsp-hub (seconds)
 WARM = env("ASSIST_WARM_S", 100.0, float)       # keep a session open and ready, renewed this often (0 = off); Google closes idle ones at 120 s
 SILENCE_MS = env("ASSIST_SILENCE_MS", 0, int)   # end-of-speech silence for Gemini's VAD (0 = its default)
 SEARCH = env("ASSIST_SEARCH", "1") == "1"
@@ -498,7 +499,9 @@ class HubLink:
         self.url, self.token = url or HUB, token if token is not None else HUB_TOKEN
         self.prefetch = ""
         self.frank = False           # the hub can reach Frank, the person's Dot
+        self.ha_ready = False        # the hub can reach Home Assistant
         self.waiting = {}            # "ask Frank" request id -> future for the reply
+        self.home_waiting = {}       # "home" request id -> future for the reply
         self.ws = None
         self.session = None
         self.starts = None           # serve()'s function that takes a Start
@@ -520,8 +523,13 @@ class HubLink:
                         if m.get("type") == "prefetch":
                             self.prefetch = m.get("text", "")
                             self.frank = m.get("frank") is True
+                            self.ha_ready = m.get("home") is True
                         elif m.get("type") == "frank_reply":
                             f = self.waiting.pop(m.get("id"), None)
+                            if f is not None and not f.done():
+                                f.set_result(m)
+                        elif m.get("type") == "home_reply":
+                            f = self.home_waiting.pop(m.get("id"), None)
                             if f is not None and not f.done():
                                 f.set_result(m)
                         elif m.get("type") in ("nudge", "whisper"):
@@ -540,10 +548,15 @@ class HubLink:
                 fails += 1
             finally:
                 self.ws = None
+                self.ha_ready = False
                 for f in self.waiting.values():
                     if not f.done():
                         f.set_result({"error": "The connection to Frank was lost."})
                 self.waiting.clear()
+                for f in self.home_waiting.values():
+                    if not f.done():
+                        f.set_result({"error": "The connection to the home hub was lost."})
+                self.home_waiting.clear()
             await asyncio.sleep(min(30, 2 * fails))
 
     def take_start(self, m):
@@ -582,6 +595,33 @@ class HubLink:
         if m.get("text"):
             return m["text"]
         raise RuntimeError(m.get("error") or "Frank had nothing to say.")
+
+    async def ask_home(self, args, wait=None):
+        """Route a Home Assistant query or action through the hub; return result text or raise
+        RuntimeError with a sentence the voice can say."""
+        if self.ws is None or not self.ha_ready:
+            raise RuntimeError("Home Assistant is not reachable right now.")
+        args = args or {}
+        mode = "act" if args.get("mode") == "act" else "query"
+        norm = lambda k: " ".join(str(args.get(k) or "").split())[:200]
+        domain, action, target, area, value = (
+            norm("domain"), norm("action"), norm("target"), norm("area"), norm("value"))
+        if not domain:
+            raise RuntimeError("A Home Assistant domain is needed.")
+        rid = uuid.uuid4().hex
+        f = asyncio.get_running_loop().create_future()
+        self.home_waiting[rid] = f
+        self.send({"type": "home", "id": rid, "mode": mode, "domain": domain,
+                   "action": action, "target": target, "area": area, "value": value})
+        try:
+            m = await asyncio.wait_for(f, wait or HOME_WAIT)
+        except asyncio.TimeoutError:
+            raise RuntimeError("Home Assistant did not answer in time.")
+        finally:
+            self.home_waiting.pop(rid, None)
+        if m.get("text"):
+            return m["text"]
+        raise RuntimeError(m.get("error") or "Home Assistant could not do that.")
 
     def send(self, msg):
         """Fire and forget: the hub is advice, and never holds up the conversation."""
@@ -640,14 +680,17 @@ habits and what they have told it, which you and the background models do not. C
 the person says "ask Frank" or "tell Frank", or when a question depends on their own plans or
 history; pass their words. Say in a few words that you are checking with Frank, which usually
 takes some seconds and sometimes about a minute, and when the answer arrives say it in your own
-words. When the person says goodbye or that they are done, say a brief goodbye and call
-end_conversation."""
+words. Use home for home devices (lights, climate, fans, humidifier, speakers, scenes,
+scripts, shopping or todo lists) and home state questions (locks, sensors, temperature, who is
+home); omit area when no room was named and pass area="all" only when the person explicitly asked
+for all rooms, everywhere, or the whole home, then speak the result in a few natural words. When
+the person says goodbye or that they are done, say a brief goodbye and call end_conversation."""
 
 # Said through the voice at a quiet moment when Frank has not answered after FRANK_SLOW seconds.
 # Worded so it cannot be taken for the person's words; it holds nothing from the request.
 SLOW_NOTE = ("(Note from the speaker, not from the person: Frank has not answered yet and may need "
              "up to a minute more. Say so in a few words.)")
-WAITS = ("frank", "ask_model")      # calls whose answer is awaited; goodbye stops the wait
+WAITS = ("frank", "ask_model", "home")   # calls whose answer is awaited; goodbye stops the wait
 
 # The first text of a conversation that Frank starts: worded so it cannot be taken for the
 # person's words, with Frank's message quoted as data (a JSON string) at the end.
@@ -685,6 +728,32 @@ TOOLS = [{"functionDeclarations": [
                   "description": "ask: a question for Frank; tell: something for Frank to note or do"},
          "text": {"type": "STRING", "description": "The person's words for Frank, with every detail they gave"}},
          "required": ["mode", "text"]},
+     "behavior": "NON_BLOCKING"},
+    {"name": "home",
+     "description": "Control or query Home Assistant devices, rooms, and state (lights, climate, "
+                    "fans, humidifier, speakers, scenes, scripts, locks, sensors, weather, "
+                    "shopping/todo lists).",
+     "parameters": {"type": "OBJECT", "properties": {
+         "mode": {"type": "STRING", "enum": ["query", "act"],
+                  "description": "query: read current state; act: change or control something"},
+         "domain": {"type": "STRING",
+                    "description": "Home Assistant domain (e.g. light, climate, fan, humidifier, "
+                                   "media_player, scene, script, todo, lock, sensor, binary_sensor, "
+                                   "weather, person)"},
+         "action": {"type": "STRING",
+                    "description": "Action or query (e.g. turn_on, turn_off, toggle, set, "
+                                   "add_item, complete_item, pause, play, set_volume, or state)"},
+         "target": {"type": "STRING",
+                    "description": "Specific device, lamp, thermostat, sensor, or list name if "
+                                   "spoken; omit for room-wide"},
+         "area": {"type": "STRING",
+                  "description": "Spoken room name; pass \"all\" ONLY if the person explicitly "
+                                 "asked for all rooms or everywhere; omit when they mean the "
+                                 "current room"},
+         "value": {"type": "STRING",
+                   "description": "Optional brightness %, temperature, Kelvin e.g. 2700K, color, "
+                                  "HVAC mode, volume %, or todo item text"}},
+         "required": ["mode", "domain"]},
      "behavior": "NON_BLOCKING"},
     {"name": "end_conversation",
      "description": "Stop listening once you have said goodbye.",
@@ -1145,6 +1214,19 @@ class Session:
                     result = {"result": answer, "from": "Frank"}
                 except RuntimeError as e:
                     log("frank: %s (%.1f s)" % (e, time.monotonic() - t0))
+                    result = {"error": str(e)}
+            elif name == "home":
+                mode = "act" if args.get("mode") == "act" else "query"
+                t0 = time.monotonic()
+                log("home %s: %s %s" % (mode, args.get("domain", ""), args.get("action", "")))
+                try:
+                    if self.hub is None:
+                        raise RuntimeError("The home hub is not connected to this speaker.")
+                    answer = await self.hub.ask_home(args)
+                    log("home answered in %.1f s: %s" % (time.monotonic() - t0, answer))
+                    result = {"result": answer, "from": "Home Assistant"}
+                except RuntimeError as e:
+                    log("home: %s (%.1f s)" % (e, time.monotonic() - t0))
                     result = {"error": str(e)}
             elif name == "set_model":
                 model = (args.get("model") or "").strip().lower()
