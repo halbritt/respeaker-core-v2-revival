@@ -685,11 +685,12 @@ async def complete(ws):
 
 
 def converse_with_frank(monkeypatch, tmp_path, on_text, on_response, hub_delay, after=None, prepare=None,
-                        **env):
+                        stop_after=None, **env):
     """One conversation against a stand-in Gemini, which runs on_text(ws, n, text) for the n-th text
     it receives and on_response(ws, response) for each tool response, and a stand-in hub whose
     Frank answers after hub_delay seconds. prepare(A) runs once the module is loaded;
-    after(link, hub) once the conversation is over, before the hub link closes. Returns the module, the hub and what the stand-in Gemini saw:
+    after(link, hub) once the conversation is over, before the hub link closes. stop_after:
+    cancel the conversation from outside after that many seconds, as serve() stopping does. Returns the module, the hub and what the stand-in Gemini saw:
     texts, tool responses and microphone blocks with the clock time they arrived, and when the
     session closed."""
     pytest.importorskip("websockets")
@@ -731,7 +732,14 @@ def converse_with_frank(monkeypatch, tmp_path, on_text, on_response, hub_delay, 
                 if link.frank:
                     break
             mic = A.Mic(tap.addr)
-            await asyncio.wait_for(A.converse(WAKE, mic=mic, hub=link), 20)
+            conversation = asyncio.create_task(A.converse(WAKE, mic=mic, hub=link))
+            if stop_after is None:
+                await asyncio.wait_for(conversation, 20)
+            else:
+                await asyncio.sleep(stop_after)
+                conversation.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await conversation
             seen["mic_open"] = mic.sub is not None
             seen["session_tasks"] = [name for name in (getattr(t.get_coro(), "__qualname__", "")
                                                        for t in asyncio.all_tasks() if not t.done())
@@ -875,6 +883,133 @@ def test_goodbye_ends_the_wait(monkeypatch, tmp_path, capsys, name):
     if name == "frank":
         assert hub.replied and hub.replied[0] > seen["closed_at"]   # the reply came, and was dropped
         assert "frank answered" not in err
+
+
+@pytest.mark.parametrize("name", ["frank", "ask_model"])
+@pytest.mark.parametrize("order", ["same message", "later message"])
+def test_a_call_made_with_or_after_goodbye_does_not_hold_the_session(monkeypatch, tmp_path, capsys, order, name):
+    """Gemini makes a frank or ask_model call in the same toolCall as end_conversation, or in one
+    after it: the call is dropped before it starts, never reaches the hub or a model, and the
+    session closes as with nothing pending (review of eea53a1: it stayed open for ever)."""
+    args = REQUEST if name == "frank" else {"task": "17 x 23"}
+    asked, bye = [], {}
+
+    async def on_text(ws, n, text):
+        if n == 0:
+            await speak(ws, 0.1)                         # "Goodbye."
+            bye["at"] = time.time()
+            if order == "same message":
+                await ws.send(json.dumps({"toolCall": {"functionCalls": [
+                    {"id": "e", "name": "end_conversation", "args": {}}, {"id": "w", "name": name, "args": args}]}}))
+            else:
+                await call(ws, "e", "end_conversation")
+                await asyncio.sleep(0.05)
+                await call(ws, "w", name, args)
+            await complete(ws)
+
+    async def on_response(ws, r):
+        pass
+
+    A, hub, seen = converse_with_frank(monkeypatch, tmp_path, on_text, on_response, hub_delay=0.5,
+                                       prepare=lambda A: monkeypatch.setattr(
+                                           A, "ask", lambda *a: asked.append(a) or "391"),
+                                       ASSIST_FRANK_SLOW_S="30", ASSIST_IDLE="5", ASSIST_MODELS="claude=a/claude")
+    assert seen["closed_at"] - bye["at"] < 2.0
+    assert hub.requests == [] and asked == []
+    assert [r["name"] for _, r in seen["responses"]] == ["end_conversation"]
+    assert seen["session_tasks"] == []
+    assert "%s: cancelled, the conversation ended (" % name in capsys.readouterr().err
+
+
+def test_a_call_gemini_cancels_after_the_idle_time_leaves_a_whole_idle_window(monkeypatch, tmp_path):
+    """A frank call ran past ASSIST_IDLE with nobody speaking, then Gemini cancels it: right
+    after the cancellation, watch() must not find the conversation idle, or it closes it at
+    once (review of eea53a1). Checked at the moment watch() could next look, before the
+    cancelled task runs again."""
+    A = load(monkeypatch, tmp_path, ASSIST_IDLE="1")
+    box = {}
+
+    class Hub:
+        async def ask_frank(self, mode, text):
+            await asyncio.Event().wait()                 # Frank never answers
+
+        def send(self, m):
+            pass
+
+    class Gemini(FakeWS):
+        async def __aiter__(self):
+            s = box["session"]
+            yield json.dumps({"toolCall": {"functionCalls": [{"id": "f", "name": "frank", "args": REQUEST}]}})
+            await asyncio.sleep(1.3)                     # past the idle time, nothing heard
+            yield json.dumps({"toolCallCancellation": {"ids": ["f"]}})
+            box["idle"] = not s.pending and time.monotonic() - s.active > A.IDLE
+
+    async def main():
+        s = box["session"] = A.Session("hi", hub=Hub())
+        s.ws, s.closed_error = Gemini(), ConnectionError
+        await s.receive(s.ws)
+        await asyncio.sleep(0.05)
+
+    asyncio.run(main())
+    assert box["idle"] is False
+
+
+def test_no_note_once_frank_has_answered(monkeypatch, tmp_path):
+    """Frank's answer is in and its result is on its way to Gemini, slowly: the note that Frank
+    is slow must not go out now (review of eea53a1)."""
+    A = load(monkeypatch, tmp_path, ASSIST_FRANK_SLOW_S="0.1", ASSIST_NUDGE_GAP_MS="0")
+
+    class Hub:
+        async def ask_frank(self, mode, text):
+            return StandInHub.ANSWER
+
+        def send(self, m):
+            pass
+
+    class Gemini(FakeWS):
+        async def send(self, text):
+            m = json.loads(text)
+            if "toolResponse" in m:
+                self.sending.set()
+                await self.release.wait()
+            self.sent.append(m)
+
+    async def main():
+        s = A.Session("hi", hub=Hub())
+        s.player = type("Quiet", (), {"playing": lambda self: False})()
+        s.ws, s.closed_error = Gemini(), ConnectionError
+        s.ws.sending, s.ws.release = asyncio.Event(), asyncio.Event()
+        s.waits["f"] = {"name": "frank", "since": time.monotonic() - 1.0, "noted": False}
+        s.pending["f"] = task = asyncio.create_task(s.tool(s.ws, {"id": "f", "name": "frank", "args": REQUEST}))
+        await s.ws.sending.wait()                        # the answer is in; its result is being sent
+        await s.note_slow()
+        s.ws.release.set()
+        await task
+        return s.ws.sent
+
+    sent = asyncio.run(main())
+    assert [m for m in sent if "realtimeInput" in m] == []
+    assert [m["toolResponse"]["functionResponses"][0]["response"]["result"] for m in sent] == [StandInHub.ANSWER]
+
+
+def test_a_conversation_stopped_from_outside_leaves_no_task(monkeypatch, tmp_path):
+    """serve() stopping (SIGTERM) cancels the conversation while a frank call is open: the
+    session's tasks, the call's included, are cancelled and finished with it (review nit on
+    eea53a1: talk() cancelled them only when the session ended by itself)."""
+    async def on_text(ws, n, text):
+        if n == 0:
+            await speak(ws, 0.1)
+            await call(ws, "f", "frank", REQUEST)
+            await complete(ws)
+
+    async def on_response(ws, r):
+        pass
+
+    A, hub, seen = converse_with_frank(monkeypatch, tmp_path, on_text, on_response, hub_delay=None,
+                                       stop_after=1.0, ASSIST_FRANK_SLOW_S="0", ASSIST_IDLE="5")
+    assert len(hub.requests) == 1                        # the call was open
+    assert seen["session_tasks"] == []
+    assert not seen["mic_open"]
 
 
 def test_a_call_gemini_cancels_is_forgotten_and_never_noted(monkeypatch, tmp_path):

@@ -717,11 +717,13 @@ class Session:
             self.touch()
             tasks = [asyncio.create_task(self.receive(ws)), asyncio.create_task(self.microphone(ws)),
                      asyncio.create_task(self.watch())]
-            await self.done.wait()
-            left = tasks + list(self.pending.values())
-            for t in left:
-                t.cancel()
-            await asyncio.wait(left)         # nothing of this session runs on (results are not read)
+            try:
+                await self.done.wait()
+            finally:                         # also when the conversation is cancelled from outside
+                left = tasks + list(self.pending.values())
+                for t in left:
+                    t.cancel()
+                await asyncio.wait(left)     # nothing of this session runs on (results are not read)
         finally:
             if self.hub is not None:
                 self.hub.send({"type": "session", "state": "closed", "id": self.hub_id})
@@ -785,6 +787,19 @@ class Session:
         self.awaiting = time.monotonic()
         self.touch()
         log("frank: no answer after %.0f s; told the person" % (now - min(w["since"] for w in late)))
+
+    def start_call(self, ws, call):
+        """Run a tool call as a task in self.pending. The task leaves pending when it is done, also
+        when it was cancelled before it started (then tool() never runs, nor its finally)."""
+        cid = call.get("id")
+        t = self.pending[cid] = asyncio.create_task(self.tool(ws, call))
+
+        def done(t):
+            if self.pending.get(cid) is t:
+                del self.pending[cid]
+                self.waits.pop(cid, None)
+                self.touch()
+        t.add_done_callback(done)
 
     def end_waits(self):
         """Goodbye: stop waiting for frank and ask_model answers, so the conversation ends as it
@@ -963,7 +978,7 @@ class Session:
                         if call.get("name") in WAITS:
                             self.waits[call.get("id")] = {"name": call["name"], "since": time.monotonic(),
                                                           "noted": False}
-                        self.pending[call.get("id")] = asyncio.create_task(self.tool(ws, call))
+                        self.start_call(ws, call)
                     if self.last_turn is not None:             # goodbye said: no answer is awaited any more
                         self.end_waits()
                 if "toolCallCancellation" in event:
@@ -972,6 +987,7 @@ class Session:
                         t = self.pending.pop(cid, None)
                         if t:
                             t.cancel()
+                            self.touch()             # the idle time counts from here, not from the call
                             log("session: tool call %s cancelled" % cid)
                 if "goAway" in event:
                     log("session: server going away (%s)" % json.dumps(event["goAway"]))
@@ -1033,6 +1049,7 @@ class Session:
             else:
                 result = {"error": "unknown tool %s" % name}
             result["scheduling"] = scheduling
+            self.waits.pop(cid, None)        # answered: no note about it from here on
             await self.send(ws, {"toolResponse": {"functionResponses": [
                 {"id": cid, "name": name, "response": result}]}})
         finally:
