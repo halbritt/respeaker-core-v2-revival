@@ -2889,6 +2889,116 @@ def test_home_assistant_caps_oversized_body_and_serializes_threads(monkeypatch, 
         srv.server_close()
 
 
+def test_home_assistant_stateless_close_idle_drop_open_retry_and_double_fail(monkeypatch, tmp_path):
+    import http.client
+    import http.server
+    import socketserver
+    H = load_hub(monkeypatch, tmp_path)
+
+    # 1) Stateless server sending Connection: close on every reply (no Mcp-Session-Id) -> initialize once
+    def handle_close(msg, headers, seq):
+        m = msg.get("method")
+        if m == "initialize":
+            out = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": "2025-03-26"}}).encode()
+            return 200, {"Content-Type": "application/json", "Connection": "close"}, out, False
+        if m == "notifications/initialized":
+            return 202, {"Content-Type": "application/json", "Connection": "close"}, b"", False
+        out = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"structuredContent": {"data": {"seq": seq}}}}).encode()
+        return 200, {"Content-Type": "application/json", "Connection": "close"}, out, False
+
+    srv1, st1 = mcp_standin_server(handle_close)
+    try:
+        u1 = tmp_path / "ha-url-1"
+        u1.write_text(f"http://127.0.0.1:{srv1.server_port}/mcp\n")
+        ha1 = H.HomeAssistant(u1)
+        try:
+            assert [ha1.call("ha_get_state", {})["seq"] for _ in range(3)] == [3, 4, 5]
+            assert ha1.session is None and ha1._opened is True
+        finally:
+            ha1.close()
+    finally:
+        srv1.shutdown()
+        srv1.server_close()
+    assert [m for m, _, _ in st1["requests"]] == ["initialize", "notifications/initialized", "tools/call", "tools/call", "tools/call"]
+
+    # 2) Stateless HTTP/1.1 keep-alive server that silently drops socket while idle & once during open(), plus double-failure raise
+    reqs = []
+    mode = {"drop_after_id": None, "fail_init_left": 0, "fail_all": False}
+
+    class IdleDropHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            msg = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            m = msg.get("method")
+            reqs.append(m)
+            if mode["fail_all"] or (m == "initialize" and mode["fail_init_left"] > 0):
+                if m == "initialize" and mode["fail_init_left"] > 0:
+                    mode["fail_init_left"] -= 1
+                self.close_connection = True
+                return
+            if m == "initialize":
+                body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}).encode()
+                code = 200
+            elif m == "notifications/initialized":
+                body, code = b"", 202
+            else:
+                body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"structuredContent": {"data": {"n": len(reqs)}}}}).encode()
+                code = 200
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            if mode["drop_after_id"] == len(reqs):
+                # Silently close socket after sending response without advertising Connection: close
+                self.close_connection = True
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+    class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    srv2 = Server(("127.0.0.1", 0), IdleDropHandler)
+    threading.Thread(target=srv2.serve_forever, daemon=True).start()
+    try:
+        u2 = tmp_path / "ha-url-2"
+        u2.write_text(f"http://127.0.0.1:{srv2.server_port}/mcp\n")
+        ha2 = H.HomeAssistant(u2)
+        try:
+            mode["fail_init_left"] = 1  # dead socket during initial open() retries cleanly
+            assert ha2.call("t1", {})["n"] == 4
+            assert reqs.count("initialize") == 2
+            # Warm call reuses same socket (initialize count unchanged), then server silently drops after response 5
+            mode["drop_after_id"] = 6
+            assert ha2.call("t2", {})["n"] == 5
+            assert ha2.call("t3", {})["n"] == 6
+            assert reqs.count("initialize") == 2
+            time.sleep(0.05)  # allow FIN on idle socket -> hits dead socket -> retries open() + t4
+            assert ha2.call("t4", {})["n"] == 9
+            assert reqs.count("initialize") == 3
+            assert ha2.call("t5", {})["n"] == 10  # warm again after recovery
+            assert reqs.count("initialize") == 3
+            # Dead socket encountered inside open() itself (when _opened=False) also retries cleanly
+            mode["drop_after_id"] = 11
+            assert ha2.call("t5b", {})["n"] == 11
+            ha2._opened = False
+            time.sleep(0.05)
+            assert ha2.call("t5c", {})["n"] == 14
+            # Double failure must raise
+            mode["fail_all"] = True
+            with pytest.raises((OSError, http.client.HTTPException, RuntimeError)):
+                ha2.call("t6", {})
+        finally:
+            ha2.close()
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+
+
 BAD_HOME = [
     ("HUB_HOME", "yes"), ("HUB_HOME_AREA", "a\nb"), ("HUB_HOME_ACT_DOMAINS", "lock"),
     ("HUB_HOME_ACT_DOMAINS", "hassio"), ("HUB_HOME_ACT_DOMAINS", "bad.domain"),

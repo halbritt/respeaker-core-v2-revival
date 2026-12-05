@@ -72,7 +72,7 @@ class HomeAssistant:
         self._scheme, self._host, self._port = parts.scheme, parts.hostname, parts.port
         self._path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
         self.timeout, self.session, self.n = timeout, None, 0
-        self._conn, self._lock = None, threading.RLock()
+        self._conn, self._opened, self._lock = None, False, threading.RLock()
 
     def _connect(self):
         if self._conn is None:
@@ -91,7 +91,7 @@ class HomeAssistant:
     def close(self):
         with self._lock:
             self._drop_conn()
-            self.session = None
+            self.session, self._opened = None, False
 
     def request(self, method, params=None, notification=False):
         with self._lock:
@@ -136,16 +136,17 @@ class HomeAssistant:
 
     def open(self):
         with self._lock:
-            self.session = None
+            self.session, self._opened = None, False
             self.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                                         "clientInfo": {"name": "rsp-hub", "version": "0"}})
             self.request("notifications/initialized", notification=True)
+            self._opened = True
 
     def call(self, name, arguments):
         with self._lock:
-            if self.session is None:
-                self.open()
             try:
+                if not self._opened:
+                    self.open()
                 reply = self.request("tools/call", {"name": name, "arguments": arguments})
             except (OSError, http.client.HTTPException, ValueError, RuntimeError):
                 self.close()                    # the socket or MCP session may have expired: once more
