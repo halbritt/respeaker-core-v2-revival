@@ -150,7 +150,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.runtime_data = runtime
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = runtime
     _register_services(hass)
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException:
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        if not hass.data.get(DOMAIN) and hass.services.has_service(DOMAIN, SERVICE_START_CONVERSATION):
+            hass.services.async_remove(DOMAIN, SERVICE_START_CONVERSATION)
+        await client.async_stop_client()
+        raise
     return True
 
 

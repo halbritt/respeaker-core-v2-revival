@@ -1,6 +1,7 @@
 """End-to-end tests for ha/custom_components/rsp_voice against a real TCP WebSocket hub."""
 from __future__ import annotations
 
+import abc
 import asyncio
 import importlib
 import json
@@ -158,6 +159,7 @@ def _make_stub_modules(
 
     core_mod.HomeAssistant = HomeAssistant  # type: ignore[attr-defined]
     core_mod.ServiceCall = ServiceCall  # type: ignore[attr-defined]
+    core_mod.callback = lambda fn: fn  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "homeassistant.core", core_mod)
 
     ce_mod = types.ModuleType("homeassistant.config_entries")
@@ -402,19 +404,40 @@ def _make_stub_modules(
     class AssistSatelliteAnnouncement:
         message: str = ""
         media_id: str = ""
+        original_media_id: str | None = None
+        tts_token: str | None = None
+        media_id_source: str | None = None
         preannounce_media_id: str | None = None
-        extra_system_prompt: str | None = None
+
+    @dataclass
+    class AssistSatelliteConfiguration:
+        available_wake_words: list[Any]
+        active_wake_words: list[str]
+        max_active_wake_words: int
 
     class AssistSatelliteEntityFeature(IntFlag):
         ANNOUNCE = 1
         START_CONVERSATION = 2
 
-    class AssistSatelliteEntity(Entity):
+    class AssistSatelliteEntity(Entity, abc.ABC):
         @property
         def state(self) -> str:
             return "idle"
 
+        @abc.abstractmethod
+        def async_get_configuration(self) -> AssistSatelliteConfiguration:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        async def async_set_configuration(self, config: AssistSatelliteConfiguration) -> None:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        def on_pipeline_event(self, event: Any) -> None:
+            raise NotImplementedError
+
     as_mod.AssistSatelliteAnnouncement = AssistSatelliteAnnouncement  # type: ignore[attr-defined]
+    as_mod.AssistSatelliteConfiguration = AssistSatelliteConfiguration  # type: ignore[attr-defined]
     as_mod.AssistSatelliteEntity = AssistSatelliteEntity  # type: ignore[attr-defined]
     as_mod.AssistSatelliteEntityFeature = AssistSatelliteEntityFeature  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "homeassistant.components.assist_satellite", as_mod)
@@ -763,13 +786,31 @@ def test_assist_satellite_announce_and_start_conversation(ha_env) -> None:
                         {"entity_id": sat.entity_id, "message": "quiet check"},
                     )
 
-                await sat.async_start_conversation(
-                    AssistSatelliteAnnouncement(message="Check garage", extra_system_prompt="Garage prompt")
+                await sat.async_internal_start_conversation(
+                    start_message="Check garage",
+                    extra_system_prompt="Garage prompt",
                 )
                 assert hub.received[-1]["type"] == "ha_start"
                 assert hub.received[-1]["text"] == "Check garage"
                 assert hub.received[-1]["prompt"] == "Garage prompt"
                 assert hub.received[-1]["listen"] is True
+
+                with pytest.raises(HomeAssistantError, match="start_message"):
+                    await sat.async_internal_start_conversation(start_message="   ")
+
+                sat._extra_system_prompt = "Fallback prompt"
+                await sat.async_start_conversation(AssistSatelliteAnnouncement(message="Check front"))
+                assert hub.received[-1]["text"] == "Check front"
+                assert hub.received[-1]["prompt"] == "Fallback prompt"
+
+                from homeassistant.components.assist_satellite import AssistSatelliteConfiguration
+
+                cfg = sat.async_get_configuration()
+                assert isinstance(cfg, AssistSatelliteConfiguration)
+                assert cfg.available_wake_words == [] and cfg.active_wake_words == [] and cfg.max_active_wake_words == 0
+                with pytest.raises(HomeAssistantError, match="Wake word"):
+                    await sat.async_set_configuration(cfg)
+                assert sat.on_pipeline_event({"type": "run-end"}) is None
             finally:
                 await pkg.async_unload_entry(hass, entry)
 
@@ -994,5 +1035,86 @@ def test_prereview_fixes_midplay_state_timeout_enum_target_and_translations(
                 assert hub.received[-1]["text"] == "Targeted by area"
             finally:
                 await pkg.async_unload_entry(hass, entry)
+
+    asyncio.run(_run())
+
+
+def test_neon_review_cleanups_expires_gain_cleanup_and_future_gc(
+    ha_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify expires_in timeout floor, finite gain guard, setup cleanup, and future GC."""
+    hass, pkg, setup_hub = ha_env
+    import gc
+    import homeassistant.config_entries as ha_ce
+    from custom_components.rsp_voice.client import RspVoiceConnectionError
+
+    client_mod = importlib.import_module("custom_components.rsp_voice.client")
+    orig_init = client_mod.RspVoiceClient.__init__
+
+    def _short_start_timeout(self, *args, **kwargs):
+        kwargs.setdefault("start_timeout", 0.05)
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(client_mod.RspVoiceClient, "__init__", _short_start_timeout)
+
+    async def _run() -> None:
+        async with StandInHub() as hub:
+            async def _slow_start(ws: Any, msg: dict[str, Any]) -> None:
+                await asyncio.sleep(0.15)
+                await ws.send(json.dumps({"type": "start_state", "id": msg["id"], "outcome": "speaking"}))
+
+            async def _drop_before_playing(ws: Any, msg: dict[str, Any]) -> None:
+                await ws.close()
+
+            hub.start_handler = _slow_start
+            hub.play_handler = _drop_before_playing
+            entry, _ = await setup_hub(hub)
+            client = entry.runtime_data.client
+            try:
+                # Item 3: expires_in=1 gives wait_s >= 6.0s (> 0.05s start_timeout), so 0.15s reply succeeds
+                res = await client.async_start("Delayed start", expires_in=1)
+                assert res["outcome"] == "speaking"
+
+                # Item 4: non-finite or bool gain values are ignored
+                client._apply_fields({"gain": 0.42})
+                client._apply_fields({"gain": float("nan")})
+                client._apply_fields({"gain": float("inf")})
+                client._apply_fields({"gain": True})
+                assert client.gain == 0.42
+
+                # Item 6: async_play(wait_for_finish=True) failing on drop leaves no unretrieved Future exception
+                loop_errors: list[dict[str, Any]] = []
+                loop = asyncio.get_running_loop()
+                prev_handler = loop.get_exception_handler()
+                loop.set_exception_handler(lambda _lp, ctx: loop_errors.append(ctx))
+                try:
+                    with pytest.raises(RspVoiceConnectionError):
+                        await client.async_play("http://127.0.0.1:8123/drop.mp3", wait_for_finish=True)
+                    gc.collect()
+                    await asyncio.sleep(0.02)
+                    assert not [e for e in loop_errors if "Future exception was never retrieved" in str(e.get("message", ""))]
+                finally:
+                    loop.set_exception_handler(prev_handler)
+            finally:
+                await pkg.async_unload_entry(hass, entry)
+
+        # Item 5: async_forward_entry_setups failure cleans up hass.data and stops client
+        async with StandInHub() as hub2:
+            bad_entry = ha_ce.ConfigEntry("entry-fail", {"url": hub2.url, "token": hub2.token, "name": "Fail"})
+            orig_forward = hass.config_entries.async_forward_entry_setups
+
+            async def _boom(entry_obj: Any, platforms: Any) -> None:
+                raise RuntimeError("platform setup failed")
+
+            monkeypatch.setattr(hass.config_entries, "async_forward_entry_setups", _boom)
+            try:
+                with pytest.raises(RuntimeError, match="platform setup failed"):
+                    await pkg.async_setup_entry(hass, bad_entry)
+                assert "entry-fail" not in hass.data.get("rsp_voice", {})
+                assert bad_entry.runtime_data.client.hub_connected is False
+                assert bad_entry.runtime_data.client._task is None
+                assert not hass.services.has_service("rsp_voice", "start_conversation")
+            finally:
+                monkeypatch.setattr(hass.config_entries, "async_forward_entry_setups", orig_forward)
 
     asyncio.run(_run())

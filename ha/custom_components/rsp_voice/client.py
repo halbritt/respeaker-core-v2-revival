@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -278,8 +279,10 @@ class RspVoiceClient:
             self.mute = bool(msg["mute"])
         if "chime" in msg:
             self.chime = bool(msg["chime"])
-        if "gain" in msg and isinstance(msg["gain"], (int, float)):
-            self.gain = min(MAX_GAIN, max(0.0, float(msg["gain"])))
+        if "gain" in msg:
+            g = msg["gain"]
+            if isinstance(g, (int, float)) and not isinstance(g, bool) and math.isfinite(g):
+                self.gain = min(MAX_GAIN, max(0.0, float(g)))
         if "room_sensors" in msg:
             self.room_sensors = bool(msg["room_sensors"])
         if "speech" in msg:
@@ -319,6 +322,15 @@ class RspVoiceClient:
         if fut is not None and not fut.done():
             fut.set_result(msg)
 
+    @staticmethod
+    def _pop_consume_future(
+        waiters: dict[str, asyncio.Future[dict[str, Any]]],
+        rid: str,
+    ) -> None:
+        fut = waiters.pop(rid, None)
+        if fut is not None and fut.done() and not fut.cancelled():
+            _ = fut.exception()
+
     def _fail_pending(self, reason: str) -> None:
         for waiters in (self._play_started, self._play_finished, self._start_waiters, self._set_waiters):
             for rid in list(waiters):
@@ -348,7 +360,7 @@ class RspVoiceClient:
         except TimeoutError as err:
             raise RspVoiceCommandError(f"Timed out waiting for rsp-hub ({payload['type']})") from err
         finally:
-            waiters.pop(rid, None)
+            self._pop_consume_future(waiters, rid)
 
     async def async_play(
         self,
@@ -398,8 +410,8 @@ class RspVoiceClient:
                 raise RspVoiceCommandError(done_msg.get("error") or f"Playback {done_msg.get('outcome') or 'failed'}")
             return done_msg
         finally:
-            self._play_started.pop(rid, None)
-            self._play_finished.pop(rid, None)
+            self._pop_consume_future(self._play_started, rid)
+            self._pop_consume_future(self._play_finished, rid)
 
     async def async_stop(self) -> None:
         """Send ha_stop to interrupt active playback."""
@@ -431,7 +443,8 @@ class RspVoiceClient:
             "listen": bool(listen),
             "expires_in": int(expires_in),
         }
-        msg = await self._send_and_wait(payload, self._start_waiters, timeout or self._start_timeout)
+        wait_s = timeout if timeout is not None else max(self._start_timeout, float(expires_in) + 5.0)
+        msg = await self._send_and_wait(payload, self._start_waiters, wait_s)
         outcome = msg.get("outcome")
         if outcome != "speaking":
             raise RspVoiceCommandError(msg.get("error") or f"Start {outcome or 'failed'}")
