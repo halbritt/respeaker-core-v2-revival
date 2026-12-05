@@ -26,7 +26,8 @@ Status: works on one board. Not yet rebuilt from scratch end to end; see "Known 
 | Path | Contents |
 |---|---|
 | `board/` | Runtime: `rsp-stt.py`, its settings and unit, the ODAS config, `rsp-aec.cc` (echo canceller), `rsp-record`, `rsp-replay`, `rsp-listen`, `rsp-leds`, `rsp-assistant` (voice assistant) |
-| `hub/` | `rsp-hub`: enrichment for the voice assistant (location, forecast, agenda, suggestions), runs on the workstation |
+| `hub/` | `rsp-hub`: enrichment (location, forecast, agenda, suggestions), Home Assistant device control and integration bridge; runs on the workstation |
+| `ha/` | `ha/custom_components/rsp_voice`: Home Assistant integration for speaker playback, announcements, conversation starts and board controls |
 | `newos/port/` | Board device tree, kernel patches (`0001` AC108 driver port, `0002` output gain control for the SoC codec), reference sources |
 | `newos/mk-sd-image.sh` | Assembles the SD image from an Armbian rootfs plus our kernel, dtb and services |
 | `newos/overlay/`, `newos/debug-initrd/` | Boot safety net and bring-up tools |
@@ -393,6 +394,44 @@ journalctl --user -u rsp-hub -f         # facts, suggestions, nudges and what be
 
 Measured 2026-12-04: one gather (location, forecast, 36 h of two calendars, suggestions from
 the local model) takes 2.7 s and is repeated every 5 minutes, so sessions never wait for it.
+
+### Home Assistant
+
+- **Spoken home control and state queries (`HUB_HOME=1`).** `rsp-assistant` calls its `home` tool,
+  which asks `rsp-hub` to query or act through Home Assistant's MCP server over one persistent HTTP
+  session (`Mcp-Session-Id`). Actions run only on Assist-exposed entities in
+  `HUB_HOME_ACT_DOMAINS` (`light,climate,fan,humidifier,media_player,scene,todo`), explicit switch
+  entity IDs in `HUB_HOME_SWITCHES`, and explicit script IDs in `HUB_HOME_SCRIPTS`. State queries
+  read `HUB_HOME_READ_DOMAINS` (`lock,binary_sensor,sensor,weather,person`). Denied domains (`hassio`,
+  `homeassistant`, `automation`, `update`, `alarm_control_panel`, and write actions on `lock`) are
+  refused in Python before calling Home Assistant. When the speaker names no room, `HUB_HOME_AREA`
+  picks the default area (for example `kitchen` or `study`), matching slugs and display names; only
+  an explicit "all rooms", "everywhere" or "whole home" expands to the whole house (`area="all"`).
+  Room sweeps skip `*grow_light*` and globs in `HUB_HOME_EXCLUDE`, and target individual exposed
+  lights rather than light groups. `prefetch` carries no entity or room list, and `rsp-hub` logs only
+  the request id, domain, action, entity count, verdict and duration, never spoken words or entity
+  names.
+- **Speaker, announcements and started conversations (`ha/custom_components/rsp_voice`).** Copy
+  `ha/custom_components/rsp_voice` into Home Assistant's `custom_components/` directory, set
+  `HUB_HA_CLIENT_TOKEN_FILE` to a separate mode-600 token file (not `HUB_TOKEN_FILE`), configure
+  `HUB_HA_START_QUIET` (`22:00-07:00`), `HUB_HA_ROOM_SENSORS` (`0`, off by default) and
+  `HUB_HA_MEDIA_ORIGIN`, and add the integration in Home Assistant at `ws://<hub>:8765`.
+  - *Announcements (`media_player` and `assist_satellite`, `script.announce` compatible).* Signed
+    media URLs are fetched from the allowed origin without redirects, transcoded by `rsp-hub` with
+    `ffmpeg` to 16 kHz mono PCM, and scaled on the board to at most `0.65` gain so the 5 V
+    amplifier does not clip. The board suppresses wakes during playback and clears trailing wakes at
+    the end; `media_player` reports `playing` when sound starts and `idle` once drained.
+  - *Started conversations (`rsp_voice.start_conversation` and `assist_satellite`).* With
+    `listen: true`, the board speaks the prompt and keeps a 20 s listen window with tools including
+    `home`; with `listen: false`, it speaks once with the mic silenced and closes right after the
+    turn. Home Assistant starts bypass Frank's `re` tracking and rate limits, and obey
+    `HUB_HA_START_QUIET`.
+  - *Controls, battery-board offline state and privacy.* `select` changes the default background
+    model, `switch` toggles mute (`DND`, blocking wakes, playback and starts) and chimes, and
+    speaker volume scales within `0..0.65`. When the board disconnects, its `_online` sensor reports
+    `off` (staying available) while control, speaker and room entities become `unavailable`. When
+    `HUB_HA_ROOM_SENSORS=1`, `room_activity` forwards only boolean speech and azimuth (`0..359`),
+    never transcripts.
 
 ### LED ring
 

@@ -1059,7 +1059,6 @@ class Session:
         finally:
             if self.hub is not None:
                 self.hub.send({"type": "session", "state": "closed", "id": self.hub_id})
-                self.report_state("idle")
             await close_quietly(ws)
 
     def offer(self, m):

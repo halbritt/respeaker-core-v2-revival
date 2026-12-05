@@ -43,7 +43,7 @@ BASH_TARGETS = [
 
 
 def discover_repo_scripts() -> tuple[list[str], list[str], list[str]]:
-    """Walk non-ignored files in board/, newos/, tools/, tests/ for Python, sh, and bash scripts."""
+    """Walk non-ignored files in board/, ha/, hub/, newos/, tools/, tests/ for Python, sh, and bash scripts."""
     res = subprocess.run(
         [
             "git",
@@ -56,6 +56,7 @@ def discover_repo_scripts() -> tuple[list[str], list[str], list[str]]:
             "--exclude-standard",
             "--",
             "board",
+            "ha",
             "hub",
             "newos",
             "tools",
@@ -167,6 +168,8 @@ def test_f2_t2_script_discovery_covers_every_shebang_and_extension(tmp_path: Pat
     assert set(PYTHON_TARGETS).issubset(set(py_files))
     assert set(POSIX_SHELL_TARGETS).issubset(set(sh_files))
     assert set(BASH_TARGETS).issubset(set(bash_files))
+    assert "ha/custom_components/rsp_voice/__init__.py" in py_files
+    assert "ha/custom_components/rsp_voice/client.py" in py_files
 
 
 def test_f2_t2_rsp_stt_imports_when_audioop_absent_and_numpy_present(
