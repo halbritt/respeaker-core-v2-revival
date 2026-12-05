@@ -552,8 +552,16 @@ class FrankBridge:
 
     @staticmethod
     async def send(writer, msg):
+        """One line, as hub/rsp-frank-bridge.md has it: compact JSON in UTF-8. The longest, a
+        request with 600 characters of words and 600 of re.text, stays within BRIDGE_LINE_MAX
+        (escaped, characters outside the BMP would take 12 bytes each). A string that has no
+        UTF-8 form, a lone surrogate in the words, goes escaped as before; the bridge refuses it."""
         try:
-            writer.write(json.dumps(msg).encode() + b"\n")
+            data = json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode()
+        except UnicodeEncodeError:
+            data = json.dumps(msg, separators=(",", ":")).encode()
+        try:
+            writer.write(data + b"\n")
             await writer.drain()
         except OSError:
             raise BridgeDown("closed") from None
@@ -1054,12 +1062,14 @@ class FrankStarts:
     async def ask(self, sid, text, writer, t0, deadline):
         """Send the board the start and wait for its start_result until the deadline. Only a
         start the board began to say counts toward the limits and is kept for replies."""
+        left = round(deadline - START_BOARD_EARLY - time.monotonic(), 1)     # the board's time
+        if left < 0.1:                          # only after a stall: a start it could not say
+            return "failed", None, "the board did not say it (no time left to ask it)"
         board = self.hub.speaker()
         p = self.pending = Start(sid, text, board, writer, t0)
         got = None
         try:
-            msg = {"type": "start", "id": sid, "from": "frank", "text": text,
-                   "expires_in": round(deadline - START_BOARD_EARLY - time.monotonic(), 1)}
+            msg = {"type": "start", "id": sid, "from": "frank", "text": text, "expires_in": left}
             try:
                 await asyncio.wait_for(board.send(json.dumps(msg)), max(0.0, deadline - time.monotonic()))
             except asyncio.TimeoutError:

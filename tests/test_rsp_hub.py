@@ -1255,16 +1255,18 @@ class FakeBridge:
     number is a pause, "close" closes), answers status questions, and notes the id of every
     connection the hub closed (which cancels the request at the bridge). An attending connection
     is kept (or refused, as an older bridge does): the test sends start lines on it and reads the
-    hub's result lines."""
+    hub's result lines. Like the bridge, it reads lines of at most 8 KiB and refuses a longer one."""
 
     def __init__(self, path, script=(), status=None, refuse_attend=False):
         self.path, self.script = path, list(script)
         self.status = status
         self.requests, self.closed, self.server = [], [], None
         self.refuse_attend, self.attends, self.attend_ends, self.results = refuse_attend, [], 0, asyncio.Queue()
+        self.sizes = []                                         # the bytes of each first line, newline included
 
     async def start(self):
-        self.server = await asyncio.start_unix_server(self.handle, self.path)
+        # the bridge's own limit (MAX_HUB_LINE in hub/rsp-frank-bridge), set the same way
+        self.server = await asyncio.start_unix_server(self.handle, self.path, limit=8192)
         return self
 
     async def stop(self):
@@ -1275,7 +1277,14 @@ class FakeBridge:
     async def handle(self, reader, writer):
         m = {}
         try:
-            line = await reader.readline()
+            try:
+                line = await reader.readline()
+            except ValueError:                                  # over the limit: the bridge's answer
+                self.sizes.append(None)
+                writer.write(b'{"type":"refused","id":null,"reason":"bad_request"}\n')
+                await writer.drain()
+                return
+            self.sizes.append(len(line))
             if not line:                                        # the hub closed before a request
                 self.closed.append(None)
                 return
@@ -2651,4 +2660,73 @@ def test_a_line_the_hub_cannot_read_drops_the_attending_connection(monkeypatch, 
     err = capsys.readouterr().err
     assert [l for l in err.splitlines() if l.startswith("Frank starts")] == [
         "Frank starts: attending the bridge", "Frank starts: attending connection lost (protocol error)"]
+    assert_start_private(err)
+
+
+def test_the_longest_request_with_re_fits_the_bridges_line_limit(monkeypatch, tmp_path, capsys, bridge_path):
+    """600 characters of words and 600 of re.text, all outside the BMP: the line goes as compact
+    UTF-8 (hub/rsp-frank-bridge.md) and stays within the bridge's 8 KiB, so the stand-in bridge,
+    which refuses a longer line as the bridge does, takes it. Escaped, it would be 14.6 KiB."""
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path)
+    words, reply_to = "\U0001f600" * 600, {"id": sid(1), "text": "\U0001f601" * 600}
+
+    async def main():
+        fb = await FakeBridge(bridge_path, [ACCEPTED, {"type": "answer", "id": ID, "text": BRIDGE_ANSWER}]).start()
+        got = await hub.bridge.request(uuid.uuid4().hex, "ask", words, 30, H.FrankTrace("r1", "ask"), reply_to)
+        await fb.stop()
+        return fb, got
+
+    fb, got = asyncio.run(main())
+    assert got == {"kind": "answer", "text": BRIDGE_ANSWER}
+    assert fb.requests[0]["text"] == words and fb.requests[0]["re"] == reply_to
+    assert fb.sizes[0] <= H.BRIDGE_LINE_MAX
+    assert_private(capsys.readouterr().err)
+
+
+def test_every_line_to_the_bridge_is_compact_utf8(monkeypatch, tmp_path):
+    """request, status, attend and result all go through FrankBridge.send. A string without a
+    UTF-8 form (a lone surrogate in the words) goes escaped, as before, for the bridge to refuse."""
+    H = load_hub(monkeypatch, tmp_path)
+
+    class Writer:
+        def __init__(self):
+            self.data = b""
+
+        def write(self, data):
+            self.data += data
+
+        async def drain(self):
+            pass
+
+    def line(msg):
+        w = Writer()
+        asyncio.run(H.FrankBridge.send(w, msg))
+        return w.data
+
+    assert line({"type": "attend"}) == b'{"type":"attend"}\n'
+    assert line({"type": "result", "id": sid(1), "outcome": "too_soon", "retry_at": "2026-12-05T07:00:00-08:00"}) == (
+        b'{"type":"result","id":"%s","outcome":"too_soon","retry_at":"2026-12-05T07:00:00-08:00"}\n' % sid(1).encode())
+    assert line({"text": "caf\u00e9 \U0001f600"}) == '{"text":"caf\u00e9 \U0001f600"}\n'.encode()
+    assert line({"text": "a\ud800b"}) == b'{"text":"a\\ud800b"}\n'
+
+
+def test_a_start_with_no_time_left_for_the_board_is_failed_without_asking(monkeypatch, tmp_path, capsys, bridge_path):
+    """After a stall the board's time (expires_in) could be over before it is asked: the start is
+    failed at once and the board gets nothing, never an expires_in of zero or less."""
+    H, hub, clock = start_hub(monkeypatch, tmp_path, bridge_path)
+    monkeypatch.setattr(H, "START_BOARD_EARLY", 3.0)               # as if the loop had stalled for 3 s
+    board = join(hub, StartBoard(hub))
+
+    async def main():
+        fb = await FakeBridge(bridge_path).start()
+        task = await attending(hub, fb)
+        await fb.start_line(sid(1), ttl_s=3)
+        result = await fb.result()
+        await stop(fb, task)
+        return result
+
+    assert asyncio.run(main()) == {"type": "result", "id": sid(1), "outcome": "failed"}
+    assert board.sent == [] and hub.starts.pending is None and hub.starts.counted == []
+    err = capsys.readouterr().err
+    assert start_lines(err) == ["Frank start 01010101: 9 words; the board did not say it (no time left to ask it)"]
     assert_start_private(err)
