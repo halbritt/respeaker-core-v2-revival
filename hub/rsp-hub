@@ -1358,7 +1358,17 @@ class HomeControl:
 
     def refresh(self, ha):
         areas_res = ha.call("ha_list_floors_areas", {"area_fields": ["area_id", "name", "aliases"]})
-        area_list = areas_res if isinstance(areas_res, list) else (areas_res or {}).get("areas", [])
+        if isinstance(areas_res, list):
+            area_list = areas_res
+        else:
+            areas_map = areas_res if isinstance(areas_res, dict) else {}
+            area_list = []
+            for floor in (areas_map.get("floors") or []):
+                if isinstance(floor, dict):
+                    area_list.extend(floor.get("areas") or [])
+            area_list.extend(areas_map.get("unassigned_areas") or [])
+            area_list.extend(areas_map.get("orphaned_areas") or [])
+            area_list.extend(areas_map.get("areas") or [])
         areas, area_labels = {}, {}
         for item in area_list:
             if not isinstance(item, dict):
@@ -1385,7 +1395,7 @@ class HomeControl:
         for dom in domains:
             res = ha.call("ha_search", {
                 "domain_filter": dom, "include_hidden": False, "limit": 200,
-                "result_fields": ["entity_id", "friendly_name", "state", "area", "aliases"],
+                "result_fields": ["entity_id", "friendly_name", "state", "area", "aliases", "is_group"],
             }) or {}
             for row in res.get("entities", []):
                 eid = str(row.get("entity_id") or "").strip().lower()

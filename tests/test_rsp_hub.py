@@ -2950,10 +2950,15 @@ class HomeFakeHA:
     def __init__(self, delay=0.0):
         self.delay = delay
         self.calls = []
-        self.areas = [
-            {"area_id": "suite_2", "name": "Guest Suite", "aliases": ["guest room"]},
-            {"area_id": "sunroom", "name": "Sunroom", "aliases": []},
+        self.floors = [
+            {"floor_id": "main", "name": "Main", "areas": [
+                {"area_id": "suite_2", "name": "Guest Suite", "aliases": ["guest room"], "floor_id": "main"},
+            ]},
         ]
+        self.unassigned_areas = [
+            {"area_id": "sunroom", "name": "Sunroom", "aliases": [], "floor_id": None},
+        ]
+        self.orphaned_areas = []
         self.exposed = {
             "light.ceiling_a": {"conversation": True},
             "light.ceiling_b": {"conversation": True},
@@ -2998,12 +3003,38 @@ class HomeFakeHA:
             time.sleep(self.delay)
         self.calls.append((name, args))
         if name == "ha_list_floors_areas":
-            return {"areas": self.areas}
+            af = args.get("area_fields")
+            if isinstance(af, str):
+                af = [af]
+            proj = (lambda a: {k: a[k] for k in af if k in a}) if af is not None else dict
+            return {
+                "success": True,
+                "floors": [{**fl, "areas": [proj(a) for a in fl.get("areas", [])]} for fl in self.floors],
+                "unassigned_areas": [proj(a) for a in self.unassigned_areas],
+                "orphaned_areas": [proj(a) for a in self.orphaned_areas],
+            }
         if name == "ha_get_entity":
             return {"exposed_entities": self.exposed, "expose_new_entities": self.expose_new}
         if name == "ha_search":
             dom = args.get("domain_filter")
-            return {"entities": [e for e in self.entities if e["entity_id"].startswith(dom + ".")]}
+            rf = args.get("result_fields")
+            if isinstance(rf, str):
+                rf = [rf]
+            rows = []
+            for e in self.entities:
+                if not e["entity_id"].startswith(dom + "."):
+                    continue
+                if rf is not None:
+                    row = {}
+                    for k in rf:
+                        if k == "is_group":
+                            row[k] = bool(e.get("is_group", False))
+                        elif k in e:
+                            row[k] = e[k]
+                    rows.append(row)
+                else:
+                    rows.append(dict(e))
+            return {"entities": rows}
         if name == "ha_get_state":
             return self.states.get(args["entity_id"], {"state": "unknown", "attributes": {}})
         if name == "ha_call_service":
@@ -3031,6 +3062,7 @@ def test_home_area_slug_sweep_excludes_grow_light_and_exclude_glob(monkeypatch, 
     _, svc_args = ha.calls[-1]
     eids = svc_args["entity_id"].split(",")
     assert set(eids) == {"light.ceiling_a", "light.ceiling_b", "light.desk_lamp", "light.floor_lamp"}
+    assert "light.suite_group" not in eids
     assert "light.plant_grow_light" not in eids
     assert "light.night_accent" not in eids
     assert "light.unexposed_closet" not in eids
@@ -3252,3 +3284,47 @@ def test_home_scene_script_empty_target_unallowlisted_query_and_roomless_climate
     })
     assert verdict == "ok" and ha.calls[-1][1]["entity_id"] == "climate.main_hvac"
     assert ha.calls[-1][1]["data"] == {"hvac_mode": "cool"}
+
+
+def test_home_live_schema_floors_unassigned_orphaned_and_group_sweep(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    ha = HomeFakeHA()
+    ha.orphaned_areas = [{"area_id": "loft", "name": "Loft", "aliases": ["upper loft"], "floor_id": "missing"}]
+    ha.entities.extend([
+        {"entity_id": "light.sunroom_group", "friendly_name": "Sunroom All", "state": "on", "area": "Sunroom", "aliases": [], "is_group": True},
+        {"entity_id": "light.loft_sconce", "friendly_name": "Loft Sconce", "state": "on", "area": "Loft", "aliases": []},
+    ])
+    ha.exposed["light.sunroom_group"] = {"conversation": True}
+    ha.exposed["light.loft_sconce"] = {"conversation": True}
+
+    policy, _ = H.configured_home({"HUB_HOME": "1", "HUB_HOME_AREA": "suite_2"})
+    ctrl = H.HomeControl(policy)
+    ctrl.refresh(ha)
+
+    search_calls = [args for name, args in ha.calls if name == "ha_search"]
+    assert search_calls and all("is_group" in c["result_fields"] for c in search_calls)
+    assert "guest room" in ctrl.catalog.areas
+    assert "sunroom" in ctrl.catalog.areas
+    assert "upper loft" in ctrl.catalog.areas
+    by_id = {e.entity_id: e for e in ctrl.catalog.entities}
+    assert by_id["light.suite_group"].is_group is True
+    assert by_id["light.ceiling_a"].is_group is False
+    assert by_id["light.sunroom_group"].is_group is True
+    assert by_id["light.sunroom_spot"].is_group is False
+
+    # Floor-assigned room sweep skips is_group=True light group and actuates only member lights
+    ha.calls.clear()
+    res, verdict, count = ctrl.execute(ha, {"mode": "act", "domain": "light", "action": "turn_off", "area": "Guest Suite"})
+    assert verdict == "ok" and count == 5
+    eids = set(ha.calls[-1][1]["entity_id"].split(","))
+    assert "light.suite_group" not in eids
+    assert {"light.ceiling_a", "light.ceiling_b", "light.night_accent", "light.desk_lamp", "light.floor_lamp"} == eids
+
+    # Unassigned area and orphaned area are resolved and group is skipped in unassigned area sweep
+    ha.calls.clear()
+    res, verdict, count = ctrl.execute(ha, {"mode": "act", "domain": "light", "action": "turn_off", "area": "Sunroom"})
+    assert verdict == "ok" and count == 1 and ha.calls[-1][1]["entity_id"] == "light.sunroom_spot"
+
+    ha.calls.clear()
+    res, verdict, count = ctrl.execute(ha, {"mode": "act", "domain": "light", "action": "turn_off", "area": "upper loft"})
+    assert verdict == "ok" and count == 1 and ha.calls[-1][1]["entity_id"] == "light.loft_sconce"
