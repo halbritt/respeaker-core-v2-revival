@@ -1297,7 +1297,19 @@ def test_the_hello_offers_starts(monkeypatch, tmp_path):
         pass
 
     A, hub, played = run_board(monkeypatch, tmp_path, script, StartingGemini())
-    assert hub.hello == {"type": "hello", "token": "t", "client": "rsp-assistant", "starts": True}
+    assert hub.hello == {
+        "type": "hello",
+        "token": "t",
+        "client": "rsp-assistant",
+        "starts": True,
+        "home_play": True,
+        "state": "idle",
+        "models": list(A.MODELS),
+        "default_model": A.default_model(),
+        "mute": False,
+        "chime": False,
+        "gain": 0.65,
+    }
 
 
 def test_a_start_says_franks_message_then_listens_as_after_any_reply(monkeypatch, tmp_path, capsys):
@@ -2075,3 +2087,267 @@ def test_home_cancellation_and_goodbye_end_waits(monkeypatch, tmp_path, capsys):
     assert box["waits_after_cancel"] == {}
     assert s.pending == {} and s.waits == {}
     assert "home: cancelled, the conversation ended (" in capsys.readouterr().err
+
+
+def test_hub_pcm_playback_scales_gain_and_handles_played_stopped_and_bad_chunks(monkeypatch, tmp_path):
+    """16 kHz hub PCM playback clamps gain <= 0.65 (preserving odd-byte framing), emits playing -> played,
+    supports play_stop -> stopped, and reports failed on invalid base64 chunks."""
+    tone = np.full(1600, 32767, dtype="<i2").tobytes()
+    split = len(tone) // 2 + 1  # deliberate odd byte split across two play_chunk messages
+
+    async def script(A, hub, tap, sse):
+        await hub.ws.send(json.dumps({"type": "play_start", "id": "p1", "chime": True, "announce": True}))
+        await until(lambda: hub.of("play_result", id="p1", outcome="playing"))
+        await hub.ws.send(json.dumps({"type": "play_chunk", "id": "p1",
+                                      "pcm_b64": base64.b64encode(tone[:split]).decode()}))
+        await hub.ws.send(json.dumps({"type": "play_chunk", "id": "p1",
+                                      "pcm_b64": base64.b64encode(tone[split:]).decode()}))
+        await hub.ws.send(json.dumps({"type": "play_end", "id": "p1"}))
+        await until(lambda: hub.of("play_result", id="p1", outcome="played"))
+
+        await hub.ws.send(json.dumps({"type": "play_start", "id": "p2", "chime": False, "announce": True}))
+        long_pcm = np.full(8000, 20000, dtype="<i2").tobytes()
+        await hub.ws.send(json.dumps({"type": "play_chunk", "id": "p2",
+                                      "pcm_b64": base64.b64encode(long_pcm).decode()}))
+        await until(lambda: hub.of("play_result", id="p2", outcome="playing"))
+        await hub.ws.send(json.dumps({"type": "play_stop", "id": "p2"}))
+        await until(lambda: hub.of("play_result", id="p2", outcome="stopped"))
+
+        await hub.ws.send(json.dumps({"type": "play_start", "id": "p3", "chime": False, "announce": False}))
+        await hub.ws.send(json.dumps({"type": "play_chunk", "id": "p3", "pcm_b64": "!!!not-base64!!!"}))
+        await until(lambda: hub.of("play_result", id="p3", outcome="failed"))
+        await until(lambda: [m["state"] for _, m in hub.of("board_state")][-1] == "idle")
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, StartingGemini(), ASSIST_GAIN="0.95")
+    assert A.GAIN == 0.65 and A.current_gain() == 0.65
+    assert has(played, pcm(A, A.START_CHIME))
+    assert np.abs(played).max() <= int(32767 * 0.65) + 1
+    assert np.abs(played).max() >= 19000
+    assert [m["outcome"] for _, m in hub.of("play_result", id="p1")] == ["playing", "played"]
+    assert [m["outcome"] for _, m in hub.of("play_result", id="p2")] == ["playing", "stopped"]
+    assert [m["outcome"] for _, m in hub.of("play_result", id="p3")] == ["failed"]
+    assert [m["state"] for _, m in hub.of("board_state")][:4] == ["playing", "idle", "playing", "idle"]
+
+
+def test_hub_playback_suppresses_wakes_until_finished(monkeypatch, tmp_path):
+    """Wakes during hub playback or with end_at <= playback end are ignored; a fresh wake works."""
+    g = StartingGemini(bye=True)
+    pcm_chunk = base64.b64encode(np.full(1600, 12000, dtype="<i2").tobytes()).decode()
+
+    async def script(A, hub, tap, sse):
+        await hub.ws.send(json.dumps({"type": "play_start", "id": "pw", "chime": False, "announce": True}))
+        await hub.ws.send(json.dumps({"type": "play_chunk", "id": "pw", "pcm_b64": pcm_chunk}))
+        await until(lambda: hub.of("play_result", id="pw", outcome="playing"))
+        sse.push("utterance", {"text": "computer announce echo", "end_at": time.time()})
+        await asyncio.sleep(0.1)
+        assert g.conns == []
+
+        await hub.ws.send(json.dumps({"type": "play_end", "id": "pw"}))
+        await until(lambda: hub.of("play_result", id="pw", outcome="played"))
+        ended_at = hub.of("play_result", id="pw", outcome="played")[0][0]
+        sse.push("utterance", {"text": "computer stale tail", "end_at": ended_at - 0.1})
+        await asyncio.sleep(0.1)
+        assert g.conns == []
+
+        sse.push("utterance", {"text": "computer hello there", "end_at": time.time() + 0.05})
+        await until(lambda: closed(hub, 1), timeout=4)
+
+    A, hub, _ = run_board(monkeypatch, tmp_path, script, g, ASSIST_IDLE="0.8")
+    assert len(g.conns) == 1
+    assert g.conns[0]["texts"][0][1] == "hello there"
+
+
+def test_play_start_returns_busy_during_session_or_when_muted(monkeypatch, tmp_path):
+    """play_start during an active Gemini session or when muted returns busy without disturbing audio."""
+    g = StartingGemini(bye=False)
+
+    async def script(A, hub, tap, sse):
+        sse.push("utterance", {"text": "computer check status", "end_at": time.time()})
+        await until(lambda: len(g.conns) == 1)
+        await hub.ws.send(json.dumps({"type": "play_start", "id": "pb1", "chime": False, "announce": True}))
+        await until(lambda: hub.of("play_result", id="pb1"))
+        assert hub.of("play_result", id="pb1")[0][1] == {"type": "play_result", "id": "pb1", "outcome": "busy"}
+        await until(lambda: closed(hub, 1), timeout=4)
+
+        await hub.ws.send(json.dumps({"type": "board_set", "id": "m1", "mute": True}))
+        await until(lambda: hub.of("board_set_ack", id="m1"))
+        await hub.ws.send(json.dumps({"type": "play_start", "id": "pb2", "chime": False, "announce": True}))
+        await until(lambda: hub.of("play_result", id="pb2"))
+        assert hub.of("play_result", id="pb2")[0][1] == {"type": "play_result", "id": "pb2", "outcome": "busy"}
+
+    run_board(monkeypatch, tmp_path, script, g, ASSIST_IDLE="0.8")
+
+
+def test_home_start_listen_true_and_false_isolated_from_frank(monkeypatch, tmp_path):
+    """from=home starts support listen=True (tools, 20s idle) and listen=False (silent mic,
+    no barge-in, prompt close without END_CHIME), without linking session open to Frank."""
+    pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+
+    class HomeStartHub(StartingHub):
+        async def handler(self, ws):
+            self.hello = json.loads(await ws.recv())
+            await ws.send(json.dumps({"type": "prefetch", "text": "", "frank": True, "home": True}))
+            self.ws = ws
+            async for raw in ws:
+                m = json.loads(raw)
+                self.got.append((time.time(), m))
+                if m.get("type") == "home":
+                    await ws.send(json.dumps({"type": "home_reply", "id": m["id"], "text": "Front door locked."}))
+
+    class HomeGemini(StartingGemini):
+        async def answer(self, ws):
+            await ws.send(json.dumps({"serverContent": {"inputTranscription": {"text": "lock it"}}}))
+            await call(ws, "h1", "home", {"mode": "query", "domain": "lock", "action": "status"})
+
+        async def handler(self, ws):
+            import websockets
+            c = {"opened": time.time(), "texts": [], "mic": [], "responses": [], "sound_at": None,
+                 "closed_at": None, "answered": False}
+            self.conns.append(c)
+            json.loads(await ws.recv())
+            await ws.send(json.dumps({"setupComplete": {}}))
+            tasks = []
+            try:
+                async for message in ws:
+                    m, now = json.loads(message), time.time()
+                    given = m.get("realtimeInput", {})
+                    if "text" in given:
+                        c["texts"].append((now, given["text"]))
+                        tasks.append(asyncio.create_task(self.say(ws, c, 0.25, delay=0.05)))
+                    elif "audio" in given:
+                        peak = int(np.abs(audio_of(m)).max())
+                        c["mic"].append((now, peak))
+                        if peak == PERSON and not c["answered"]:
+                            c["answered"] = True
+                            tasks.append(asyncio.create_task(self.answer(ws)))
+                    elif "toolResponse" in m:
+                        (r,) = m["toolResponse"]["functionResponses"]
+                        c["responses"].append((now, r))
+                        if r["name"] == "home":
+                            await call(ws, "bye", "end_conversation")
+                            tasks.append(asyncio.create_task(self.say(ws, c, 0.15, delay=0.02)))
+            except websockets.ConnectionClosed:
+                pass
+            finally:
+                for t in tasks:
+                    t.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                c["closed_at"] = time.time()
+
+    def run_case(listen_val, chime_env):
+        sub = tmp_path / str(listen_val)
+        sub.mkdir()
+        tap, sse, hub, g = FakeTap(PERSON if not listen_val else ROOM), FakeEvents(), HomeStartHub(), HomeGemini()
+        monkeypatch.setenv("PATH", f"{fake_aplay(sub)}{os.pathsep}{os.environ['PATH']}")
+        A = load(monkeypatch, sub, ASSIST_TAP=tap.addr, ASSIST_EVENTS=sse.url,
+                 ASSIST_SEARCH="0", ASSIST_WARM_S="0", ASSIST_GAIN="0.6", ASSIST_CHIME=chime_env,
+                 ASSIST_IDLE="8", ASSIST_BARGE="1", **{"ASSIST_HUB_TOKEN": "t"})
+        async def main():
+            async with serve(hub.handler, "127.0.0.1", 0) as hs, serve(g.handler, "127.0.0.1", 0) as gs:
+                A.GEMINI_URL = "ws://127.0.0.1:%d/" % gs.sockets[0].getsockname()[1]
+                A.HUB = "ws://127.0.0.1:%d" % hs.sockets[0].getsockname()[1]
+                board = asyncio.create_task(A.serve())
+                try:
+                    await until(lambda: hub.ws is not None)
+                    await hub.ws.send(json.dumps({"type": "start", "id": "bad", "from": "home",
+                                                  "text": "x", "listen": "nope", "expires_in": 5}))
+                    await until(lambda: hub.of("start_result", id="bad"))
+                    payload = {"type": "start", "id": "hs1", "from": "home", "text": "Garage is open",
+                               "listen": listen_val, "prompt": "Keep it brief.", "expires_in": 5}
+                    await hub.ws.send(json.dumps(payload))
+                    await until(lambda: hub.of("start_result", id="hs1", outcome="speaking"))
+                    if listen_val:
+                        tap.level = PERSON
+                    else:
+                        sse.push("speech_start", {})
+                    await until(lambda: closed(hub, 1), timeout=4)
+                    return time.time()
+                finally:
+                    board.cancel()
+                    await asyncio.gather(board, return_exceptions=True)
+        try:
+            asyncio.run(main())
+        finally:
+            sse.close()
+            tap.srv.close()
+        played_p = sub / "played.raw"
+        played = np.frombuffer(played_p.read_bytes() if played_p.exists() else b"", "<i2")
+        return A, hub, g, played
+
+    A1, hub1, g1, _ = run_case(True, "0")
+    assert hub1.of("start_result", id="bad")[0][1]["outcome"] == "failed"
+    opened1 = hub1.of("session", state="open")[0][1]
+    assert "start" not in opened1
+    assert "Keep it brief." in g1.conns[0]["texts"][0][1]
+    assert g1.conns[0]["responses"][0][1]["response"]["result"] == "Front door locked."
+
+    A2, hub2, g2, played2 = run_case(False, "1")
+    opened2 = hub2.of("session", state="open")[0][1]
+    assert "start" not in opened2
+    assert all(p == 0 for _, p in g2.conns[0]["mic"])
+    assert (g2.conns[0]["closed_at"] - g2.conns[0]["opened"]) < 3.0
+    assert has(played2, pcm(A2, A2.START_CHIME))
+    assert not has(played2, pcm(A2, A2.END_CHIME))
+
+
+def test_board_controls_mute_state_transitions_and_room_telemetry(monkeypatch, tmp_path):
+    """board_set persists controls cleanly, mute blocks wake/starts, set_model updates board_state,
+    and room_activity carries only speech/azimuth telemetry with zero transcript text."""
+    g = StartingGemini(bye=True)
+
+    async def script(A, hub, tap, sse):
+        await hub.ws.send(json.dumps({"type": "board_set", "id": "b1", "default_model": "opus",
+                                      "mute": True, "chime": True, "gain": 0.9}))
+        await until(lambda: hub.of("board_set_ack", id="b1"))
+        assert hub.of("board_set_ack", id="b1")[0][1] == {"type": "board_set_ack", "id": "b1", "ok": True}
+        st = hub.of("board_state")[-1][1]
+        assert (st["default_model"], st["mute"], st["chime"], st["gain"]) == ("opus", True, True, 0.65)
+
+        await hub.ws.send(json.dumps({"type": "board_set", "id": "b2", "default_model": "unknown-model"}))
+        await until(lambda: hub.of("board_set_ack", id="b2"))
+        assert hub.of("board_set_ack", id="b2")[0][1] == {
+            "type": "board_set_ack", "id": "b2", "ok": False, "error": "Unknown model."}
+
+        sse.push("utterance", {"text": "computer hello there", "end_at": time.time()})
+        await hub.start("ms1", text="From Frank")
+        await hub.ws.send(json.dumps({"type": "start", "id": "ms2", "from": "home",
+                                      "text": "From HA", "expires_in": 5}))
+        await until(lambda: hub.of("start_result", id="ms2"))
+        assert hub.of("start_result", id="ms1")[0][1]["outcome"] == "busy"
+        assert hub.of("start_result", id="ms2")[0][1]["outcome"] == "busy"
+        assert g.conns == []
+
+        sse.push("speech_start", {"az": 365})
+        sse.push("speech_dir", {"azimuth": -30})
+        sse.push("speech_end", {"az": 180.4, "text": "private room words"})
+        await until(lambda: len(hub.of("room_activity")) == 3)
+
+        await hub.ws.send(json.dumps({"type": "board_set", "id": "b3", "mute": False, "chime": False}))
+        await until(lambda: hub.of("board_set_ack", id="b3"))
+        sse.push("utterance", {"text": "computer good evening", "end_at": time.time()})
+        await until(lambda: closed(hub, 1), timeout=4)
+
+    A, hub, _ = run_board(monkeypatch, tmp_path, script, g, ASSIST_IDLE="0.8")
+    activities = [m for _, m in hub.of("room_activity")]
+    assert activities == [
+        {"type": "room_activity", "speech": True, "az": 5},
+        {"type": "room_activity", "az": 330},
+        {"type": "room_activity", "speech": False, "az": 180},
+    ]
+    for _, m in hub.of("room_activity") + hub.of("board_state"):
+        assert "text" not in m
+    assert hub.of("heard", text="computer hello there") == []
+    assert hub.of("heard", text="private room words") == []
+    states = [m["state"] for _, m in hub.of("board_state")]
+    assert "listening" in states and "speaking" in states and states[-1] == "idle"
+    assert states.index("listening") < states.index("speaking")
+    assert A.load_state()["model"] == "opus" and A.load_state()["gain"] == 0.65
+
+    ws = FakeWS()
+    s = A.Session("hi", hub=A.HubLink("ws://127.0.0.1:1", "t"))
+    sent = []
+    s.hub.send = sent.append
+    asyncio.run(s.tool(ws, {"id": "sm1", "name": "set_model", "args": {"model": "gpt"}}))
+    assert any(m.get("type") == "board_state" and m.get("default_model") == "gpt" for m in sent)

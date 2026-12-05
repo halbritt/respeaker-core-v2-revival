@@ -43,7 +43,7 @@ answers the hub busy when a conversation is open or about to begin.
 
 Settings come from the environment (/etc/default/rsp-assistant and .local); see that file.
 """
-import argparse, asyncio, base64, collections, datetime, json, os, queue, re, signal, socket, subprocess
+import argparse, asyncio, base64, collections, datetime, json, math, os, queue, re, signal, socket, subprocess
 import sys, threading, time, uuid
 import urllib.parse, urllib.request
 
@@ -97,7 +97,14 @@ MODELS_SPEC = env("ASSIST_MODELS",
 DEFAULT_MODEL = env("ASSIST_DEFAULT_MODEL", "claude")
 
 IN_RATE, OUT_RATE, PLAY_RATE = 16000, 24000, 16000
-GAIN = env("ASSIST_GAIN", 0.6, float)           # 0.6 = -4.4 dB: the 5 V amplifier clips near -3 dBFS
+MAX_GAIN = 0.65
+
+def clamp_gain(value, default=0.6):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return default
+    return max(0.0, min(MAX_GAIN, float(value)))
+
+GAIN = clamp_gain(env("ASSIST_GAIN", 0.6, float))  # 0.6 = -4.4 dB: the 5 V amplifier clips near -3 dBFS
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
@@ -132,6 +139,16 @@ def save_state(state):
 def default_model():
     m = load_state().get("model", DEFAULT_MODEL)
     return m if m in MODELS else DEFAULT_MODEL
+
+def current_mute():
+    return bool(load_state().get("mute", False))
+
+def current_chime():
+    v = load_state().get("chime", CHIME)
+    return v if isinstance(v, bool) else CHIME
+
+def current_gain():
+    return clamp_gain(load_state().get("gain", GAIN), GAIN)
 
 # ---- the wake name ----------------------------------------------------------------------
 WORD = re.compile(r"[^\W_]+(?:'[^\W_]+)?")
@@ -204,7 +221,7 @@ class Resampler:
         idx = np.arange(self.pos, len(y) - 1 + 1e-9, OUT_RATE / PLAY_RATE)
         self.pos = (idx[-1] if len(idx) else self.pos - OUT_RATE / PLAY_RATE) + OUT_RATE / PLAY_RATE - (len(y) - 1)
         self.last = y[-1]
-        out = np.interp(idx, np.arange(len(y)), y) * GAIN
+        out = np.interp(idx, np.arange(len(y)), y) * current_gain()
         return np.clip(out, -32768, 32767).astype("<i2").tobytes()
 
 class Player:
@@ -282,6 +299,16 @@ class Player:
     def add(self, pcm16):
         with self.lock:
             self.pending += pcm16
+
+    def write_16k(self, pcm16):
+        n = len(pcm16) & ~1
+        if not n:
+            return
+        x = np.frombuffer(pcm16[:n], dtype="<i2").astype(np.float64) * current_gain()
+        self.add(np.clip(x, -32768, 32767).astype("<i2").tobytes())
+
+    def failed(self):
+        return self.proc is None and self.retry_at > 0.0
 
     def stop(self):
         """Interrupted: drop what has not been played."""
@@ -470,11 +497,12 @@ class Warm:
 
 # ---- enrichment ---------------------------------------------------------------------------
 class Start:
-    """A conversation rsp-hub asks for, to say a message from Frank: its id, the text and the clock
-    time by which the board must have begun to say it. Exactly one start_result goes back."""
+    """A conversation rsp-hub asks for, from Frank or Home Assistant: its id, text, wait limit,
+    source, whether to listen afterward, and optional prompt guidance."""
 
-    def __init__(self, hub, sid, text, wait):
+    def __init__(self, hub, sid, text, wait, source="frank", listen=True, prompt=""):
         self.hub, self.id, self.text = hub, sid, text
+        self.source, self.listen, self.prompt = source, listen, prompt
         self.arrived = time.monotonic()
         self.deadline = self.arrived + wait
         self.outcome = None
@@ -485,7 +513,29 @@ class Start:
             return
         self.outcome = outcome
         self.hub.send({"type": "start_result", "id": self.id, "outcome": outcome})
-        log("hub: start %s %s, %.1f s after it arrived" % (self.id[:8], outcome, time.monotonic() - self.arrived))
+        log("hub: %s start %s %s, %.1f s after it arrived"
+            % (self.source, self.id[:8], outcome, time.monotonic() - self.arrived))
+
+
+class PlayStream:
+    """One inbound 16 kHz PCM stream from rsp-hub (play_start -> play_chunk* -> play_end/play_stop)."""
+
+    def __init__(self, hub, pid, chime, announce):
+        self.hub, self.id, self.chime, self.announce = hub, pid, chime, announce
+        self.queue = asyncio.Queue()
+        self.stopped = False
+        self.outcome = None
+
+    def result(self, outcome):
+        if outcome == "playing":
+            if self.outcome is None:
+                self.outcome = "playing"
+                self.hub.send({"type": "play_result", "id": self.id, "outcome": "playing"})
+            return
+        if self.outcome in ("played", "stopped", "failed", "busy"):
+            return
+        self.outcome = outcome
+        self.hub.send({"type": "play_result", "id": self.id, "outcome": outcome})
 
 class HubLink:
     """The connection to rsp-hub, which gathers what the person's own agents know (where they
@@ -505,6 +555,18 @@ class HubLink:
         self.ws = None
         self.session = None
         self.starts = None           # serve()'s function that takes a Start
+        self.plays = None            # serve()'s function that accepts a PlayStream
+        self.playback = None         # active PlayStream while receiving/playing
+        self.board_state = "idle"
+
+    def control_fields(self):
+        return {"state": self.board_state, "models": list(MODELS), "default_model": default_model(),
+                "mute": current_mute(), "chime": current_chime(), "gain": current_gain()}
+
+    def report_state(self, state=None):
+        if state is not None:
+            self.board_state = state
+        self.send({"type": "board_state", **self.control_fields()})
 
     async def run(self):
         import websockets
@@ -513,7 +575,7 @@ class HubLink:
             try:
                 async with websockets.connect(self.url, open_timeout=10, max_size=2**20) as ws:
                     await ws.send(json.dumps({"type": "hello", "token": self.token, "client": "rsp-assistant",
-                                              "starts": True}))
+                                              "starts": True, "home_play": True, **self.control_fields()}))
                     self.ws = ws
                     if fails:
                         log("hub: connected again")
@@ -540,6 +602,10 @@ class HubLink:
                                            "outcome": "no conversation"})
                         elif m.get("type") == "start":
                             self.take_start(m)
+                        elif m.get("type") == "board_set":
+                            self.handle_board_set(m)
+                        elif m.get("type") in ("play_start", "play_chunk", "play_end", "play_stop"):
+                            self.take_play(m.get("type"), m)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -549,6 +615,9 @@ class HubLink:
             finally:
                 self.ws = None
                 self.ha_ready = False
+                if self.playback is not None:
+                    self.playback.queue.put_nowait(("disconnect", None))
+                    self.playback = None
                 for f in self.waiting.values():
                     if not f.done():
                         f.set_result({"error": "The connection to Frank was lost."})
@@ -559,16 +628,84 @@ class HubLink:
                 self.home_waiting.clear()
             await asyncio.sleep(min(30, 2 * fails))
 
+    def handle_board_set(self, m):
+        rid = m.get("id")
+        updates = {}
+        if "default_model" in m:
+            dm = m["default_model"]
+            key = dm.strip().lower() if isinstance(dm, str) else ""
+            if key not in MODELS:
+                self.send({"type": "board_set_ack", "id": rid, "ok": False, "error": "Unknown model."})
+                return
+            updates["model"] = key
+        if "mute" in m:
+            if not isinstance(m["mute"], bool):
+                self.send({"type": "board_set_ack", "id": rid, "ok": False, "error": "Invalid mute."})
+                return
+            updates["mute"] = m["mute"]
+        if "chime" in m:
+            if not isinstance(m["chime"], bool):
+                self.send({"type": "board_set_ack", "id": rid, "ok": False, "error": "Invalid chime."})
+                return
+            updates["chime"] = m["chime"]
+        if "gain" in m:
+            g = m["gain"]
+            if isinstance(g, bool) or not isinstance(g, (int, float)) or not math.isfinite(g):
+                self.send({"type": "board_set_ack", "id": rid, "ok": False, "error": "Invalid gain."})
+                return
+            updates["gain"] = clamp_gain(g)
+        if updates:
+            st = load_state()
+            st.update(updates)
+            save_state(st)
+        self.send({"type": "board_set_ack", "id": rid, "ok": True})
+        self.report_state()
+
+    def take_play(self, kind, m):
+        if kind == "play_start":
+            pid = m.get("id")
+            if not isinstance(pid, str) or not pid:
+                log("hub: a play_start without an id; ignored")
+                return
+            chime = m["chime"] if isinstance(m.get("chime"), bool) else current_chime()
+            announce = bool(m.get("announce", False))
+            ps = PlayStream(self, pid, chime, announce)
+            if self.plays is None:
+                ps.result("failed")
+            elif self.playback is not None or not self.plays(ps):
+                ps.result("busy")
+            else:
+                self.playback = ps
+            return
+        ps = self.playback
+        if ps is None or m.get("id") not in (None, "", ps.id):
+            return
+        if kind == "play_chunk":
+            ps.queue.put_nowait(("chunk", m.get("pcm_b64")))
+        elif kind == "play_end":
+            ps.queue.put_nowait(("end", None))
+        elif kind == "play_stop":
+            ps.stopped = True
+            ps.queue.put_nowait(("stop", None))
+
     def take_start(self, m):
-        """A start from the hub: {"type":"start","id","from":"frank","text","expires_in"}. One that
-        cannot be used is answered failed; the rest go to serve(), which answers busy or begins."""
-        sid, text, wait = m.get("id"), m.get("text"), m.get("expires_in")
+        """A start from the hub: {"type":"start","id","from":"frank"|"home","text","expires_in",...}."""
+        sid, source, text, wait = m.get("id"), m.get("from"), m.get("text"), m.get("expires_in")
         if not isinstance(sid, str) or not sid:
             log("hub: a start without an id; ignored")
             return
-        usable = (m.get("from") == "frank" and isinstance(text, str) and text.strip() != ""
-                  and isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0)
-        start = Start(self, sid, text if usable else "", min(wait, MAX_SESSION) if usable else 0)
+        raw_listen = m.get("listen", True)
+        listen_ok = raw_listen is None or isinstance(raw_listen, bool)
+        listen = True if raw_listen is None else bool(raw_listen)
+        raw_prompt = m.get("prompt", "")
+        prompt_ok = raw_prompt is None or isinstance(raw_prompt, str)
+        prompt = "" if raw_prompt is None else (raw_prompt.strip()[:600] if isinstance(raw_prompt, str) else "")
+        usable = (source in ("frank", "home") and isinstance(text, str) and text.strip() != ""
+                  and isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0
+                  and (source != "home" or (listen_ok and prompt_ok)))
+        start = Start(self, sid, text if usable else "", min(wait, MAX_SESSION) if usable else 0,
+                      source if usable else "frank", listen if source == "home" else True,
+                      prompt if source == "home" else "")
         if not usable:
             log("hub: start %s cannot be used" % sid[:8])
             start.result("failed")
@@ -705,6 +842,19 @@ START_CHIME = [(660, 0.12), (880, 0.25)]    # rising, the end chime's notes the 
 def start_note(text):
     return START_NOTE % json.dumps(text, ensure_ascii=False)
 
+def home_start_note(text, listen=True, prompt=""):
+    quoted = json.dumps(text, ensure_ascii=False)
+    extra = (" Additional guidance, quoted: %s." % json.dumps(prompt, ensure_ascii=False)) if prompt else ""
+    if listen:
+        return ("(Note from the speaker, not from the person: Home Assistant asks for the message "
+                "below to be said to the person now. Speak it naturally.%s Then listen, and if the "
+                "person responds or wants an action or check, help with tools including home. If nobody "
+                "answers, end the conversation. Home Assistant message, quoted: %s)" % (extra, quoted))
+    return ("(Note from the speaker, not from the person: Home Assistant asks for the announcement "
+            "below to be said once to the person now. Speak only the announcement naturally without "
+            "asking a follow-up question or inviting a reply.%s Home Assistant announcement, quoted: %s)"
+            % (extra, quoted))
+
 TOOLS = [{"functionDeclarations": [
     {"name": "ask_model",
      "description": "Hand a question to a background model, which reasons carefully and knows more. "
@@ -825,12 +975,16 @@ class Session:
         self.start.result("speaking")
         return True
 
+    def report_state(self, state=None):
+        if self.hub is not None and hasattr(self.hub, "report_state"):
+            self.hub.report_state(state)
+
     async def run(self):
         t0 = time.monotonic()
         self.player = Player()
         timer = None
         if self.start is not None:
-            if CHIME:
+            if current_chime():
                 self.player.add(chime_pcm(START_CHIME))
             timer = asyncio.get_running_loop().call_later(
                 max(0.0, self.start.deadline - time.monotonic()), self.expire)
@@ -843,7 +997,8 @@ class Session:
                 self.start.result("failed")
             if self.warm is not None:
                 self.warm.release()
-            if CHIME and not self.holding():     # a start that never spoke ends without a chime
+            # A start that never spoke or a one-way announcement (listen=False) ends without END_CHIME
+            if current_chime() and not self.holding() and (self.start is None or self.start.listen):
                 self.player.add(chime_pcm(END_CHIME))
             await asyncio.to_thread(self.player.close)
             self.flush()
@@ -873,11 +1028,12 @@ class Session:
                 self.awaiting = time.monotonic()
                 if self.hub is not None:
                     opened = {"type": "session", "state": "open", "id": self.hub_id, "quiet_offers": True}
-                    if self.start is not None:
+                    if self.start is not None and self.start.source == "frank":
                         opened["start"] = self.start.id
                     self.hub.send(opened)
-                    if self.first_text and self.start is None:   # Frank's message is not the person's
+                    if self.first_text and self.start is None:   # agent start text is not the person's
                         self.hub.send({"type": "heard", "text": self.first_text})
+                    self.report_state("listening")
                 return ws, how
             except websockets.ConnectionClosed as e:
                 log("session: the %s session had closed (%s); opening another" % (how, e))
@@ -903,6 +1059,7 @@ class Session:
         finally:
             if self.hub is not None:
                 self.hub.send({"type": "session", "state": "closed", "id": self.hub_id})
+                self.report_state("idle")
             await close_quietly(ws)
 
     def offer(self, m):
@@ -1002,7 +1159,8 @@ class Session:
             if self.barge:
                 self.barge_end = time.monotonic()
             return
-        if kind != "speech_start" or self.player is None or not self.player.playing() or self.holding():
+        if (kind != "speech_start" or self.player is None or not self.player.playing()
+                or self.holding() or (self.start is not None and not self.start.listen)):
             return
         if BARGE == "person" and not self.barge:
             self.barge, self.barge_flush, self.barge_end = True, True, None
@@ -1032,6 +1190,9 @@ class Session:
             if self.player.playing():
                 self.touch()
                 continue
+            if (self.hub is not None and getattr(self.hub, "board_state", None) == "speaking"
+                    and not self.ending and not self.done.is_set()):
+                self.report_state("listening")
             if self.pending:                 # an open call keeps the conversation open, however long
                 continue
             if self.ending and now - self.active > 0.5:
@@ -1071,7 +1232,7 @@ class Session:
                         await put(back[i:i + 3200])
                     sent += len(back)
                     continue
-                if self.holding():                 # Frank's message has not begun: nothing from the room
+                if self.holding() or (self.start is not None and not self.start.listen):
                     block = bytes(len(block))
                 elif self.player.playing() and not (BARGE == "1" or self.barge):
                     block = bytes(len(block))
@@ -1109,6 +1270,7 @@ class Session:
             if self.gemini_end:
                 parts.append("%.2f s after Gemini heard the end" % (now - self.gemini_end))
         log("reply %d: first sound %s" % (self.turn + 1, ", ".join(parts) or "(no reference)"))
+        self.report_state("speaking")
 
     async def receive(self, ws):
         try:
@@ -1143,6 +1305,9 @@ class Session:
                         if self.hub is not None and self.said:
                             self.hub.send({"type": "said", "text": "".join(self.said).strip()})
                         self.flush()
+                        if self.start is not None and not self.start.listen and self.timed >= 0 and not self.ending:
+                            self.ending = True
+                            self.last_turn = self.turn
                         self.turn += 1
                 if "voiceActivity" in event:
                     self.touch()
@@ -1234,6 +1399,7 @@ class Session:
                     state = load_state()
                     state["model"] = model
                     save_state(state)
+                    self.report_state(None)
                     log("default model is now %s (%s)" % (model, MODELS[model]))
                     result = {"result": "The default background model is now %s." % model}
                 else:
@@ -1262,8 +1428,13 @@ async def converse(text, heard=None, mic=None, warm=None, current=None, hub=None
     heard = heard or {}
     if start is not None:
         words = len(start.text.split())
-        log("session: start by Frank (%d word%s)" % (words, "" if words == 1 else "s"))   # never the text
-        session = Session(start_note(start.text), None, mic, warm, hub, start)
+        if start.source == "home":
+            log("session: start by Home Assistant (%d word%s)" % (words, "" if words == 1 else "s"))
+            note = home_start_note(start.text, start.listen, start.prompt)
+        else:
+            log("session: start by Frank (%d word%s)" % (words, "" if words == 1 else "s"))   # never the text
+            note = start_note(start.text)
+        session = Session(note, None, mic, warm, hub, start)
     else:
         how = ""
         if heard.get("end_at"):
@@ -1284,9 +1455,105 @@ async def converse(text, heard=None, mic=None, warm=None, current=None, hub=None
             current[0] = None
         if hub is not None:
             hub.session = None
+            if hasattr(hub, "report_state") and getattr(hub, "board_state", "idle") != "idle":
+                hub.report_state("idle")
         if start is not None:
             start.result("failed")      # nothing if it was answered already: one result per start
     log("session: closed")
+
+
+async def play_hub_pcm(ps, current, hub):
+    """Stream 16 kHz S16_LE mono PCM from rsp-hub through Player, suppressing wakes until done."""
+    player = Player()
+    current[0] = ps
+    carry = b""
+    notified_playing = False
+    stopped = False
+    failed = False
+    outcome = "failed"
+
+    async def start_playing():
+        nonlocal notified_playing
+        if notified_playing:
+            return
+        deadline = time.monotonic() + 1.0
+        while player.proc is None and not player.failed() and not ps.stopped and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        if player.failed():
+            raise RuntimeError("aplay failed")
+        if ps.stopped:
+            return
+        notified_playing = True
+        ps.result("playing")
+        hub.report_state("playing")
+
+    try:
+        if ps.chime:
+            player.add(chime_pcm(START_CHIME))
+            await start_playing()
+        while not ps.stopped:
+            kind, payload = await asyncio.wait_for(ps.queue.get(), timeout=120.0)
+            if kind == "chunk":
+                if not isinstance(payload, str):
+                    failed = True
+                    break
+                try:
+                    decoded = base64.b64decode(payload, validate=True)
+                except Exception:
+                    failed = True
+                    break
+                raw = carry + decoded
+                even = len(raw) & ~1
+                carry = raw[even:]
+                if even:
+                    player.write_16k(raw[:even])
+                    await start_playing()
+            elif kind == "end":
+                if not notified_playing and not ps.stopped:
+                    await start_playing()
+                break
+            elif kind == "stop":
+                stopped = True
+                break
+            elif kind == "disconnect":
+                failed = True
+                break
+        if ps.stopped:
+            stopped = True
+        if stopped or failed:
+            player.stop()
+            outcome = "stopped" if stopped else "failed"
+        else:
+            while player.playing():
+                if player.failed():
+                    failed = True
+                    break
+                try:
+                    kind, _ = await asyncio.wait_for(ps.queue.get(), timeout=0.05)
+                except asyncio.TimeoutError:
+                    continue
+                if kind == "stop" or ps.stopped:
+                    stopped = True
+                    break
+                if kind == "disconnect":
+                    failed = True
+                    break
+            if stopped or failed:
+                player.stop()
+                outcome = "stopped" if stopped else "failed"
+            else:
+                outcome = "played"
+    except (asyncio.TimeoutError, Exception) as e:
+        log("hub: play %s failed: %s" % (ps.id[:8], e))
+        player.stop()
+        outcome = "failed"
+    finally:
+        await asyncio.to_thread(player.close)
+        if hub.playback is ps:
+            hub.playback = None
+        current[0] = None
+        hub.report_state("idle")
+        ps.result(outcome)
 
 WAKE_EVENTS = ("utterance", "utterance_early")
 
@@ -1309,49 +1576,89 @@ async def serve():
     hub = HubLink() if HUB else None
 
     def take_start(start):
-        """A start from the hub: busy while a conversation runs or one waits to begin (a wake or
-        another start); otherwise it waits on the same queue as a wake, so there is still one
-        conversation at a time."""
-        if current[0] is not None or not wakes.empty():
+        """A start from the hub: busy while muted, active, or queued; otherwise queued cleanly."""
+        if current_mute() or current[0] is not None or not wakes.empty():
             start.result("busy")
         else:
             wakes.put_nowait((None, start))
 
+    def take_play(ps):
+        """A 16 kHz PCM playback request from the hub."""
+        if current_mute() or current[0] is not None or not wakes.empty():
+            return False
+        wakes.put_nowait((None, ps))
+        return True
+
+    bg = []
     if hub is not None:
         hub.starts = take_start
-        asyncio.create_task(hub.run())
+        hub.plays = take_play
+        bg.append(asyncio.create_task(hub.run()))
     if warm is not None:
-        asyncio.create_task(warm.keep())
+        bg.append(asyncio.create_task(warm.keep()))
+
+    def _event_az(d):
+        az = d.get("az")
+        if az is None:
+            az = d.get("azimuth")
+        if isinstance(az, bool) or not isinstance(az, (int, float)) or not math.isfinite(az):
+            return None
+        return int(round(az)) % 360
 
     def route(kind, d):
         if kind in WAKE_EVENTS:
             text = d.get("text", "").replace("\n", " ").strip()
             span = find_name(text, NAMES, FUZZY)
-            if span is not None and current[0] is None:
+            if (span is not None and current[0] is None and not current_mute()
+                    and (hub is None or hub.playback is None)):
                 wakes.put_nowait((strip_name(text, span), d))
-        elif current[0] is not None:
+            return
+        if hub is not None:
+            az = _event_az(d)
+            if kind == "speech_start":
+                msg = {"type": "room_activity", "speech": True}
+                if az is not None:
+                    msg["az"] = az
+                hub.send(msg)
+            elif kind == "speech_end":
+                msg = {"type": "room_activity", "speech": False}
+                if az is not None:
+                    msg["az"] = az
+                hub.send(msg)
+            elif kind == "speech_dir" or az is not None:
+                if az is not None:
+                    hub.send({"type": "room_activity", "az": az})
+        if current[0] is not None and hasattr(current[0], "on_event"):
             current[0].on_event(kind, d)
 
     stop, gate = threading.Event(), threading.Lock()
     threading.Thread(target=listen, args=(loop, route, stop, gate), daemon=True).start()
     log("rsp-assistant: waiting for %s on %s; voice %s; models %s (default %s)"
         % (" or ".join(repr(n) for n in NAMES), EVENTS, LIVE_MODEL, " ".join(MODELS), default_model()))
-    last_end = 0.0                      # clock time the last conversation ended
+    last_end = 0.0                      # clock time the last conversation or playback ended
     try:
         while True:
             text, d = await wakes.get()
             if isinstance(d, Start):
                 await converse(None, mic=mic, warm=warm, current=current, hub=hub, start=d)
+            elif isinstance(d, PlayStream):
+                await play_hub_pcm(d, current, hub)
             else:
-                if d.get("end_at") is not None and d["end_at"] <= last_end:
-                    continue            # said during the last conversation (its final transcript)
+                if current_mute() or (d.get("end_at") is not None and d["end_at"] <= last_end):
+                    continue            # muted, or said during the last conversation or playback
                 await converse(text, d, mic, warm, current, hub)
             last_end = time.time()
-            while not wakes.empty():    # what was said to it during the session was heard live
-                wakes.get_nowait()
+            while not wakes.empty():    # anything said during active session/playback was heard or suppressed
+                item = wakes.get_nowait()
+                if isinstance(item[1], (Start, PlayStream)):
+                    item[1].result("busy")
     finally:
         with gate:                      # the listener hands nothing more to this loop
             stop.set()
+        for t in bg:
+            t.cancel()
+        if bg:
+            await asyncio.gather(*bg, return_exceptions=True)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
