@@ -14,6 +14,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -24,7 +25,7 @@ import uuid
 
 import pytest
 
-from frank_standin import BRIDGE, CALLBACK_HOST, PUBLIC_ADDRESS, Hub, StandInDot, exchange, new_secret, request
+from frank_standin import BRIDGE, CALLBACK_HOST, PUBLIC_ADDRESS, Hub, StandInDot, exchange, fits, new_secret, request
 
 
 def load_bridge():
@@ -388,7 +389,8 @@ def test_expiry_stops_delivery(tmp_path):
         assert await dot.wait_log("expired; no active subscription", 4)    # the bridge looks every second
         r = request(WORDS)
         assert await exchange(dot.socket, r) == [{"type": "refused", "id": r["id"], "reason": "no_subscription"}]
-        assert not dot.events and (await status(dot)) == {"type": "status", "subscribed": False, "in_flight": 0, "expires": None}
+        assert not dot.events and (await status(dot)) == {"type": "status", "subscribed": False, "in_flight": 0, "expires": None,
+                                                      "attended": False}
     with_dot(tmp_path, body, subscribe=False)
 
 
@@ -606,6 +608,42 @@ def test_a_peer_with_another_user_id_is_refused(tmp_path, capfd):
     assert "refused a peer with another user id" in capfd.readouterr().err
 
 
+def test_an_attending_connection_gets_the_same_peer_check(tmp_path, capfd):
+    B = load_bridge()
+
+    async def main():
+        subs = B.Subscriptions(str(tmp_path / "state"))
+        bridge = B.Bridge(subs, 3600)
+        path = tmp_path / "hub.sock"
+        server = await asyncio.start_unix_server(bridge.serve_hub, str(path), limit=B.MAX_HUB_LINE)
+        try:
+            B.peer_uid = lambda sock: os.getuid() + 1
+            hub = Hub(path)
+            try:
+                await hub.attend()
+                assert await hub.read() is None              # closed, nothing said
+            except ConnectionResetError:
+                pass
+            hub.close()
+            assert bridge.attending is None
+            assert (await bridge.speak({"arguments": {"text": "hello"}}))["content"][0]["text"] == \
+                "the speaker cannot be reached right now"
+            B.peer_uid = lambda sock: os.getuid()
+            hub = await Hub(path).attend()
+            for _ in range(100):
+                if bridge.attending is not None:
+                    break
+                await asyncio.sleep(0.01)
+            assert bridge.attending is not None
+            hub.close()
+        finally:
+            server.close()
+            os.close(subs.fd)
+    asyncio.run(main())
+    err = capfd.readouterr().err
+    assert "refused a peer with another user id" in err and err.count("the hub began attending") == 1
+
+
 # ---- the MCP side and the hub side stay up ----------------------------------------------------
 def test_malformed_and_oversized_messages_do_not_stop_the_bridge(tmp_path):
     async def body(dot):
@@ -620,8 +658,8 @@ def test_malformed_and_oversized_messages_do_not_stop_the_bridge(tmp_path):
         assert discover["result"]["capabilities"]["events"] == {} and discover["result"]["resultType"] == "complete"
         modern = await dot.rpc("tools/list", {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}})
         assert modern["result"]["resultType"] == "complete"
-        (tool,) = modern["result"]["tools"]
-        assert tool["inputSchema"]["required"] == ["id", "text"] and tool["inputSchema"]["additionalProperties"] is False
+        tool, _ = modern["result"]["tools"]
+        assert tool["name"] == "answer" and tool["inputSchema"]["required"] == ["id", "text"] and tool["inputSchema"]["additionalProperties"] is False
         assert tool["annotations"] == {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
         assert "message over" in dot.log
         assert [m["type"] for m in await exchange(dot.socket, request(WORDS))] == ["accepted", "answer"]
@@ -658,7 +696,339 @@ def test_a_hub_that_resets_the_connection_cancels_quietly(tmp_path):
     with_dot(tmp_path, body)
 
 
+# ---- Frank starts: the speak tool, the attending connection, re on a request ----------------
+SAID = "the walrus left marmalade by the lighthouse door"     # Frank's text for a start: 8 words
+SAID_WORDS = ["walrus", "marmalade", "lighthouse"]
+CANNOT_REACH = "the speaker cannot be reached right now"
+OPEN = "a conversation is open on the speaker"
+DID_NOT_SAY = "the speaker did not say it"
+UNUSABLE = "the text is not usable: it must be printable, 1 to 600 characters"
+
+
+def error(text):
+    return {"content": [{"type": "text", "text": text}], "isError": True}
+
+
+async def attended(dot, want=True, timeout=5):
+    """Wait until the bridge's status says attended == want."""
+    end = time.monotonic() + timeout
+    while (await status(dot))["attended"] is not want:
+        assert time.monotonic() < end, "attended never became %s" % want
+        await asyncio.sleep(0.02)
+
+
+async def attending_hub(dot):
+    hub = await Hub(dot.socket).attend()
+    await attended(dot)
+    return hub
+
+
+def not_kept(tmp_path, log, *needles):
+    """Neither the log nor any file in the state directory holds any of needles."""
+    files = [p.read_bytes() for p in (tmp_path / "bridge-state").iterdir()]
+    for needle in needles:
+        assert needle not in log and all(needle.encode() not in raw for raw in files), needle
+
+
+def test_tools_list_has_answer_and_speak(tmp_path):
+    async def body(dot):
+        await dot.handshake()                            # asserts the names: answer, then speak
+        answer, speak = (await dot.rpc("tools/list", {}))["result"]["tools"]
+        assert speak["name"] == "speak" and speak["inputSchema"]["type"] == "object"
+        assert speak["inputSchema"]["required"] == ["text"] and speak["inputSchema"]["additionalProperties"] is False
+        assert set(speak["inputSchema"]["properties"]) == {"text"}
+        assert speak["inputSchema"]["properties"]["text"]["type"] == "string"
+        assert speak["annotations"] == {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False,
+                                        "openWorldHint": False}
+        for words in ("aloud without being asked", "then listens", "Plain spoken English", "three short sentences",
+                      "voice.requested event", "re"):
+            assert words in speak["description"], words
+        assert answer["name"] == "answer" and answer["annotations"]["idempotentHint"] is True
+        unknown = await dot.rpc("tools/call", {"name": "shout", "arguments": {"text": "hi"}})
+        assert unknown["error"]["code"] == -32602
+        (event,) = (await dot.rpc("events/list", {}))["result"]["events"]
+        schema = event["payloadSchema"]
+        assert schema["required"] == ["id", "mode", "text", "answer_by"]           # re is optional
+        assert schema["properties"]["re"] == {
+            "type": "object", "description": schema["properties"]["re"]["description"],
+            "properties": {"id": {"type": "string", "description": "the id speak returned"},
+                           "text": {"type": "string", "description": "what you said with speak"}},
+            "required": ["id", "text"], "additionalProperties": False}
+        dot.check()
+    with_dot(tmp_path, body, subscribe=False)
+
+
+def test_speak_hands_one_start_to_the_attending_hub(tmp_path):
+    async def body(dot):
+        hub = await attending_hub(dot)
+        call = asyncio.ensure_future(dot.speak("  " + SAID.replace(" ", " \n ") + " "))
+        start = await hub.read(5)
+        assert set(start) == {"type", "id", "text", "ttl_s"} and start["type"] == "start"
+        assert re.fullmatch(r"[0-9a-f]{32}", start["id"]) and start["text"] == SAID and start["ttl_s"] == 30
+        await asyncio.sleep(0.2)
+        assert not call.done()                           # it waits for the hub's result
+        await hub.result(start["id"], "speaking")
+        res = await asyncio.wait_for(call, 5)
+        assert res["isError"] is False
+        text = res["content"][0]["text"]
+        assert text.startswith("speaking; id %s." % start["id"]) and "voice.requested" in text and "re.id" in text
+        assert await hub.quiet()                         # one start and nothing else
+        assert "start %s, 8 words: speaking after" % start["id"][:8] in dot.log
+        boundary = asyncio.ensure_future(dot.speak("y" * 600))         # 600 characters still go
+        again = await hub.read(5)
+        assert again["id"] != start["id"] and again["text"] == "y" * 600
+        await hub.result(again["id"], "speaking")
+        assert (await boundary)["isError"] is False
+        hub.close()
+        return await dot.stop()
+    log = with_dot(tmp_path, body, subscribe=False)
+    not_kept(tmp_path, log, SAID, *SAID_WORDS, "y" * 20)
+
+
+OUTCOMES = [
+    ("no_speaker", {}, CANNOT_REACH, "no_speaker"),
+    ("busy", {}, OPEN, "busy"),
+    ("busy", {"retry_at": "2026-12-05T07:00:00Z"}, OPEN, "busy"),              # a time only where it belongs
+    ("not_now", {}, "not now", "not_now"),
+    ("not_now", {"retry_at": "2026-12-05T07:00:00-08:00"}, "not now, not before 2026-12-05T07:00:00-08:00", "not_now"),
+    ("too_soon", {"retry_at": "2026-12-05T15:10:00+01:00"}, "too soon, not before 2026-12-05T15:10:00+01:00", "too_soon"),
+    ("too_soon", {"retry_at": "2026-12-05T15:10:00.250Z"}, "too soon, not before 2026-12-05T15:10:00Z", "too_soon"),
+    ("too_soon", {"retry_at": "after the walrus naps"}, "too soon", "too_soon"),  # not a time: left out
+    ("too_soon", {"retry_at": "2026-12-05T15:10:00"}, "too soon", "too_soon"),    # no offset: left out
+    ("failed", {}, DID_NOT_SAY, "failed"),
+    ("exploded walrus", {}, DID_NOT_SAY, "an unknown outcome"),
+    (["speaking"], {}, DID_NOT_SAY, "an unknown outcome"),
+]
+
+
+def test_each_outcome_from_the_hub_gives_its_fixed_sentence(tmp_path):
+    async def body(dot):
+        hub = await attending_hub(dot)
+        for outcome, extra, sentence, logged in OUTCOMES:
+            call = asyncio.ensure_future(dot.speak(SAID))
+            start = await hub.read(5)
+            await hub.result(start["id"], outcome, **extra)
+            assert await asyncio.wait_for(call, 5) == error(sentence), outcome
+            later = sentence.split("not now")[-1].split("too soon")[-1] if logged in ("not_now", "too_soon") else ""
+            assert await dot.wait_log("start %s, 8 words: refused: %s%s after" % (start["id"][:8], logged, later), 2), outcome
+        assert "exploded" not in dot.log and "naps" not in dot.log
+        hub.close()
+        return await dot.stop()
+    log = with_dot(tmp_path, body, subscribe=False)
+    not_kept(tmp_path, log, SAID, *SAID_WORDS)
+
+
+def test_with_no_hub_attending_speak_is_refused_at_once(tmp_path):
+    async def body(dot):
+        assert (await status(dot))["attended"] is False
+        bystander = await Hub(dot.socket).open()        # connected, not attending
+        gone = await attending_hub(dot)
+        gone.close()                                     # it attended, then went away
+        await attended(dot, False)
+        started = time.monotonic()
+        assert await dot.speak(SAID) == error(CANNOT_REACH)
+        assert time.monotonic() - started < 1
+        assert await bystander.quiet()                   # no line went anywhere
+        assert "words: no hub attending" in dot.log
+        bystander.close()
+        return await dot.stop()
+    log = with_dot(tmp_path, body, subscribe=False)
+    not_kept(tmp_path, log, SAID, *SAID_WORDS)
+
+
+def test_unusable_speak_texts_never_reach_the_hub(tmp_path):
+    async def body(dot):
+        hub = await attending_hub(dot)
+        for n, text in enumerate(["", " \n\t ", "x" * 601, "a bell \x07 for the walrus"], 1):
+            assert await dot.speak(text) == error(UNUSABLE), repr(text[:20])
+            assert "nothing went to the hub (%d so far)" % n in dot.log
+        for args in ({"text": 5}, {"words": SAID}, {"text": SAID, "loud": True}, None):
+            res = await dot.rpc("tools/call", {"name": "speak", "arguments": args})
+            assert res["result"] == error("speak needs exactly a string text"), args
+        assert "(5 so far)" not in dot.log               # only unusable texts are counted
+        assert await hub.quiet()
+        hub.close()
+        return await dot.stop()
+    log = with_dot(tmp_path, body, subscribe=False)
+    not_kept(tmp_path, log, SAID, *SAID_WORDS, "a bell")
+
+
+def test_a_second_speak_while_one_waits_is_refused_and_the_first_completes(tmp_path):
+    async def body(dot):
+        hub = await attending_hub(dot)
+        first = asyncio.ensure_future(dot.speak(SAID))
+        start = await hub.read(5)
+        started = time.monotonic()
+        assert await dot.speak("the walrus again") == error(OPEN)
+        assert time.monotonic() - started < 1
+        assert await hub.quiet() and not first.done()   # nothing for the second; the first waits on
+        await hub.result(start["id"], "speaking")
+        res = await asyncio.wait_for(first, 5)
+        assert res["isError"] is False and start["id"] in res["content"][0]["text"]
+        assert "words: refused: another start is waiting" in dot.log
+        hub.close()
+        return await dot.stop()
+    log = with_dot(tmp_path, body, subscribe=False)
+    not_kept(tmp_path, log, SAID, *SAID_WORDS)
+
+
+def test_a_hub_that_never_answers_gets_did_not_say_it_after_ttl_and_grace(tmp_path):
+    async def body(dot):
+        hub = await attending_hub(dot)
+        started = time.monotonic()
+        call = asyncio.ensure_future(dot.speak(SAID))
+        start = await hub.read(5)
+        assert start["ttl_s"] == 1                       # the test's shorter START_TTL_S
+        assert await asyncio.wait_for(call, 10) == error(DID_NOT_SAY)
+        assert 3.0 <= time.monotonic() - started < 4.5   # ttl_s + 2 s
+        assert "start %s, 8 words: no result from the hub after 3." % start["id"][:8] in dot.log
+        await hub.result(start["id"], "speaking")        # late: ignored
+        assert await dot.wait_log("a result for no start waiting was ignored", 3)
+        call = asyncio.ensure_future(dot.speak(SAID))    # and the next start works
+        nxt = await hub.read(5)
+        await hub.result(nxt["id"], "speaking")
+        assert (await asyncio.wait_for(call, 5))["isError"] is False
+        hub.close()
+        return await dot.stop()
+    log = with_dot(tmp_path, body, subscribe=False, constants={"START_TTL_S": 1})
+    not_kept(tmp_path, log, SAID, *SAID_WORDS)
+
+
+def test_the_attending_connection_dropping_ends_a_waiting_start_at_once(tmp_path):
+    async def body(dot):
+        hub = await attending_hub(dot)
+        call = asyncio.ensure_future(dot.speak(SAID))
+        start = await hub.read(5)
+        started = time.monotonic()
+        hub.close()
+        assert await asyncio.wait_for(call, 5) == error(DID_NOT_SAY)
+        assert time.monotonic() - started < 1
+        assert "start %s, 8 words: the attending connection closed after" % start["id"][:8] in dot.log
+        assert await dot.wait_log("the hub stopped attending", 2)
+        await attended(dot, False)
+        assert await dot.speak(SAID) == error(CANNOT_REACH)
+        again = await attending_hub(dot)                 # a new one replaces nothing
+        assert "the earlier attending connection is closed" not in dot.log
+        again.close()
+        return await dot.stop()
+    log = with_dot(tmp_path, body, subscribe=False)
+    not_kept(tmp_path, log, SAID, *SAID_WORDS)
+
+
+def test_a_newer_attending_connection_replaces_the_older(tmp_path):
+    async def body(dot):
+        first = await attending_hub(dot)
+        call = asyncio.ensure_future(dot.speak(SAID))
+        start = await first.read(5)
+        second = await Hub(dot.socket).attend()
+        assert await asyncio.wait_for(call, 5) == error(DID_NOT_SAY)    # its connection was replaced
+        assert await first.read(5) is None               # the bridge closed the older one
+        assert await dot.wait_log("the hub began attending; the earlier attending connection is closed", 2)
+        assert (await status(dot))["attended"] is True and "the hub stopped attending" not in dot.log
+        call = asyncio.ensure_future(dot.speak(SAID))
+        nxt = await second.read(5)                       # starts go to the newer one only
+        assert nxt["type"] == "start" and nxt["id"] != start["id"]
+        await second.result(nxt["id"], "speaking")
+        assert (await asyncio.wait_for(call, 5))["isError"] is False
+        second.close()
+        await attended(dot, False)
+        assert dot.log.count("the hub stopped attending") == 1
+        first.close()
+        return await dot.stop()
+    log = with_dot(tmp_path, body, subscribe=False)
+    not_kept(tmp_path, log, SAID, *SAID_WORDS)
+
+
+def test_status_says_whether_the_hub_attends(tmp_path):
+    async def body(dot):
+        assert await status(dot) == {"type": "status", "subscribed": False, "in_flight": 0, "expires": None,
+                                     "attended": False}
+        assert await exchange(dot.socket, {"type": "attend", "x": 1}) == [{"type": "refused", "id": None,
+                                                                          "reason": "bad_request"}]
+        assert (await status(dot))["attended"] is False
+        hub = await attending_hub(dot)                   # attending_hub waits for attended true
+        assert (await status(dot))["attended"] is True
+        await hub.send(b"not a result")                  # ignored; the connection stays
+        await hub.result("0" * 32, "speaking")           # a result for no start: ignored
+        assert await dot.wait_log("a result for no start waiting was ignored", 2)
+        assert "a line that is not a result was ignored" in dot.log and (await status(dot))["attended"] is True
+        hub.close()
+        await attended(dot, False)
+        return await dot.stop()
+    with_dot(tmp_path, body, subscribe=False)
+
+
+def test_a_request_with_re_carries_it_into_the_event(tmp_path):
+    async def body(dot):
+        start_id = secrets.token_hex(16)
+        r = request("yes tell me more please", re={"id": start_id, "text": "  " + SAID + "\n"})
+        assert [m["type"] for m in await exchange(dot.socket, r)] == ["accepted", "answer"]
+        (event,) = dot.events
+        assert event["data"]["re"] == {"id": start_id, "text": SAID}
+        assert fits(dot.payload_schema, event["data"])
+        assert not fits(dot.payload_schema, dict(event["data"], re=dict(event["data"]["re"], x=1)))
+        assert "request %s ask, 5 words, reply to %s: accepted in" % (r["id"][:8], start_id[:8]) in dot.log
+        dot.check()                                      # signatures, shape and payloadSchema
+
+        plain = request(WORDS)                           # without re: today's event, byte for byte
+        assert [m["type"] for m in await exchange(dot.socket, plain)] == ["accepted", "answer"]
+        e = dot.events[-1]
+        assert set(e["data"]) == {"id", "mode", "text", "answer_by"}
+        today = json.dumps({"eventId": e["eventId"], "name": "voice.requested", "timestamp": e["timestamp"],
+                            "data": {"id": e["data"]["id"], "mode": "ask", "text": WORDS, "answer_by": e["data"]["answer_by"]},
+                            "cursor": None}, separators=(",", ":"), ensure_ascii=False).encode()
+        assert dot.bodies[-1] == today
+
+        n = len(dot.events)
+        for bad in ({"id": start_id, "text": SAID, "x": 1}, {"id": start_id}, {"text": SAID},
+                    {"id": start_id.upper(), "text": SAID}, {"id": start_id[:31], "text": SAID}, {"id": 5, "text": SAID},
+                    {"id": start_id, "text": ""}, {"id": start_id, "text": " \n "}, {"id": start_id, "text": "x" * 601},
+                    {"id": start_id, "text": "a bell \x07"}, {"id": start_id, "text": 7}, "walrus", None, []):
+            line = dict(request("yes"), re=bad)
+            replies = await exchange(dot.socket, line)
+            assert replies == [{"type": "refused", "id": line["id"], "reason": "bad_request"}], bad
+        assert len(dot.events) == n
+        dot.check()
+        return await dot.stop()
+    log = with_dot(tmp_path, body, reply=lambda mode, text: ANSWER)
+    not_kept(tmp_path, log, SAID, *SAID_WORDS)
+
+
 # ---- pieces of the bridge, in-process ---------------------------------------------------------
+def test_a_start_never_goes_out_on_a_closing_attending_connection(tmp_path):
+    """Between drop() and the end of its read loop, the dropped connection is still the
+    bridge's attending one: speak must treat it as gone, and status must say so."""
+    B = load_bridge()
+
+    class Writer:
+        def __init__(self):
+            self.lines, self.closed = [], False
+
+        def write(self, data):
+            self.lines.append(data)
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    async def main():
+        subs = B.Subscriptions(str(tmp_path / "state"))
+        try:
+            bridge = B.Bridge(subs, 3600)
+            w = Writer()
+            bridge.attending = B.Attending(w)
+            assert bridge.hub_attending() is bridge.attending
+            bridge.attending.drop()
+            assert w.closed and bridge.hub_attending() is None
+            res = await bridge.speak({"arguments": {"text": SAID}})
+            assert res["content"][0]["text"] == CANNOT_REACH and w.lines == []
+        finally:
+            os.close(subs.fd)
+    asyncio.run(main())
+
+
 def test_a_reset_is_a_close_and_leaves_no_task_exception():
     """In a separate process the warning only shows when the cycle collector runs, so the
     process test above cannot catch it; here the collector is run."""

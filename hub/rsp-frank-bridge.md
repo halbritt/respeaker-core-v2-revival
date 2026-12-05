@@ -2,12 +2,16 @@
 
 A small MCP server for voice only. When the person says "ask Frank …" or "tell Frank …", rsp-hub
 passes their words to the bridge, the bridge hands them to Frank (the person's Dot in ChatGPT)
-inside an MCP Events event, and Frank answers with one tool call. Nothing about a request
-outlives it.
+inside an MCP Events event, and Frank answers with one tool call. Frank can also start: with
+its `speak` tool it asks for something to be said on the board, and the bridge passes the text to
+the hub over a connection the hub keeps open. A reply from the person comes back as an ordinary
+event that also carries `re`. Nothing about a request or a start outlives it.
 
 ```text
 rsp-hub --request (Unix socket)--> rsp-frank-bridge --voice.requested (signed HTTPS POST)--> ChatGPT
 rsp-hub <--answer (same socket)--- rsp-frank-bridge <--answer tool (MCP, through the tunnel)--- Frank
+rsp-hub <--start (attending)------ rsp-frank-bridge <--speak tool (MCP, through the tunnel)---- Frank
+rsp-hub --result (attending)-----> rsp-frank-bridge --speaking or a fixed refusal-------------> Frank
 ```
 
 It is one Python 3 file with no dependency beyond the standard library. It runs as the stdio
@@ -20,11 +24,14 @@ client dials out; there is no inbound or public endpoint.
 
 - The person's words and Frank's answer exist only in memory, and only until the request is
   answered, cancelled or expired. They are never written to disk and never logged.
+- The text of a start (Frank's `speak`) exists only in memory, from the call until the hub's
+  result for it or the end of the wait (32 s at most). The same holds for `re` on a request,
+  which lives as long as the request. Neither is written to disk or logged.
 - The state directory holds the subscriptions only: id, callback URL, signing secrets (the
   current one and, for five minutes after a change, the previous one), and the start, expiry
   and verification times. The callback URL and the secrets never reach a log line.
-- Log lines carry the first 8 characters of the hub's request id, the mode, the word count,
-  the outcome and times.
+- Log lines carry the first 8 characters of the hub's request id (or of a start's id), the
+  mode, the word count, the outcome and times.
 - The Cairn path in rsp-hub is the fallback when the bridge cannot take a request (unless
   `HUB_FRANK_FALLBACK=0`). That path keeps the person's words as a shared Cairn note, and the
   hub logs each fallback.
@@ -36,7 +43,8 @@ client dials out; there is no inbound or public endpoint.
 
 - **Capabilities** `tools` and `events`, from `initialize` (protocol 2025-03-26 to 2025-11-25)
   and from `server/discover` (2026-07-28). `ping` and `notifications/initialized` are handled.
-- **One tool, `answer`**, input `{"id": string, "text": string}`, both required and nothing
+- **Two tools.** `tools/call` picks the tool by name; any other name is error `-32602`.
+- **`answer`**, input `{"id": string, "text": string}`, both required and nothing
   else. Annotations: not read-only, not destructive, idempotent, closed world.
   - For an id in flight, it passes the text to the hub, forgets the request and returns
     `delivered`.
@@ -47,8 +55,35 @@ client dials out; there is no inbound or public endpoint.
   - Any other id, whether unknown, expired, cancelled or already answered, gets the same error
     result, `no such request`.
   - Ids are 128 random bits, made by the bridge, and used once.
+- **`speak`**, input `{"text": string}`, required and nothing else. Annotations: not read-only,
+  not destructive, not idempotent, closed world. Its description says that the home speaker
+  says the text aloud without being asked and then listens; plain spoken English, at most three
+  short sentences; a reply arrives as a `voice.requested` event with `re`.
+  - The text is checked first, as for `answer` but not empty: printable, 1 to 600 characters
+    after its whitespace is collapsed. Otherwise the call gets an error result and nothing goes
+    to the hub.
+  - The bridge sends the hub a start (below) with a new id, 128 random bits, and waits for the
+    hub's result at most `ttl_s` (30 s) and 2 s more. One start waits at a time.
+  - `speaking` gives a normal result: `speaking; id <32 hex>`, and that a reply arrives as a
+    `voice.requested` event whose data has `re.id` equal to that id. It means the board has
+    begun to say it, not that anybody heard it.
+  - Every other outcome is an error result with a fixed sentence, and at most a time:
+
+    | Case | Error result |
+    | --- | --- |
+    | no hub attending, or the hub's `no_speaker` | `the speaker cannot be reached right now` |
+    | another start waits, or the hub's `busy` | `a conversation is open on the speaker` |
+    | the hub's `not_now` | `not now`, with `, not before <time>` when the hub sent `retry_at` |
+    | the hub's `too_soon` | `too soon`, with `, not before <time>` when the hub sent `retry_at` |
+    | the hub's `failed`, an outcome the bridge does not know, no result in time, the attending connection gone | `the speaker did not say it` |
+
+    The time is the hub's `retry_at`, written again from the parsed RFC 3339 time, so nothing but
+    a time reaches Frank. A refusal is final for that call; the bridge does not retry.
 - **One event, `voice.requested`**, webhook delivery only, no subscription arguments. Its
-  payload is `{"id", "mode": "ask"|"tell", "text", "answer_by"}`, where `answer_by` is RFC 3339.
+  payload is `{"id", "mode": "ask"|"tell", "text", "answer_by"}`, where `answer_by` is RFC 3339,
+  and `re: {"id", "text"}` when the hub's request carried it (a reply to Frank's `speak`). The
+  payload schema lists `re` as optional, an object with exactly `id` and `text`. An event
+  without `re` is the same as before `speak` existed.
   The event body is `{"eventId", "name", "timestamp", "data", "cursor": null}`.
 - **Subscribe and unsubscribe** follow OpenAI's MCP Events page and Cairn's connector (cairn
   93da2e77, `mcpapi/event_*.go`):
@@ -82,7 +117,7 @@ client dials out; there is no inbound or public endpoint.
   - There is no retry after a 4xx. A `410` drops that subscription.
   - The request is accepted once one callback answers 2xx.
 
-## The hub socket (fixed; RESPEAKER-42 and RESPEAKER-43 share it)
+## The hub socket (fixed; RESPEAKER-42 and RESPEAKER-43 share it; RESPEAKER-53 added starts and `re`)
 
 - A Unix stream socket owned by the bridge: `FRANK_BRIDGE_SOCKET` here, `HUB_FRANK_BRIDGE` on the
   hub; default `$XDG_RUNTIME_DIR/rsp-frank-bridge/hub.sock`. The directory is mode 700, the
@@ -90,6 +125,9 @@ client dials out; there is no inbound or public endpoint.
 - One JSON object per line, UTF-8, at most 8 KiB. One request per connection. The hub must send
   its line within 5 s of connecting.
 - Hub to bridge: `{"type":"request","id":"<32 hex>","mode":"ask"|"tell","text":"<1 to 600 characters>","ttl_s":<5 to 120>}`
+- The request may also carry `"re":{"id":"<32 hex>","text":"<1 to 600 characters>"}`, checked
+  like the other fields; anything else in `re` is a `bad_request`. The event's data then
+  carries the same `re`.
 - Bridge to hub, first line: `{"type":"refused","id":…,"reason":"no_subscription"|"callback_failed"|"busy"|"bad_request"}`
   and close (`id` is null when the request's own id was unusable); or `{"type":"accepted","id":…}`
   once a callback returned 2xx.
@@ -101,9 +139,26 @@ client dials out; there is no inbound or public endpoint.
   (Frank answered with empty text) or `{"type":"expired","id":…}` (`ttl_s` passed), then close.
 - The hub closing the connection cancels the request: the bridge forgets it at once and a later
   `answer` call for it fails.
-- Status: `{"type":"status"}` gets `{"type":"status","subscribed":true|false,"expires":"<RFC 3339>"|null,"in_flight":n}`
+- Status: `{"type":"status"}` gets `{"type":"status","subscribed":true|false,"expires":"<RFC 3339>"|null,"in_flight":n,"attended":true|false}`
   and close.
 - At most 4 requests in flight; more get `busy`.
+
+The attending connection, for starts from Frank:
+
+- Hub to bridge, as the first line of a connection the hub keeps open: `{"type":"attend"}`,
+  exactly. Same peer check and line limit as a request. The bridge keeps one attending
+  connection; a newer one replaces the older, which the bridge closes. It is not one of the 4
+  requests in flight.
+- Bridge to hub on it: `{"type":"start","id":"<32 hex>","text":"<1 to 600 characters>","ttl_s":30}`.
+  The bridge makes the id (128 random bits).
+- Hub to bridge on it, exactly once per start and within `ttl_s`:
+  `{"type":"result","id":…,"outcome":"speaking"|"no_speaker"|"busy"|"not_now"|"too_soon"|"failed"}`;
+  `too_soon` carries `"retry_at"` (RFC 3339 with offset), `not_now` may. A result for an
+  unknown id, or one that comes late, is ignored, and so is a line that is not a result.
+- With no result 2 s after `ttl_s`, or when the attending connection drops or is replaced, the
+  bridge answers Frank `the speaker did not say it`. A start never goes out on a connection that
+  has dropped or been replaced.
+- When the attending connection drops, the hub cancels a start that is not yet speaking.
 
 ## Settings
 
@@ -137,10 +192,20 @@ One line each for:
 - each request: `request 1a2b3c4d ask, 7 words: accepted in 0.41 s`, then `answered in 12.3 s`,
   `Frank answered with nothing …`, `expired …` or `cancelled by the hub …`
 - each refusal and each callback failure
+- a request with `re` adds `, reply to 9f8e7d6c` (the start's id) to its tag
+- the hub began attending (`; the earlier attending connection is closed` when it replaced one)
+  or stopped attending
+- each start: `start 1a2b3c4d, 12 words: speaking after 2.1 s`, or `refused: <outcome> after …`
+  (with `, not before <time>`; an outcome the bridge does not know is `an unknown outcome`),
+  `refused: another start is waiting`, `no hub attending`, `no result from the hub after …` or
+  `the attending connection closed after …`
+- a speak text that is empty, too long or not printable (counted), and an ignored line or late
+  result on the attending connection
 
 A Dot that answers with nothing, or not at all, is the same failure as a `{"kind":"none"}` on
 the Cairn path, so these are counted: `empty answers so far`, `expired so far`, refused answer
-texts and answers for no request in flight. The counts give the kind, never the text.
+texts, answers for no request in flight and refused speak texts. The counts give the kind,
+never the text.
 
 ## Tunnel profile (example; placeholders in angle brackets)
 
@@ -178,6 +243,9 @@ stdio child ends the tunnel, so a bridge that refuses to start shows in the serv
   request.
 - **The subscription:** ask Frank to stop the voice.requested subscription, or delete
   `subscriptions.json` while the bridge is stopped.
+- **Starts from Frank:** `HUB_FRANK_START=0` in the hub's settings (the default) and restart
+  rsp-hub. Every `speak` then gets `the speaker cannot be reached right now`. Answers to "ask
+  Frank" are not affected.
 
 ## Owner setup
 
@@ -236,10 +304,14 @@ These are the steps of the first live run (RESPEAKER-44).
 There, `StandInDot` plays ChatGPT and Frank:
 
 - it drives the bridge over its stdio
-- it serves the callback, answers the challenge and checks every signature
-- it calls `answer`
+- it serves the callback, answers the challenge, checks every signature and checks each
+  event's data against the payload schema the bridge published
+- it calls `answer` and `speak`
 
-`Hub` is the hub's end of the socket. The tests replace only `resolve()` and `dial()` inside the
-loaded module, so every callback check stays on. There is no setting or flag that loosens them.
+`Hub` is the hub's end of the socket: a request per connection, or the attending connection,
+where the test reads a start and sends a result. The tests replace only `resolve()` and
+`dial()` inside the loaded module, so every callback check stays on. There is no setting or flag
+that loosens them. One test shortens the start's wait (`START_TTL_S`) the same way, through the
+launcher.
 One test runs the real `dial()`, with the bridge's own TLS context, against a local TLS server.
 Its certificate is made in the test, so no key or certificate is committed.

@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """rsp-frank-bridge - the voice-only MCP server between rsp-hub and Frank, the person's Dot in
 ChatGPT. "Ask Frank" and "tell Frank" reach the Dot inside an MCP Events event, and the Dot
-answers with one tool call.
+answers with one tool call. Frank can also start: its speak tool asks the hub, over a connection
+the hub keeps open, to have the board say something; a reply comes back as an event with re.
 
   rsp-hub --request (Unix socket)--> rsp-frank-bridge --voice.requested (signed POST)--> ChatGPT
   rsp-hub <--answer (same socket)--- rsp-frank-bridge <--answer tool (MCP, over the tunnel)--- Frank
+  rsp-hub <--start (attending)------ rsp-frank-bridge <--speak tool------------------------- Frank
+  rsp-hub --result (attending)-----> rsp-frank-bridge --speaking or a fixed refusal-------> Frank
 
 It runs as the stdio command of an OpenAI tunnel profile: JSON-RPC 2.0, one message per line on
 stdin and stdout, log lines on stderr. It exits when stdin closes. It opens no network port; its
 only network traffic is the HTTPS POST to the callback ChatGPT supplies when it subscribes.
 
 Retention: the words of a request and Frank's answer exist only in memory, only until the request
-is answered, cancelled or expired. They are never written to disk or to the log. The state
-directory holds the subscriptions only: id, callback URL, signing secrets and their times. The
-callback URL and the secrets never reach the log.
+is answered, cancelled or expired; the text of a start only until the hub's result for it, or the
+end of the wait. They are never written to disk or to the log. The state directory holds the
+subscriptions only: id, callback URL, signing secrets and their times. The callback URL and the
+secrets never reach the log.
 
 Settings (environment; see rsp-frank-bridge.env and rsp-frank-bridge.md):
   FRANK_BRIDGE_STATE    owner-only directory for the subscriptions (~/.local/state/rsp-frank-bridge)
@@ -44,6 +48,8 @@ CALLBACK_DOMAINS = ("openai.com", "chatgpt.com")
 STATE_FILE = "subscriptions.json"
 MAX_STATE_BYTES = 65536        # four subscriptions need well under a quarter of this
 MAX_STAMP = 253402300800       # 10000-01-01T00:00:00Z: every saved time must print as RFC 3339
+START_TTL_S = 30               # a start's ttl_s: the hub's result comes within this
+START_GRACE_S = 2.0            # then the bridge waits this much longer before "did not say it"
 
 
 def log(msg):
@@ -65,6 +71,16 @@ def spoken(text):
         return None
     text = " ".join(text.split())
     return text if len(text) <= MAX_TEXT and text.isprintable() else None
+
+
+def replying_to(value):
+    """The re of a request: exactly a 32-hex id (a start's) and a usable text. None otherwise."""
+    if not isinstance(value, dict) or set(value) != {"id", "text"}:
+        return None
+    if not isinstance(value["id"], str) or not re.fullmatch(r"[0-9a-f]{32}", value["id"]):
+        return None
+    text = spoken(value["text"])
+    return {"id": value["id"], "text": text} if text else None
 
 
 # ---- the callback: where ChatGPT may be reached, and how --------------------------------------
@@ -418,7 +434,8 @@ EVENTS = {"events": [{
     "name": EVENT,
     "description": ("The person spoke to their home voice assistant and asked for Frank. mode ask: a question "
                     "to answer from what you know about them. mode tell: something they said for you to take "
-                    "note of or act on as you would for them. Reply with the answer tool before answer_by."),
+                    "note of or act on as you would for them. Reply with the answer tool before answer_by. "
+                    "With re, the person is replying to what you said with the speak tool."),
     "delivery": ["webhook"],
     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     "payloadSchema": {
@@ -428,6 +445,16 @@ EVENTS = {"events": [{
             "mode": {"type": "string", "enum": ["ask", "tell"]},
             "text": {"type": "string", "description": "the person's words, transcribed"},
             "answer_by": {"type": "string", "format": "date-time", "description": "after this the answer is not heard"},
+            "re": {
+                "type": "object",
+                "description": "present when the person is replying to your speak call",
+                "properties": {
+                    "id": {"type": "string", "description": "the id speak returned"},
+                    "text": {"type": "string", "description": "what you said with speak"},
+                },
+                "required": ["id", "text"],
+                "additionalProperties": False,
+            },
         },
         "required": ["id", "mode", "text", "answer_by"],
         "additionalProperties": False,
@@ -453,12 +480,70 @@ ANSWER_TOOL = {
     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 }
 
+SPEAK_TOOL = {
+    "name": "speak",
+    "title": "Say something on the home speaker",
+    "description": ("The person's home speaker says this text aloud without being asked, then listens. Use it "
+                    "only for something the person should hear now. Plain spoken English, at most three short "
+                    "sentences. If the person replies, the reply arrives as a voice.requested event whose data "
+                    "has re: the id this tool returns and your text. Answer it with the answer tool."),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT, "description": "what the speaker says"},
+        },
+        "required": ["text"],
+        "additionalProperties": False,
+    },
+    "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+}
+
 
 def tool_result(text, error=False):
     return {"content": [{"type": "text", "text": text}], "isError": error}
 
 
 NO_SUCH_REQUEST = "no such request"     # the same for unknown, expired, cancelled and answered ids
+
+# What Frank hears from speak: fixed sentences, and at most a time from the hub.
+SPEAKING = ("speaking; id %s. If the person replies, the reply arrives as a voice.requested event whose "
+            "data has re.id equal to this id.")
+SPEAK_UNUSABLE = "the text is not usable: it must be printable, 1 to %d characters" % MAX_TEXT
+CANNOT_REACH = "the speaker cannot be reached right now"
+CONVERSATION_OPEN = "a conversation is open on the speaker"
+DID_NOT_SAY = "the speaker did not say it"
+REFUSALS = {"no_speaker": CANNOT_REACH, "busy": CONVERSATION_OPEN, "not_now": "not now", "too_soon": "too soon",
+            "failed": DID_NOT_SAY}
+DROPPED = object()                       # a start's result when its attending connection went away
+RETRY_AT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})")
+
+
+def retry_time(value):
+    """The hub's retry_at, re-written from the parsed time so that nothing but a time reaches
+    Frank; None unless it is RFC 3339 with an offset."""
+    if not isinstance(value, str) or not RETRY_AT.fullmatch(value):
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+class Attending:
+    """The hub's attending connection: starts go out on it, results come back on it."""
+
+    def __init__(self, writer):
+        self.writer = writer
+        self.start = None                # (start id, future for (outcome, retry_at)) while one waits
+        self.closed = False
+
+    def drop(self):
+        """Gone or replaced: a start waiting on it ends at once, and nothing more is sent on it."""
+        self.closed = True
+        if self.start is not None and not self.start[1].done():
+            self.start[1].set_result((DROPPED, None))
+        self.writer.close()
 
 
 class Bridge:
@@ -472,6 +557,9 @@ class Bridge:
         self.expired_requests = 0
         self.refused_answers = 0
         self.unknown_answers = 0
+        self.refused_speaks = 0
+        self.attending = None            # the hub's attending connection (Attending), or None
+        self.start_waiting = None        # the start that waits for the hub's result, or None
         self.out = None
         self.out_lock = asyncio.Lock()
         self.tasks = set()
@@ -554,9 +642,13 @@ class Bridge:
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": [ANSWER_TOOL]}
+            return {"tools": [ANSWER_TOOL, SPEAK_TOOL]}
         if method == "tools/call":
-            return self.answer(params)
+            if params.get("name") == "answer":
+                return self.answer(params)
+            if params.get("name") == "speak":
+                return await self.speak(params)
+            raise RpcError(-32602, "unknown tool")
         if method == "events/list":
             return EVENTS
         if method in ("events/subscribe", "events/unsubscribe"):
@@ -565,8 +657,6 @@ class Bridge:
 
     # -- the answer tool
     def answer(self, params):
-        if params.get("name") != "answer":
-            raise RpcError(-32602, "unknown tool")
         args = params.get("arguments")
         if not isinstance(args, dict) or set(args) != {"id", "text"} or not all(isinstance(v, str) for v in args.values()):
             return tool_result("answer needs exactly a string id and a string text", error=True)
@@ -584,6 +674,63 @@ class Bridge:
         del self.inflight[args["id"]]
         future.set_result(text)
         return tool_result("delivered")
+
+    # -- the speak tool
+    async def speak(self, params):
+        """Hand Frank's text to the attending hub as a start, and wait for the hub's result at most
+        START_TTL_S + START_GRACE_S. One start at a time; the text is gone when this returns."""
+        args = params.get("arguments")
+        if not isinstance(args, dict) or set(args) != {"text"} or not isinstance(args["text"], str):
+            return tool_result("speak needs exactly a string text", error=True)
+        text = spoken(args["text"])      # checked first: nothing unusable goes to the hub
+        if not text:
+            self.refused_speaks += 1
+            log("speak refused: empty, over %d characters or not printable; nothing went to the hub (%d so far)"
+                % (MAX_TEXT, self.refused_speaks))
+            return tool_result(SPEAK_UNUSABLE, error=True)
+        sid = secrets.token_hex(16)                         # 128 random bits, used once
+        tag = "start %s, %d words" % (sid[:8], len(text.split()))
+        conn = self.hub_attending()
+        if conn is None:
+            log("%s: no hub attending" % tag)
+            return tool_result(CANNOT_REACH, error=True)
+        if self.start_waiting is not None:
+            log("%s: refused: another start is waiting" % tag)
+            return tool_result(CONVERSATION_OPEN, error=True)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        result = loop.create_future()
+        self.start_waiting = conn.start = (sid, result)
+        try:
+            line = {"type": "start", "id": sid, "text": text, "ttl_s": START_TTL_S}
+            text = None
+            try:
+                await self.send(conn.writer, line)
+            except (ConnectionError, OSError, asyncio.TimeoutError):
+                conn.drop()              # a hub that does not read is not attending
+            line = None
+            done, _ = await asyncio.wait({result}, timeout=max(0, started + START_TTL_S + START_GRACE_S - loop.time()))
+            took = loop.time() - started
+            if not done:
+                log("%s: no result from the hub after %.1f s" % (tag, took))
+                return tool_result(DID_NOT_SAY, error=True)
+            outcome, retry_at = result.result()
+            if outcome is DROPPED:
+                log("%s: the attending connection closed after %.1f s" % (tag, took))
+                return tool_result(DID_NOT_SAY, error=True)
+            if outcome == "speaking":
+                log("%s: speaking after %.1f s" % (tag, took))
+                return tool_result(SPEAKING % sid)
+            known = outcome in REFUSALS
+            when = retry_time(retry_at) if outcome in ("not_now", "too_soon") else None
+            later = ", not before %s" % when if when else ""
+            log("%s: refused: %s%s after %.1f s" % (tag, outcome if known else "an unknown outcome", later, took))
+            return tool_result(REFUSALS[outcome] + later if known else DID_NOT_SAY, error=True)
+        finally:
+            if self.start_waiting is not None and self.start_waiting[0] == sid:
+                self.start_waiting = None
+            if conn.start is not None and conn.start[0] == sid:
+                conn.start = None
 
     # -- subscriptions
     def subscription_params(self, params, subscribe):
@@ -684,7 +831,10 @@ class Bridge:
             if isinstance(m, dict) and m.get("type") == "status" and set(m) == {"type"}:
                 a = self.subs.active()
                 return await self.send(writer, {"type": "status", "subscribed": bool(a), "in_flight": len(self.inflight),
-                                                "expires": rfc3339(max(v["expires"] for v in a.values())) if a else None})
+                                                "expires": rfc3339(max(v["expires"] for v in a.values())) if a else None,
+                                                "attended": self.hub_attending() is not None})
+            if isinstance(m, dict) and m.get("type") == "attend" and set(m) == {"type"}:
+                return await self.attend(reader, writer)
             if isinstance(m, dict) and m.get("type") == "request":
                 return await self.request(m, reader, writer)
             await self.refuse(writer, None, "bad_request", "not a request")
@@ -700,6 +850,47 @@ class Bridge:
         writer.write((json.dumps(msg, separators=(",", ":")) + "\n").encode())
         await asyncio.wait_for(writer.drain(), HUB_WRITE_S)
 
+    def hub_attending(self):
+        """The attending connection a start may go out on: not one that is closing."""
+        return self.attending if self.attending is not None and not self.attending.closed else None
+
+    async def attend(self, reader, writer):
+        """The hub's attending connection, kept open until the hub closes it or a newer one
+        replaces it. Every line from the hub on it is a result for a start."""
+        conn, old = Attending(writer), self.attending
+        self.attending = conn
+        if old is not None:
+            old.drop()
+        log("the hub began attending%s" % ("; the earlier attending connection is closed" if old else ""))
+        try:
+            while True:
+                try:
+                    line = await reader.readline()
+                except (ValueError, asyncio.LimitOverrunError):
+                    log("attending connection: a line over %d bytes; closing it" % MAX_HUB_LINE)
+                    break
+                if not line.endswith(b"\n"):
+                    break                # closed by the hub, or by drop()
+                self.on_result(conn, line)
+        finally:
+            if self.attending is conn:
+                self.attending = None
+                log("the hub stopped attending")
+            conn.drop()
+
+    def on_result(self, conn, line):
+        try:
+            m = json.loads(line)
+        except ValueError:
+            m = None
+        if not isinstance(m, dict) or m.get("type") != "result":
+            return log("attending connection: a line that is not a result was ignored")
+        start = conn.start
+        if start is None or start[1].done() or m.get("id") != start[0]:
+            return log("a result for no start waiting was ignored (late or unknown)")
+        outcome = m.get("outcome")
+        start[1].set_result((outcome if isinstance(outcome, str) else None, m.get("retry_at")))
+
     async def refuse(self, writer, hid, reason, why=""):
         log("request %s refused: %s%s" % (hid[:8] if hid else "-", reason, " (%s)" % why if why else ""))
         try:
@@ -711,8 +902,11 @@ class Bridge:
         hid = m.get("id") if isinstance(m.get("id"), str) and re.fullmatch(r"[0-9a-f]{32}", m["id"]) else None
         text = spoken(m.get("text"))
         ttl = m.get("ttl_s")
-        if (hid is None or set(m) != {"type", "id", "mode", "text", "ttl_s"} or m.get("mode") not in ("ask", "tell")
-                or not text or isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not 5 <= ttl <= 120):
+        reply_to = replying_to(m["re"]) if "re" in m else None
+        fields = {"type", "id", "mode", "text", "ttl_s"} | ({"re"} if "re" in m else set())
+        if (hid is None or set(m) != fields or m.get("mode") not in ("ask", "tell") or not text
+                or isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not 5 <= ttl <= 120
+                or ("re" in m and reply_to is None)):
             return await self.refuse(writer, hid, "bad_request", "malformed")
         if hid in self.hub_ids:
             return await self.refuse(writer, hid, "bad_request", "id already in flight")
@@ -730,12 +924,15 @@ class Bridge:
         self.inflight[aid] = answer
         self.hub_ids.add(hid)
         mode = m["mode"]
-        tag = "request %s %s, %d words" % (hid[:8], mode, len(text.split()))
+        tag = "request %s %s, %d words%s" % (hid[:8], mode, len(text.split()),
+                                            ", reply to %s" % reply_to["id"][:8] if reply_to else "")
         wall = time.time()
+        data = {"id": aid, "mode": mode, "text": text, "answer_by": rfc3339(wall + ttl)}
+        if reply_to:
+            data["re"] = reply_to
         body = json.dumps({"eventId": "evt_" + aid, "name": EVENT, "timestamp": rfc3339(wall, ms=True),
-                           "data": {"id": aid, "mode": mode, "text": text, "answer_by": rfc3339(wall + ttl)},
-                           "cursor": None}, separators=(",", ":"), ensure_ascii=False).encode()
-        text = None
+                           "data": data, "cursor": None}, separators=(",", ":"), ensure_ascii=False).encode()
+        text = reply_to = data = None
         closed = asyncio.ensure_future(until_closed(reader))
         posts = [asyncio.ensure_future(self.deliver(sid, "evt_" + aid, body, accept_by, tag)) for sid in targets]
         body = None

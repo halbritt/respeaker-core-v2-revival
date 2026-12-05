@@ -17,11 +17,17 @@ domain, port, public address, no redirects); nothing in the bridge can switch th
     dot.check()                     # AssertionError on a bad signature or any protocol slip
 
 reply(mode, text) returns the answer text ("" when Frank cannot help) or None to leave the
-request unanswered; answer_delay waits before the call. dot.events holds the delivered events,
-dot.calls the answer calls with their results. Hub(path) is the hub's end of the socket.
+request unanswered; answer_delay waits before the call. dot.events holds the delivered events
+(dot.bodies their raw bytes), each checked against the payloadSchema events/list published;
+dot.calls the answer calls with their results. dot.speak(text) calls the speak tool.
+
+Hub(path) is the hub's end of the socket: one request per connection, or, after attend(), the
+connection the hub keeps open, where read() gives a start and result() answers it.
+constants={"START_TTL_S": 1} makes the launcher shorten a bridge constant for one test.
 """
 import asyncio
 import base64
+import datetime
 import hashlib
 import hmac
 import json
@@ -40,6 +46,7 @@ PUBLIC_ADDRESS = "8.8.8.8"          # resolve() answers with it; nothing ever co
 LAUNCHER = r'''
 import asyncio, importlib.machinery, importlib.util, ipaddress, json, sys
 path, port, table = sys.argv[1], int(sys.argv[2]), json.loads(sys.argv[3])
+constants = json.loads(sys.argv[4]) if len(sys.argv) > 4 else {}
 loader = importlib.machinery.SourceFileLoader("rsp_frank_bridge", path)
 spec = importlib.util.spec_from_file_location("rsp_frank_bridge", path, loader=loader)
 bridge = importlib.util.module_from_spec(spec)
@@ -54,6 +61,9 @@ async def dial(ip, dial_port, host):           # the stand-in, for a resolved ad
     return await asyncio.open_connection("127.0.0.1", port)
 
 bridge.resolve, bridge.dial = resolve, dial
+for name, value in constants.items():          # a shorter wait for one test; no setting does this
+    assert isinstance(getattr(bridge, name), (int, float)), name
+    setattr(bridge, name, value)
 sys.exit(bridge.main([]))
 '''
 
@@ -70,7 +80,8 @@ def sign(secret, msg_id, stamp, body):
 
 
 class StandInDot:
-    def __init__(self, workdir, reply=None, *, host=CALLBACK_HOST, addresses=(PUBLIC_ADDRESS,), env=None):
+    def __init__(self, workdir, reply=None, *, host=CALLBACK_HOST, addresses=(PUBLIC_ADDRESS,), env=None,
+                 constants=None):
         self.dir = Path(workdir)
         self.state = self.dir / "bridge-state"
         run = self.dir / "run"
@@ -92,8 +103,11 @@ class StandInDot:
         self.hang = False                   # the callback takes events but never answers
         self.event_status = []              # statuses for the next events (then 200)
         self.env = dict(env or {})
+        self.constants = dict(constants or {})
+        self.payload_schema = None          # from events/list; every event's data must fit it
         self.sub_id = None
         self.events, self.calls, self.problems, self.posts = [], [], [], []
+        self.bodies, self.speaks = [], []
         self.verifications = 0
         self.proc, self.server, self.returncode = None, None, None
         self.stderr = bytearray()
@@ -107,7 +121,7 @@ class StandInDot:
         port = self.server.sockets[0].getsockname()[1]
         env = dict(os.environ, FRANK_BRIDGE_STATE=str(self.state), FRANK_BRIDGE_SOCKET=str(self.socket), **self.env)
         self.proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-B", "-c", LAUNCHER, str(BRIDGE), str(port), json.dumps(self.table),
+            sys.executable, "-B", "-c", LAUNCHER, str(BRIDGE), str(port), json.dumps(self.table), json.dumps(self.constants),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
         self.stderr.clear()
         self.shook, self.returncode = False, None
@@ -198,8 +212,9 @@ class StandInDot:
         await self.send_line(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')
         events = (await self.rpc("events/list", {}))["result"]["events"]
         assert [e["name"] for e in events] == ["voice.requested"] and events[0]["delivery"] == ["webhook"]
+        self.payload_schema = events[0]["payloadSchema"]
         tools = (await self.rpc("tools/list", {}))["result"]["tools"]
-        assert [t["name"] for t in tools] == ["answer"], tools
+        assert [t["name"] for t in tools] == ["answer", "speak"], tools
         self.shook = True
 
     def delivery(self, secret=None, url=None):
@@ -236,6 +251,12 @@ class StandInDot:
         res = await self.rpc("tools/call", {"name": "answer", "arguments": {"id": rid, "text": text}})
         self.calls.append((rid, text, res.get("result")))
         return res.get("result")
+
+    async def speak(self, text, timeout=15):
+        """tools/call speak; the tool result (or the JSON-RPC error response)."""
+        res = await self.rpc("tools/call", {"name": "speak", "arguments": {"text": text}}, timeout)
+        self.speaks.append((text, res.get("result")))
+        return res.get("result", res)
 
     # -- the callback
     async def http(self, reader, writer):
@@ -287,6 +308,7 @@ class StandInDot:
                 return 500, b"{}"
             echo = msg["challenge"] if self.challenge == "echo" else "not-" + msg["challenge"]
             return 200, json.dumps({"challenge": echo}).encode()
+        self.bodies.append(body)
         self.check_event(msg, msg_id, headers)
         status = self.event_status.pop(0) if self.event_status else 200
         if 200 <= status < 300:
@@ -298,8 +320,10 @@ class StandInDot:
         data = msg.get("data")
         if (set(msg) != {"eventId", "name", "timestamp", "data", "cursor"} or msg["name"] != "voice.requested"
                 or msg["eventId"] != msg_id or msg["cursor"] is not None or not isinstance(data, dict)
-                or set(data) != {"id", "mode", "text", "answer_by"} or data["mode"] not in ("ask", "tell")):
+                or set(data) - {"re"} != {"id", "mode", "text", "answer_by"} or data["mode"] not in ("ask", "tell")):
             self.problems.append("event shape")
+        elif self.payload_schema is not None and not fits(self.payload_schema, data):
+            self.problems.append("event data does not fit the published payloadSchema")
         if self.sub_id and headers.get("x-mcp-subscription-id") != self.sub_id:
             self.problems.append("event for another subscription id")
 
@@ -352,9 +376,54 @@ class Hub:
     def close(self):
         self.writer.close()
 
+    async def attend(self):
+        """Open the connection the hub keeps open for starts."""
+        await self.open()
+        await self.send({"type": "attend"})
+        return self
 
-def request(text, mode="ask", ttl_s=30, rid=None):
-    return {"type": "request", "id": rid or secrets.token_hex(16), "mode": mode, "text": text, "ttl_s": ttl_s}
+    async def result(self, start_id, outcome, **extra):
+        await self.send({"type": "result", "id": start_id, "outcome": outcome, **extra})
+
+    async def quiet(self, timeout=0.3):
+        """True when no line comes within timeout and the connection stays open."""
+        try:
+            await asyncio.wait_for(self.reader.readline(), timeout)
+        except asyncio.TimeoutError:
+            return True
+        return False
+
+
+def request(text, mode="ask", ttl_s=30, rid=None, re=None):
+    out = {"type": "request", "id": rid or secrets.token_hex(16), "mode": mode, "text": text, "ttl_s": ttl_s}
+    if re is not None:
+        out["re"] = re
+    return out
+
+
+def fits(schema, value):
+    """value against the part of JSON Schema the bridge's payloadSchema uses; written
+    independently of the bridge. A keyword it does not know fails the check."""
+    known = {"type", "description", "properties", "required", "additionalProperties", "enum", "format"}
+    if set(schema) - known:
+        return False
+    if schema.get("type") == "object":
+        props = schema.get("properties", {})
+        if not isinstance(value, dict) or any(k not in value for k in schema.get("required", [])):
+            return False
+        if schema.get("additionalProperties") is False and any(k not in props for k in value):
+            return False
+        return all(fits(props[k], v) for k, v in value.items() if k in props)
+    if schema.get("type") == "string":
+        if not isinstance(value, str) or ("enum" in schema and value not in schema["enum"]):
+            return False
+        if schema.get("format") == "date-time":
+            try:
+                return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
+            except ValueError:
+                return False
+        return True
+    return False
 
 
 async def exchange(path, msg, timeout=30):
