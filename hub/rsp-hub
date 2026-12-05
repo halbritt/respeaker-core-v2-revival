@@ -1395,6 +1395,10 @@ class HomeControl:
                 edom = eid.split(".", 1)[0]
                 if edom in HOME_HARD_DENY_DOMAINS:
                     continue
+                if edom == "switch" and eid not in self.policy.switches:
+                    continue
+                if edom == "script" and eid not in self.policy.scripts:
+                    continue
                 area_raw = row.get("area")
                 akey = areas.get(norm_key(area_raw), norm_key(area_raw)) if area_raw else None
                 aname = area_labels.get(akey, str(area_raw)) if akey else ""
@@ -1432,9 +1436,9 @@ class HomeControl:
         allowed = self._allowed_domains(mode)
         if (domain and domain not in allowed) or (tdom and tdom not in allowed):
             return "disallowed", HOME_DISALLOWED
-        if mode == "act" and tdom == "switch" and target.lower() not in self.policy.switches:
+        if tdom == "switch" and target.lower() not in self.policy.switches:
             return "disallowed", HOME_DISALLOWED
-        if mode == "act" and tdom == "script" and target.lower() not in self.policy.scripts:
+        if tdom == "script" and target.lower() not in self.policy.scripts:
             return "disallowed", HOME_DISALLOWED
         return None
 
@@ -1465,6 +1469,7 @@ class HomeControl:
     def _resolve(self, cat, mode, domain, target, area):
         pool = [e for e in cat.entities if (not domain or e.domain == domain) and (
             mode == "query" or e.exposed or e.entity_id in self.policy.switches or e.entity_id in self.policy.scripts)]
+        pre_area_pool = list(pool)
         tnorm, anorm = norm_key(target), norm_key(area)
         if domain in ("light", "fan") and tnorm in ("all", domain, domain + "s", "all " + domain + "s"):
             if not any(e.match_score(tnorm) == 2 for e in pool):
@@ -1484,10 +1489,25 @@ class HomeControl:
                     if dkey is None:
                         return None, ("not_found", "Default home room was not found.")
                     pool = [e for e in pool if e.area_key == dkey]
+                    if not pool and domain == "climate" and len(pre_area_pool) == 1 and pre_area_pool[0].area_key is None:
+                        return pre_area_pool, None
                 elif len({e.area_key for e in pool if e.area_key is not None}) > 1:
                     return None, ("clarify_area", "Which room?")
+        if mode == "act" and not tnorm and (
+            domain in ("scene", "script") or any(e.domain in ("scene", "script") for e in pool)
+        ):
+            if len(pool) >= 2:
+                return None, ("clarify_target", self._clarify_target(pool))
+            return None, ("clarify_target", "Which %s?" % (domain or "item"))
         if tnorm:
             hits = self._pick_matches(pool, tnorm)
+            if not hits and domain == "climate" and not anorm and not whole and tnorm in (
+                "thermostat", "climate", "hvac", "heater", "ac"
+            ):
+                if len(pool) == 1:
+                    hits = pool
+                elif len(pre_area_pool) == 1 and pre_area_pool[0].area_key is None:
+                    hits = pre_area_pool
             if not hits:
                 return None, ("not_found", "I couldn't find a matching device.")
             if len(hits) > 1 and not anorm and not whole and self.policy.area:
@@ -1549,6 +1569,73 @@ class HomeControl:
             return {"color_name": s}
         raise ValueError("unsupported light value")
 
+    @staticmethod
+    def _parse_temp(value):
+        raw = value.get("temperature") if isinstance(value, dict) else value
+        if raw is None or isinstance(raw, bool):
+            raise ValueError("bad temperature")
+        if isinstance(raw, str):
+            m = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*(?:°?\s*[fc]|degrees?)?\s*", raw, re.I)
+            if not m:
+                raise ValueError("bad temperature")
+            temp = float(m.group(1))
+        else:
+            temp = float(raw)
+        if not (math.isfinite(temp) and 0 <= temp <= 120):
+            raise ValueError("bad temperature")
+        return temp
+
+    @staticmethod
+    def _parse_percent(value, key):
+        raw = value.get(key) if isinstance(value, dict) else value
+        if raw is None or isinstance(raw, bool):
+            raise ValueError("bad percentage")
+        if isinstance(raw, str):
+            m = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*(?:%|percent)?\s*", raw, re.I)
+            if not m:
+                raise ValueError("bad percentage")
+            num = float(m.group(1))
+        else:
+            num = float(raw)
+        if not math.isfinite(num):
+            raise ValueError("bad percentage")
+        return max(0, min(100, int(round(num))))
+
+    @staticmethod
+    def _parse_volume(value):
+        raw = value.get("volume_level") if isinstance(value, dict) else value
+        if raw is None or isinstance(raw, bool):
+            raise ValueError("bad volume")
+        if isinstance(raw, str):
+            m = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*(%|percent)?\s*", raw, re.I)
+            if not m:
+                raise ValueError("bad volume")
+            num, has_pct = float(m.group(1)), bool(m.group(2))
+            if not math.isfinite(num):
+                raise ValueError("bad volume")
+            lvl = num / 100.0 if (has_pct or num > 1.0 or ("." not in m.group(1) and num >= 1.0)) else num
+        else:
+            num = float(raw)
+            if not math.isfinite(num):
+                raise ValueError("bad volume")
+            lvl = num / 100.0 if num > 1.0 else num
+        return max(0.0, min(1.0, lvl))
+
+    @staticmethod
+    def _parse_mute(value):
+        if value is None or value == "":
+            return True
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and math.isfinite(value):
+            return bool(value)
+        s = str(value).strip().lower()
+        if s in ("true", "1", "on", "yes", "mute"):
+            return True
+        if s in ("false", "0", "off", "no", "unmute"):
+            return False
+        raise ValueError("bad mute value")
+
     @classmethod
     def _service_call(cls, domain, action, value):
         act = (action or "").strip().lower()
@@ -1561,38 +1648,34 @@ class HomeControl:
                 return "turn_on", cls._light_data(value)
             raise ValueError("unsupported light action")
         if domain == "climate":
+            hvac_modes = ("heat", "cool", "heat_cool", "auto", "dry", "fan_only", "off")
             if act in ("turn_off", "off", "turn_on", "on"):
                 return ("turn_off" if act in ("turn_off", "off") else "turn_on"), {}
-            if act in ("set_temperature", "set_temp") or (act == "set" and not isinstance(value, str)):
-                raw = value.get("temperature") if isinstance(value, dict) else value
-                temp = float(raw)
-                if not (math.isfinite(temp) and 0 <= temp <= 120):
-                    raise ValueError("bad temperature")
-                data = {"temperature": temp}
-                if isinstance(value, dict) and isinstance(value.get("hvac_mode"), str):
-                    data["hvac_mode"] = value["hvac_mode"].strip().lower()
-                return "set_temperature", data
-            if act in ("set_hvac_mode", "set_mode", "mode") or (act == "set" and isinstance(value, str)):
-                mode = (value.get("hvac_mode") if isinstance(value, dict) else value) or ""
-                mode = str(mode).strip().lower()
-                if mode not in ("heat", "cool", "heat_cool", "auto", "dry", "fan_only", "off"):
+            raw_mode = value.get("hvac_mode") if isinstance(value, dict) else value
+            mode_str = raw_mode.strip().lower() if isinstance(raw_mode, str) else ""
+            if act in ("set_hvac_mode", "set_mode", "mode") or (act in ("set", "") and mode_str in hvac_modes):
+                if mode_str not in hvac_modes:
                     raise ValueError("bad hvac_mode")
-                return "set_hvac_mode", {"hvac_mode": mode}
+                return "set_hvac_mode", {"hvac_mode": mode_str}
+            if act in ("set_temperature", "set_temp", "set", ""):
+                data = {"temperature": cls._parse_temp(value)}
+                if isinstance(value, dict) and isinstance(value.get("hvac_mode"), str):
+                    hm = value["hvac_mode"].strip().lower()
+                    if hm in hvac_modes:
+                        data["hvac_mode"] = hm
+                return "set_temperature", data
             raise ValueError("unsupported climate action")
         if domain == "fan":
             if act in ("", "turn_on", "on", "turn_off", "off", "toggle"):
-                svc = {"on": "turn_on", "off": "turn_off", "": "turn_on"}.get(act, act)
-                return svc, {}
+                return {"on": "turn_on", "off": "turn_off", "": "turn_on"}.get(act, act), {}
             if act in ("set_percentage", "set"):
-                pct = int(round(float(value.get("percentage") if isinstance(value, dict) else value)))
-                return "set_percentage", {"percentage": max(0, min(100, pct))}
+                return "set_percentage", {"percentage": cls._parse_percent(value, "percentage")}
             raise ValueError("unsupported fan action")
         if domain == "humidifier":
             if act in ("", "turn_on", "on", "turn_off", "off"):
                 return ("turn_off" if act in ("turn_off", "off") else "turn_on"), {}
             if act in ("set_humidity", "set"):
-                hum = int(round(float(value.get("humidity") if isinstance(value, dict) else value)))
-                return "set_humidity", {"humidity": max(0, min(100, hum))}
+                return "set_humidity", {"humidity": cls._parse_percent(value, "humidity")}
             if act in ("set_mode", "mode"):
                 return "set_mode", {"mode": str(value).strip()}
             raise ValueError("unsupported humidifier action")
@@ -1604,12 +1687,13 @@ class HomeControl:
                        "media_next_track", "media_previous_track"):
                 return svc, {}
             if svc in ("volume_set", "set_volume"):
-                lvl = float(value.get("volume_level") if isinstance(value, dict) else value)
-                if lvl > 1.0:
-                    lvl /= 100.0
-                return "volume_set", {"volume_level": max(0.0, min(1.0, lvl))}
+                return "volume_set", {"volume_level": cls._parse_volume(value)}
+            if svc == "mute":
+                return "volume_mute", {"is_volume_muted": True}
+            if svc == "unmute":
+                return "volume_mute", {"is_volume_muted": False}
             if svc == "volume_mute":
-                return "volume_mute", {"is_volume_muted": bool(value)}
+                return "volume_mute", {"is_volume_muted": cls._parse_mute(value)}
             raise ValueError("unsupported media_player action")
         if domain == "switch":
             if act in ("", "turn_on", "on", "turn_off", "off", "toggle"):

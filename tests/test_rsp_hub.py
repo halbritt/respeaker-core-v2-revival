@@ -3181,3 +3181,74 @@ def test_home_ws_rpc_prefetch_timeout_disabled_and_privacy_log(monkeypatch, tmp_
     assert len(home_logs) == 3
     for secret in ("canary-secret-item", "Guest Suite", "Shopping List", "Patio Bolt", "groceries"):
         assert secret not in err
+
+
+def test_home_string_values_for_climate_fan_humidifier_and_media_player(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    sc = H.HomeControl._service_call
+    assert sc("climate", "set", "70") == ("set_temperature", {"temperature": 70.0})
+    assert sc("climate", "set", "70°F") == ("set_temperature", {"temperature": 70.0})
+    assert sc("climate", "set", "21C") == ("set_temperature", {"temperature": 21.0})
+    assert sc("climate", "set", "68 degrees") == ("set_temperature", {"temperature": 68.0})
+    assert sc("climate", "set", "cool") == ("set_hvac_mode", {"hvac_mode": "cool"})
+    assert sc("fan", "set", "50%") == ("set_percentage", {"percentage": 50})
+    assert sc("humidifier", "set", "45 percent") == ("set_humidity", {"humidity": 45})
+    assert sc("media_player", "volume_set", "50%") == ("volume_set", {"volume_level": 0.5})
+    assert sc("media_player", "volume_set", "1%") == ("volume_set", {"volume_level": 0.01})
+    assert sc("media_player", "volume_set", "0.4") == ("volume_set", {"volume_level": 0.4})
+    assert sc("media_player", "volume_set", "0") == ("volume_set", {"volume_level": 0.0})
+    assert sc("media_player", "mute", None) == ("volume_mute", {"is_volume_muted": True})
+    assert sc("media_player", "unmute", None) == ("volume_mute", {"is_volume_muted": False})
+    assert sc("media_player", "volume_mute", "false") == ("volume_mute", {"is_volume_muted": False})
+    assert sc("media_player", "volume_mute", "") == ("volume_mute", {"is_volume_muted": True})
+    for dom, act, val in (("climate", "set", True), ("fan", "set", "nan"), ("media_player", "volume_mute", "maybe")):
+        with pytest.raises(ValueError):
+            sc(dom, act, val)
+
+
+def test_home_scene_script_empty_target_unallowlisted_query_and_roomless_climate(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    ha = HomeFakeHA()
+    ha.entities = [e for e in ha.entities if e["entity_id"] != "climate.window_ac"] + [
+        {"entity_id": "climate.main_hvac", "friendly_name": "Main HVAC", "state": "cool", "area": None, "aliases": []},
+        {"entity_id": "scene.relax", "friendly_name": "Relax", "state": "scening", "area": None, "aliases": []},
+        {"entity_id": "scene.reading", "friendly_name": "Reading", "state": "scening", "area": None, "aliases": []},
+    ]
+    ha.exposed["climate.main_hvac"] = {"conversation": True}
+    ha.exposed["scene.relax"] = {"conversation": True}
+    ha.exposed["scene.reading"] = {"conversation": True}
+
+    policy, _ = H.configured_home({
+        "HUB_HOME": "1", "HUB_HOME_AREA": "suite_2",
+        "HUB_HOME_SWITCHES": "switch.coffee_pot", "HUB_HOME_SCRIPTS": "bedtime_scene",
+    })
+    ctrl = H.HomeControl(policy)
+    ctrl.refresh(ha)
+    assert {e.entity_id for e in ctrl.catalog.entities if e.domain == "switch"} == {"switch.coffee_pot"}
+    assert {e.entity_id for e in ctrl.catalog.entities if e.domain == "script"} == {"script.bedtime_scene"}
+
+    # Un-allowlisted switch/script blocked in query mode too
+    ha.calls.clear()
+    res, verdict, _ = ctrl.execute(ha, {"mode": "query", "domain": "switch", "target": "switch.router"})
+    assert verdict == "disallowed" and ha.calls == []
+    res, verdict, _ = ctrl.execute(ha, {"mode": "query", "domain": "script", "target": "script.dangerous_reset"})
+    assert verdict == "disallowed" and ha.calls == []
+    res, verdict, _ = ctrl.execute(ha, {"mode": "query", "domain": "switch", "target": "core router"})
+    assert verdict == "not_found" and ha.calls == []
+
+    # Never sweep scenes or scripts when target is empty
+    res, verdict, _ = ctrl.execute(ha, {"mode": "act", "domain": "scene", "action": "turn_on", "target": ""})
+    assert verdict == "clarify_target" and res["text"] == "Which one: Relax or Reading?" and ha.calls == []
+    res, verdict, _ = ctrl.execute(ha, {"mode": "act", "domain": "script", "action": "turn_on", "target": ""})
+    assert verdict == "clarify_target" and res["text"] == "Which script?" and ha.calls == []
+
+    # Single un-area'd climate fallback when HUB_HOME_AREA is set
+    res, verdict, _ = ctrl.execute(ha, {"mode": "act", "domain": "climate", "action": "set", "target": "", "value": "70°F"})
+    assert verdict == "ok" and ha.calls[-1][1]["entity_id"] == "climate.main_hvac"
+    assert ha.calls[-1][1]["data"] == {"temperature": 70.0}
+    ha.calls.clear()
+    res, verdict, _ = ctrl.execute(ha, {
+        "mode": "act", "domain": "climate", "action": "set", "target": "thermostat", "value": "cool",
+    })
+    assert verdict == "ok" and ha.calls[-1][1]["entity_id"] == "climate.main_hvac"
+    assert ha.calls[-1][1]["data"] == {"hvac_mode": "cool"}
