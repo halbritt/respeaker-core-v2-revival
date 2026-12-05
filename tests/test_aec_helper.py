@@ -72,6 +72,22 @@ def _run(tmp_path: Path, env: dict[str, str], record: bool = False) -> tuple[byt
         "def leave(code):\n"
         "    played = sum(1 for b in m.PLAYED.blocks if b is not None)\n"
         "    print('PLAYED_BLOCKS=%d PLAYBACK_SEEN=%d' % (played, m.PLAYBACK[0] > 0), file=sys.stderr, flush=True)\n"
+        # Every writer is done by now except, in mic mode, the tee from the canceller to the FIFO:
+        # let it finish, then close this process's write ends of the FIFO, so drain() reads what
+        # is left and then the end, instead of waiting out its 5 s for an end that never comes.
+        "    for other in threading.enumerate():\n"
+        "        if 'tee_to_odas' in other.name:\n"
+        "            other.join(5)\n"
+        "    import fcntl, stat\n"
+        f"    st = os.stat({str(fifo)!r})\n"
+        "    for fd in range(3, 1024):\n"
+        "        try:\n"
+        "            mine = os.fstat(fd)\n"
+        "            if ((mine.st_dev, mine.st_ino) == (st.st_dev, st.st_ino) and stat.S_ISFIFO(mine.st_mode)\n"
+        "                    and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY):\n"
+        "                os.close(fd)\n"
+        "        except OSError:\n"
+        "            pass\n"
         "    t.join(5)\n"
         "    print('MIC_BYTES=%d' % len(m.MIC.buf), file=sys.stderr, flush=True)\n"
         "    real_exit(code)\n"
