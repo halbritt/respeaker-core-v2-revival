@@ -403,7 +403,8 @@ the local model) takes 2.7 s and is repeated every 5 minutes, so sessions never 
   `HUB_HOME_ACT_DOMAINS` (`light,climate,fan,humidifier,media_player,scene,todo`), explicit switch
   entity IDs in `HUB_HOME_SWITCHES`, and explicit script IDs in `HUB_HOME_SCRIPTS`. State queries
   read `HUB_HOME_READ_DOMAINS` (`lock,binary_sensor,sensor,weather,person`). Denied domains (`hassio`,
-  `homeassistant`, `automation`, `update`, `alarm_control_panel`, and write actions on `lock`) are
+  `homeassistant`, `automation`, `update`, `alarm_control_panel`, `shell_command`, `command_line`,
+  `python_script`, and write actions on `lock`) are
   refused in Python before calling Home Assistant. When the speaker names no room, `HUB_HOME_AREA`
   picks the default area (for example `kitchen` or `study`), matching slugs and display names; only
   an explicit "all rooms", "everywhere" or "whole home" expands to the whole house (`area="all"`).
@@ -415,7 +416,7 @@ the local model) takes 2.7 s and is repeated every 5 minutes, so sessions never 
   `ha/custom_components/rsp_voice` into Home Assistant's `custom_components/` directory, set
   `HUB_HA_CLIENT_TOKEN_FILE` to a separate mode-600 token file (not `HUB_TOKEN_FILE`), configure
   `HUB_HA_START_QUIET` (`22:00-07:00`), `HUB_HA_ROOM_SENSORS` (`0`, off by default) and
-  `HUB_HA_MEDIA_ORIGIN`, and add the integration in Home Assistant at `ws://<hub>:8765`.
+  `HUB_HA_MEDIA_ORIGIN`, and add the integration in Home Assistant at `ws://<hub>:8913`.
   - *Announcements (`media_player` and `assist_satellite`, `script.announce` compatible).* Signed
     media URLs are fetched from the allowed origin without redirects, transcoded by `rsp-hub` with
     `ffmpeg` to 16 kHz mono PCM, and scaled on the board to at most `0.65` gain so the 5 V
