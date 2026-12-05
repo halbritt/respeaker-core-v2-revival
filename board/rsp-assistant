@@ -61,6 +61,7 @@ HUB = env("ASSIST_HUB", "")                    # ws://host:8913 of rsp-hub (enri
 HUB_TOKEN = env("ASSIST_HUB_TOKEN", "")
 NUDGE_GAP = env("ASSIST_NUDGE_GAP_MS", 500, int) / 1000.0   # quiet after the board stops before a nudge
 FRANK_WAIT = env("ASSIST_FRANK_WAIT_S", 100.0, float)       # how long "ask Frank" may take (via the hub)
+FRANK_SLOW = env("ASSIST_FRANK_SLOW_S", 15.0, float)        # no answer from Frank this long: say so once (0 = never)
 WARM = env("ASSIST_WARM_S", 100.0, float)       # keep a session open and ready, renewed this often (0 = off); Google closes idle ones at 120 s
 SILENCE_MS = env("ASSIST_SILENCE_MS", 0, int)   # end-of-speech silence for Gemini's VAD (0 = its default)
 SEARCH = env("ASSIST_SEARCH", "1") == "1"
@@ -583,9 +584,16 @@ The background models are: {names}. The default is {default_model()}. If the per
 default model, call set_model. Frank is the person's own agent: it knows their plans,
 habits and what they have told it, which you and the background models do not. Call frank when
 the person says "ask Frank" or "tell Frank", or when a question depends on their own plans or
-history; pass their words. Say in a few words that you are checking with Frank, which can take
-half a minute, and when the answer arrives say it in your own words. When the person says goodbye or that they are done, say a brief
-goodbye and call end_conversation."""
+history; pass their words. Say in a few words that you are checking with Frank, which usually
+takes some seconds and sometimes about a minute, and when the answer arrives say it in your own
+words. When the person says goodbye or that they are done, say a brief goodbye and call
+end_conversation."""
+
+# Said through the voice at a quiet moment when Frank has not answered after FRANK_SLOW seconds.
+# Worded so it cannot be taken for the person's words; it holds nothing from the request.
+SLOW_NOTE = ("(Note from the speaker, not from the person: Frank has not answered yet and may need "
+             "up to a minute more. Say so in a few words.)")
+WAITS = ("frank", "ask_model")      # calls whose answer is awaited; goodbye stops the wait
 
 TOOLS = [{"functionDeclarations": [
     {"name": "ask_model",
@@ -634,7 +642,8 @@ class Session:
         self.turn = 0                # replies completed
         self.last_turn = None        # the reply that says goodbye; later ones are not played
         self.done = asyncio.Event()
-        self.pending = {}
+        self.pending = {}            # tool call id -> its task
+        self.waits = {}              # frank and ask_model calls still awaited: id -> {name, since, noted}
         self.dialog = []
         self.heard, self.said = [], []
         self.barge = False           # a person is talking over the board: the microphone is open
@@ -709,8 +718,10 @@ class Session:
             tasks = [asyncio.create_task(self.receive(ws)), asyncio.create_task(self.microphone(ws)),
                      asyncio.create_task(self.watch())]
             await self.done.wait()
-            for t in tasks + list(self.pending.values()):
+            left = tasks + list(self.pending.values())
+            for t in left:
                 t.cancel()
+            await asyncio.wait(left)         # nothing of this session runs on (results are not read)
         finally:
             if self.hub is not None:
                 self.hub.send({"type": "session", "state": "closed", "id": self.hub_id})
@@ -727,11 +738,12 @@ class Session:
             return
         self.offers.append((time.monotonic() + float(m.get("expires_in", 20)), m))
 
-    def quiet(self):
-        """Nothing is being said or awaited: the moment for a nudge."""
+    def quiet(self, calls=False):
+        """Nothing is being said or awaited: the moment for a nudge. calls: open tool calls do not
+        count (for the note that Frank is slow)."""
         due = self.awaiting and time.monotonic() - self.awaiting < 8.0     # Gemini may let a noise pass
-        return not (self.player.playing() or due or self.talking or self.pending or self.barge
-                    or self.ending) and time.monotonic() - self.active >= NUDGE_GAP
+        return not (self.player.playing() or due or self.talking or (self.pending and not calls)
+                    or self.barge or self.ending) and time.monotonic() - self.active >= NUDGE_GAP
 
     async def nudge(self):
         now = time.monotonic()
@@ -753,6 +765,37 @@ class Session:
         detail = "" if m.get("from") == "dot" else ": " + m.get("text", "")
         log("hub: nudge %s from %s%s" % (m.get("id"), m.get("from", "?"), detail))
         self.hub.send({"type": "delivered", "id": m.get("id"), "channel": "nudge"})
+
+    async def note_slow(self):
+        """Once per frank call still unanswered after FRANK_SLOW seconds, at a quiet moment, have
+        the voice tell the person that Frank needs longer."""
+        if FRANK_SLOW <= 0 or self.ws is None:
+            return
+        now = time.monotonic()
+        late = [w for w in self.waits.values()
+                if w["name"] == "frank" and not w["noted"] and now - w["since"] >= FRANK_SLOW]
+        if not late or not self.quiet(calls=True):
+            return
+        for w in late:
+            w["noted"] = True
+        try:
+            await self.send(self.ws, {"realtimeInput": {"text": SLOW_NOTE}})
+        except self.closed_error:
+            return                           # receive() logs the closed connection and ends the session
+        self.awaiting = time.monotonic()
+        self.touch()
+        log("frank: no answer after %.0f s; told the person" % (now - min(w["since"] for w in late)))
+
+    def end_waits(self):
+        """Goodbye: stop waiting for frank and ask_model answers, so the conversation ends as it
+        does with none pending. A late reply finds no one waiting and is dropped."""
+        now = time.monotonic()
+        for cid, w in list(self.waits.items()):
+            del self.waits[cid]
+            t = self.pending.get(cid)
+            if t is not None and not t.done():
+                t.cancel()
+                log("%s: cancelled, the conversation ended (%.1f s)" % (w["name"], now - w["since"]))
 
     def on_event(self, kind, d):
         """rsp-stt's speech_start / speech_end, while this session runs."""
@@ -793,8 +836,12 @@ class Session:
                 self.barge = False
             if self.offers:
                 await self.nudge()
-            if self.player.playing() or self.pending:
+            if self.waits:
+                await self.note_slow()
+            if self.player.playing():
                 self.touch()
+                continue
+            if self.pending:                 # an open call keeps the conversation open, however long
                 continue
             if self.ending and now - self.active > 0.5:
                 log("session: ended by request")
@@ -913,9 +960,15 @@ class Session:
                     for call in event["toolCall"].get("functionCalls", []):
                         if call.get("name") == "end_conversation":
                             self.ending, self.last_turn = True, self.turn   # before any later reply arrives
+                        if call.get("name") in WAITS:
+                            self.waits[call.get("id")] = {"name": call["name"], "since": time.monotonic(),
+                                                          "noted": False}
                         self.pending[call.get("id")] = asyncio.create_task(self.tool(ws, call))
+                    if self.last_turn is not None:             # goodbye said: no answer is awaited any more
+                        self.end_waits()
                 if "toolCallCancellation" in event:
                     for cid in event["toolCallCancellation"].get("ids", []):
+                        self.waits.pop(cid, None)
                         t = self.pending.pop(cid, None)
                         if t:
                             t.cancel()
@@ -984,6 +1037,7 @@ class Session:
                 {"id": cid, "name": name, "response": result}]}})
         finally:
             self.pending.pop(cid, None)
+            self.waits.pop(cid, None)
             self.touch()
 
 async def converse(text, heard=None, mic=None, warm=None, current=None, hub=None):

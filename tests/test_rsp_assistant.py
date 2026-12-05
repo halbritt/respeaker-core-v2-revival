@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import socket
 import stat
 import sys
@@ -638,6 +639,305 @@ def test_a_ready_session_that_google_closed_is_replaced(monkeypatch, tmp_path):
     A = load(monkeypatch, tmp_path, ASSIST_WARM_S="60")
     asyncio.run(main(A))
     assert len(opened) == 2
+
+
+# ---- Frank slow or left behind (RESPEAKER-59) ------------------------------------------------
+WAKE = "ask frank when the dentist is"
+REQUEST = {"mode": "ask", "text": "when is the dentist"}
+
+
+class StandInHub:
+    """rsp-hub as the board sees it: Frank is reachable, and each frank request is answered
+    after `delay` seconds (None: never)."""
+    ANSWER = "The dentist is on Tuesday."
+
+    def __init__(self, delay):
+        self.delay, self.requests, self.replied, self.tasks = delay, [], [], []
+
+    async def handler(self, ws):
+        json.loads(await ws.recv())                                  # hello
+        await ws.send(json.dumps({"type": "prefetch", "text": "", "frank": True}))
+        async for raw in ws:
+            m = json.loads(raw)
+            if m.get("type") == "frank":
+                self.requests.append((time.time(), m))
+                if self.delay is not None:
+                    self.tasks.append(asyncio.create_task(self.reply(ws, m["id"])))
+
+    async def reply(self, ws, rid):
+        await asyncio.sleep(self.delay)
+        await ws.send(json.dumps({"type": "frank_reply", "id": rid, "text": self.ANSWER}))
+        self.replied.append(time.time())
+
+
+async def speak(ws, seconds):
+    """The voice says something that lasts `seconds`."""
+    data = base64.b64encode(np.full(int(24000 * seconds), 3000, "<i2").tobytes()).decode()
+    await ws.send(json.dumps({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": data}}]}}}))
+
+
+async def call(ws, cid, name, args=None):
+    await ws.send(json.dumps({"toolCall": {"functionCalls": [{"id": cid, "name": name, "args": args or {}}]}}))
+
+
+async def complete(ws):
+    await ws.send(json.dumps({"serverContent": {"turnComplete": True}}))
+
+
+def converse_with_frank(monkeypatch, tmp_path, on_text, on_response, hub_delay, after=None, prepare=None,
+                        **env):
+    """One conversation against a stand-in Gemini, which runs on_text(ws, n, text) for the n-th text
+    it receives and on_response(ws, response) for each tool response, and a stand-in hub whose
+    Frank answers after hub_delay seconds. prepare(A) runs once the module is loaded;
+    after(link, hub) once the conversation is over, before the hub link closes. Returns the module, the hub and what the stand-in Gemini saw:
+    texts, tool responses and microphone blocks with the clock time they arrived, and when the
+    session closed."""
+    pytest.importorskip("websockets")
+    import websockets
+    from websockets.asyncio.server import serve
+
+    tap, hub = FakeTap(0), StandInHub(hub_delay)
+    seen = {"texts": [], "responses": [], "mic": [], "setup": None, "closed_at": None}
+    reactions = []
+
+    async def gemini(ws):
+        seen["setup"] = json.loads(await ws.recv())["setup"]
+        await ws.send(json.dumps({"setupComplete": {}}))
+        try:
+            async for message in ws:
+                m, now = json.loads(message), time.time()
+                given = m.get("realtimeInput", {})
+                if "text" in given:
+                    seen["texts"].append((now, given["text"]))
+                    reactions.append(asyncio.create_task(on_text(ws, len(seen["texts"]) - 1, given["text"])))
+                elif "audio" in given:
+                    seen["mic"].append(now)
+                elif "toolResponse" in m:
+                    (r,) = m["toolResponse"]["functionResponses"]
+                    seen["responses"].append((now, r))
+                    reactions.append(asyncio.create_task(on_response(ws, r)))
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            seen["closed_at"] = time.time()
+
+    async def main(A):
+        async with serve(hub.handler, "127.0.0.1", 0) as hs, serve(gemini, "127.0.0.1", 0) as gs:
+            A.GEMINI_URL = "ws://127.0.0.1:%d/" % gs.sockets[0].getsockname()[1]
+            link = A.HubLink("ws://127.0.0.1:%d" % hs.sockets[0].getsockname()[1], "t")
+            task = asyncio.create_task(link.run())
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                if link.frank:
+                    break
+            mic = A.Mic(tap.addr)
+            await asyncio.wait_for(A.converse(WAKE, mic=mic, hub=link), 20)
+            seen["mic_open"] = mic.sub is not None
+            seen["session_tasks"] = [name for name in (getattr(t.get_coro(), "__qualname__", "")
+                                                       for t in asyncio.all_tasks() if not t.done())
+                                     if name.startswith("Session.")]
+            if after is not None:
+                await after(link, hub)
+            seen["waiting"] = dict(link.waiting)
+            task.cancel()
+            for t in reactions + hub.tasks:
+                t.cancel()
+
+    monkeypatch.setenv("PATH", f"{fake_aplay(tmp_path)}{os.pathsep}{os.environ['PATH']}")
+    A = load(monkeypatch, tmp_path, ASSIST_TAP=tap.addr, ASSIST_WARM_S="0", ASSIST_SEARCH="0", **env)
+    if prepare is not None:
+        prepare(A)
+    try:
+        asyncio.run(main(A))
+    finally:
+        tap.srv.close()
+    return A, hub, seen
+
+
+def notes(A, seen):
+    return [(t, text) for t, text in seen["texts"][1:] if text == A.SLOW_NOTE]
+
+
+@pytest.mark.parametrize("slow", ["1.5", "0"])
+def test_no_note_when_frank_answers_in_time_or_the_setting_is_0(monkeypatch, tmp_path, capsys, slow):
+    """Answered before the slow time: no note. ASSIST_FRANK_SLOW_S=0: never one, though the
+    answer takes 2.5 s with the board quiet."""
+    async def on_text(ws, n, text):
+        if n == 0:
+            await speak(ws, 0.3)
+            await call(ws, "f", "frank", REQUEST)
+            await complete(ws)
+
+    async def on_response(ws, r):
+        if r["name"] != "frank":
+            return
+        await asyncio.sleep(2.0)                     # quiet, past the slow time, before goodbye
+        await call(ws, "e", "end_conversation")
+        await complete(ws)
+
+    A, hub, seen = converse_with_frank(monkeypatch, tmp_path, on_text, on_response,
+                                       hub_delay=0.5 if slow != "0" else 2.5,
+                                       ASSIST_FRANK_SLOW_S=slow, ASSIST_IDLE="5")
+    assert [text for _, text in seen["texts"]] == [WAKE]
+    frank = [r for _, r in seen["responses"] if r["name"] == "frank"]
+    assert len(frank) == 1 and frank[0]["response"]["result"] == StandInHub.ANSWER
+    assert "told the person" not in capsys.readouterr().err
+
+
+def test_a_slow_frank_is_noted_once_at_a_quiet_moment_and_still_answers(monkeypatch, tmp_path, capsys):
+    """Still unanswered at the slow time (1 s) while the board speaks for 2 s: one note, sent once
+    the board is quiet, not repeated in the quiet that follows, and the answer still arrives as
+    the call's result afterwards."""
+    spoke = {}
+
+    async def on_text(ws, n, text):
+        if n == 0:
+            spoke["from"] = time.time()
+            await speak(ws, 2.0)                         # "I'm checking with Frank ..."
+            await call(ws, "f", "frank", REQUEST)
+            await complete(ws)
+        else:
+            await speak(ws, 0.3)                         # "Frank needs a little longer."
+            await complete(ws)
+
+    async def on_response(ws, r):
+        if r["name"] != "frank":
+            return
+        await speak(ws, 0.3)
+        await call(ws, "e", "end_conversation")
+        await complete(ws)
+
+    A, hub, seen = converse_with_frank(monkeypatch, tmp_path, on_text, on_response, hub_delay=6.0,
+                                       ASSIST_FRANK_SLOW_S="1", ASSIST_IDLE="5")
+    found = notes(A, seen)
+    assert len(found) == 1 and len(seen["texts"]) == 2, seen["texts"]
+    noted_at, note = found[0]
+    assert note.startswith("(Note from the speaker, not from the person:")
+    assert not {"dentist", "when", "ask"} & set(re.findall(r"\w+", note.lower()))
+    assert noted_at >= spoke["from"] + 2.0               # not while the board was speaking
+    (asked_at, _), = hub.requests
+    assert noted_at - asked_at < 4.0                     # ...but at the first quiet moment after
+    (answered_at, r), = [(t, r) for t, r in seen["responses"] if r["name"] == "frank"]
+    assert r["response"]["result"] == StandInHub.ANSWER
+    assert answered_at > noted_at and answered_at - noted_at > 2.0   # quiet time passed with no second note
+    assert capsys.readouterr().err.count("told the person") == 1
+
+
+@pytest.mark.parametrize("name", ["frank", "ask_model"])
+def test_goodbye_ends_the_wait(monkeypatch, tmp_path, capsys, name):
+    """end_conversation while a frank or ask_model call is open: the session closes within 2 s as
+    with nothing pending, the falling chime plays, the microphone is closed, and the late answer
+    changes nothing."""
+    late = threading.Event()
+    bye = {}
+
+    def slow_model(model, task, history):
+        late.wait(4.0)
+        return "a late answer"
+
+    async def on_text(ws, n, text):
+        if n == 0:
+            await speak(ws, 0.3)
+            await call(ws, "w", name, REQUEST if name == "frank" else {"task": "17 x 23"})
+            await complete(ws)
+            await asyncio.sleep(1.0)
+            bye["at"] = time.time()
+            await speak(ws, 0.1)                         # "Goodbye."
+            await call(ws, "e", "end_conversation")
+            await complete(ws)
+
+    async def on_response(ws, r):
+        pass
+
+    async def after(link, hub):
+        for _ in range(100):                             # Frank's late answer reaches the board
+            await asyncio.sleep(0.05)
+            if hub.replied:
+                break
+        await asyncio.sleep(0.3)
+
+    try:
+        A, hub, seen = converse_with_frank(monkeypatch, tmp_path, on_text, on_response, hub_delay=4.0,
+                                           after=after, prepare=lambda A: monkeypatch.setattr(A, "ask", slow_model),
+                                           ASSIST_FRANK_SLOW_S="30", ASSIST_IDLE="5", ASSIST_CHIME="1",
+                                           ASSIST_MODELS="claude=a/claude")
+    finally:
+        late.set()
+    err = capsys.readouterr().err
+    assert seen["closed_at"] - bye["at"] < 2.0           # closed as with nothing pending
+    chime = A.chime_pcm([(880, 0.12), (660, 0.25)])
+    assert chime in (tmp_path / "played.raw").read_bytes()
+    assert not seen["mic_open"] and max(seen["mic"]) <= seen["closed_at"]
+    assert seen["session_tasks"] == []                   # nothing of the session runs on
+    assert [r["name"] for _, r in seen["responses"]] == ["end_conversation"]   # no late result
+    assert seen["waiting"] == {}
+    assert "%s: cancelled, the conversation ended (" % name in err
+    if name == "frank":
+        assert hub.replied and hub.replied[0] > seen["closed_at"]   # the reply came, and was dropped
+        assert "frank answered" not in err
+
+
+def test_a_call_gemini_cancels_is_forgotten_and_never_noted(monkeypatch, tmp_path):
+    """Gemini cancels an open frank call: the board stops waiting for it and never sends the
+    note for it, though the slow time passes with the board quiet."""
+    A = load(monkeypatch, tmp_path, ASSIST_FRANK_SLOW_S="0.2", ASSIST_NUDGE_GAP_MS="0")
+
+    class Hub:
+        async def ask_frank(self, mode, text):
+            await asyncio.Event().wait()                 # Frank never answers
+
+        def send(self, m):
+            pass
+
+    class Gemini(FakeWS):
+        async def __aiter__(self):
+            yield json.dumps({"toolCall": {"functionCalls": [{"id": "f", "name": "frank", "args": REQUEST}]}})
+            await asyncio.sleep(0.05)
+            yield json.dumps({"toolCallCancellation": {"ids": ["f"]}})
+
+    async def main():
+        s = A.Session("hi", hub=Hub())
+        s.player = type("Quiet", (), {"playing": lambda self: False})()
+        s.ws, s.closed_error = Gemini(), ConnectionError
+        await s.receive(s.ws)
+        await asyncio.sleep(0.3)                         # past the slow time
+        await s.note_slow()
+        return s
+
+    s = asyncio.run(main())
+    assert s.waits == {} and s.pending == {}
+    assert s.ws.sent == []                               # no note, no result
+
+
+def test_an_open_frank_call_keeps_the_conversation_past_the_idle_time(monkeypatch, tmp_path):
+    """No goodbye: an open call keeps the conversation open past ASSIST_IDLE (1 s), as before,
+    and the answer arrives 3 s later."""
+    async def on_text(ws, n, text):
+        if n == 0:
+            await speak(ws, 0.3)
+            await call(ws, "f", "frank", REQUEST)
+            await complete(ws)
+
+    async def on_response(ws, r):
+        if r["name"] != "frank":
+            return
+        await speak(ws, 0.3)
+        await call(ws, "e", "end_conversation")
+        await complete(ws)
+
+    A, hub, seen = converse_with_frank(monkeypatch, tmp_path, on_text, on_response, hub_delay=3.0,
+                                       ASSIST_FRANK_SLOW_S="0", ASSIST_IDLE="1")
+    (asked_at, _), = hub.requests
+    (answered_at, r), = [(t, r) for t, r in seen["responses"] if r["name"] == "frank"]
+    assert r["response"]["result"] == StandInHub.ANSWER and answered_at - asked_at >= 2.9
+    assert seen["closed_at"] > answered_at
+
+
+def test_the_instruction_does_not_promise_half_a_minute(monkeypatch, tmp_path):
+    A = load(monkeypatch, tmp_path)
+    text = " ".join(A.instructions().split())
+    assert "half a minute" not in text
+    assert "checking with Frank, which usually takes some seconds and sometimes about a minute" in text
 
 
 # ---- the tap and early transcripts in rsp-stt ------------------------------------------------
