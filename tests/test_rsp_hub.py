@@ -715,7 +715,7 @@ def test_serve_watches_the_wake_subscription_only_when_configured(monkeypatch, t
     asyncio.run(main())
     lines = capsys.readouterr().err.splitlines()
     start, = [l for l in lines if l.startswith("rsp-hub: listening on")]
-    assert start.endswith("; Dot %s; wake %s; Frank bridge off" % ("on" if dot == "1" else "off", expect))
+    assert start.endswith("; Dot %s; wake %s; Frank bridge off; Frank starts off" % ("on" if dot == "1" else "off", expect))
     wake_lines = [l for l in lines if l.startswith("Dot wake:")]
     if expect == "active":
         assert wake_lines == ["Dot wake: subscription active until %s (20.0 h left)" % H.local_time(expires)]
@@ -1253,12 +1253,15 @@ class FakeBridge:
     """Plays hub/rsp-frank-bridge on its socket: records each request, replies with the scripted
     steps (an object is a line with the request's id filled in, bytes are sent as they are, a
     number is a pause, "close" closes), answers status questions, and notes the id of every
-    connection the hub closed (which cancels the request at the bridge)."""
+    connection the hub closed (which cancels the request at the bridge). An attending connection
+    is kept (or refused, as an older bridge does): the test sends start lines on it and reads the
+    hub's result lines."""
 
-    def __init__(self, path, script=(), status=None):
+    def __init__(self, path, script=(), status=None, refuse_attend=False):
         self.path, self.script = path, list(script)
         self.status = status
         self.requests, self.closed, self.server = [], [], None
+        self.refuse_attend, self.attends, self.attend_ends, self.results = refuse_attend, [], 0, asyncio.Queue()
 
     async def start(self):
         self.server = await asyncio.start_unix_server(self.handle, self.path)
@@ -1277,6 +1280,8 @@ class FakeBridge:
                 self.closed.append(None)
                 return
             m = json.loads(line)
+            if m.get("type") == "attend":
+                return await self.attend(reader, writer)
             if m.get("type") == "status":
                 writer.write(self.status if isinstance(self.status, bytes) else json.dumps(self.status).encode() + b"\n")
                 await writer.drain()
@@ -1304,6 +1309,27 @@ class FakeBridge:
             pass
         finally:
             writer.close()
+
+    async def attend(self, reader, writer):
+        self.attends.append(writer)
+        if self.refuse_attend:                      # what a bridge without starts answers
+            writer.write(b'{"type":"refused","id":null,"reason":"bad_request"}\n')
+            await writer.drain()
+            return
+        while line := await reader.readline():
+            self.results.put_nowait(json.loads(line))
+        self.attend_ends += 1
+
+    async def send_attending(self, msg):
+        """One line on the newest attending connection: an object, or bytes as they are."""
+        self.attends[-1].write(msg if isinstance(msg, bytes) else json.dumps(msg).encode() + b"\n")
+        await self.attends[-1].drain()
+
+    async def start_line(self, sid, text=None, ttl_s=30):
+        await self.send_attending({"type": "start", "id": sid, "text": START_TEXT if text is None else text, "ttl_s": ttl_s})
+
+    async def result(self, timeout=5.0):
+        return await asyncio.wait_for(self.results.get(), timeout)
 
 
 async def until(cond, timeout=3.0):
@@ -1910,7 +1936,7 @@ def test_serve_names_the_bridge_and_watches_it(monkeypatch, tmp_path, capsys, br
     asyncio.run(main())
     lines = capsys.readouterr().err.splitlines()
     start = next(i for i, l in enumerate(lines) if l.startswith("rsp-hub: listening on"))
-    assert lines[start].endswith("; Frank bridge %s" % expect)
+    assert lines[start].endswith("; Frank bridge %s; Frank starts off" % expect)
     assert lines[start + 1:] == ["Frank bridge: no active subscription"]
     assert seen == [(True, True)]
 
@@ -2024,3 +2050,605 @@ def test_end_to_end_through_the_real_bridge_then_cairn(monkeypatch, tmp_path, ca
     assert all(i in got["bridge log"] for i in ids)      # the bridge logs the same short ids
     assert_private(err)
     assert_private(got["bridge log"])
+
+
+# ---- a conversation that Frank starts (RESPEAKER-55): a stand-in bridge's attending connection,
+# ---- stand-in boards, the limits on an injected clock ------------------------------------------
+START_TEXT = "Canary start 4b9e, the parcel is at the door."      # Frank's message; never in the log
+START_WORDS = 9
+
+
+def sid(n):
+    return ("%02x" % n) * 16
+
+
+def local(*args):
+    """A local time on this machine's clock, with its offset."""
+    return datetime.datetime(*args).astimezone()
+
+
+class StartBoard(FakeClient):
+    """A board connection whose hello had "starts": true. It answers each start with `answer`
+    (speaking, busy, failed, or None for silence); before speaking it opens the session for it."""
+
+    def __init__(self, hub, answer="speaking"):
+        super().__init__()
+        self.hub, self.answer, self.tasks = hub, answer, []
+
+    async def wait_closed(self):
+        await asyncio.Event().wait()
+
+    async def send(self, text):
+        await super().send(text)
+        m = self.sent[-1]
+        if m["type"] == "start" and self.answer:
+            self.tasks.append(asyncio.get_running_loop().create_task(self.respond(m["id"], self.answer)))
+
+    async def respond(self, start, answer):
+        if answer == "speaking":
+            await self.hub.on_message(self, {"type": "session", "state": "open", "id": "c-" + start[:4],
+                                             "quiet_offers": True, "start": start})
+        await self.hub.on_message(self, {"type": "start_result", "id": start, "outcome": answer})
+
+    async def close_session(self):
+        await self.hub.on_message(self, {"type": "session", "state": "closed", "id": "c"})
+
+    def starts(self):
+        return [m for m in self.sent if m["type"] == "start"]
+
+
+def start_hub(monkeypatch, tmp_path, path, ha=None, agents=(), **env):
+    """A hub with starts on (the decided limits unless env says otherwise) and its clock at 14:00."""
+    H = load_hub(monkeypatch, tmp_path, HUB_FRANK_BRIDGE=path, HUB_FRANK_START="1", **env)
+    monkeypatch.setattr(H, "ATTEND_SETTLE", 0.05)
+    limits, unread = H.configured_starts()
+    assert unread is None
+    hub = H.Hub(ha=ha, agents=list(agents), tips=lambda f: [], bridge=H.configured_bridge(), starts=limits)
+    clock = [local(2026, 12, 4, 14, 0)]
+    hub.starts.clock = lambda: clock[0]
+    return H, hub, clock
+
+
+def join(hub, board, starts=True):
+    hub.connected(board, {"type": "hello", "client": "board", **({"starts": True} if starts else {})})
+    return board
+
+
+async def attending(hub, fb):
+    task = asyncio.create_task(hub.starts.attend())
+    assert await until(lambda: hub.starts.said == "attending the bridge")
+    return task
+
+
+async def stop(fb, *tasks):
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await fb.stop()
+
+
+def start_lines(err):
+    return [l for l in err.splitlines() if l.startswith("Frank start ")]
+
+
+def assert_start_private(err):
+    assert_private(err)
+    assert "Canary start" not in err and "parcel" not in err
+
+
+def run_starts(monkeypatch, tmp_path, bridge_path, steps, ha=None, agents=(), answer="speaking", **env):
+    """Starts sent one by one on a stand-in bridge's attending connection to a hub with one
+    stand-in board. `steps` is (clock time, start id, what to do first) per start; returns the
+    results, the board and the hub."""
+    H, hub, clock = start_hub(monkeypatch, tmp_path, bridge_path, ha=ha, agents=agents, **env)
+    board = StartBoard(hub, answer)
+
+    async def main():
+        if ha is not None:
+            await hub.gather()
+        join(hub, board)
+        fb = await FakeBridge(bridge_path).start()
+        task = await attending(hub, fb)
+        results = []
+        for when, start, before in steps:
+            clock[0] = when
+            if before:
+                await before(board)
+            await fb.start_line(start)
+            results.append(await fb.result())
+            await asyncio.gather(*board.tasks)
+            if hub.sessions.get(board):
+                await board.close_session()
+        await stop(fb, task)
+        return results
+
+    return asyncio.run(main()), board, hub, H
+
+
+def test_frank_starts_are_off_unless_set_and_the_settings_are_documented(monkeypatch, tmp_path, bridge_path):
+    H = load_hub(monkeypatch, tmp_path, HUB_FRANK_BRIDGE=bridge_path)
+    assert H.configured_starts() == (None, None)
+    assert H.Hub(ha=None, agents=[], tips=lambda f: [], bridge=H.configured_bridge()).starts is None
+    assert H.configured_starts({"HUB_FRANK_START": "0", "HUB_FRANK_START_GAP_S": "soon"}) == (None, None)
+    settings = (HUB.parent / "rsp-hub.env").read_text().splitlines()
+    decided = {"HUB_FRANK_START": "0", "HUB_FRANK_START_QUIET": "22:00-07:00", "HUB_FRANK_START_AT_HOME": "1",
+               "HUB_FRANK_START_GAP_S": "600", "HUB_FRANK_START_PER_DAY": "6"}
+    for name, value in decided.items():
+        i = settings.index("%s=%s" % (name, value))
+        assert settings[i - 1].startswith("# "), name                # each with a comment
+    assert {l.split("=")[0] for l in settings if l.startswith("HUB_FRANK_START")} == set(decided)
+    limits, unread = H.configured_starts({**decided, "HUB_FRANK_START": "1"})
+    assert unread is None and (limits.quiet, limits.at_home, limits.gap, limits.per_day) == ((22 * 60, 7 * 60), True, 600.0, 6)
+    unset, _ = H.configured_starts({"HUB_FRANK_START": "1"})        # the same when nothing else is set
+    assert (unset.quiet, unset.at_home, unset.gap, unset.per_day) == ((22 * 60, 7 * 60), True, 600.0, 6)
+    assert H.configured_starts({"HUB_FRANK_START": "1", "HUB_FRANK_START_QUIET": ""})[0].quiet is None
+
+
+UNREAD = [("HUB_FRANK_START", "yes"), ("HUB_FRANK_START_QUIET", "22-07"), ("HUB_FRANK_START_QUIET", "24:00-07:00"),
+          ("HUB_FRANK_START_QUIET", "07:00-07:00"), ("HUB_FRANK_START_AT_HOME", "2"), ("HUB_FRANK_START_GAP_S", "-1"),
+          ("HUB_FRANK_START_GAP_S", "nan"), ("HUB_FRANK_START_PER_DAY", "0"), ("HUB_FRANK_START_PER_DAY", "six")]
+
+
+@pytest.mark.parametrize("name,value", UNREAD)
+def test_a_start_setting_that_cannot_be_read_turns_starts_off(monkeypatch, tmp_path, name, value):
+    H = load_hub(monkeypatch, tmp_path)
+    assert H.configured_starts({"HUB_FRANK_START": "1", name: value}) == (None, name)
+
+
+SERVE_STARTS = [({}, "off", []),
+                ({"HUB_FRANK_START": "1"}, "on", ["Frank starts: attending the bridge"]),
+                ({"HUB_FRANK_START": "1", "HUB_FRANK_START_GAP_S": "ten minutes"}, "off",
+                 ["Frank starts: HUB_FRANK_START_GAP_S cannot be read; starts off"]),
+                ({"HUB_FRANK_START": "on"}, "off", ["Frank starts: HUB_FRANK_START cannot be read; starts off"]),
+                ({"HUB_FRANK_START": "1", "HUB_FRANK_BRIDGE": ""}, "off",
+                 ["Frank starts: HUB_FRANK_START=1 without HUB_FRANK_BRIDGE; starts off"])]
+
+
+@pytest.mark.parametrize("env,expect,lines", SERVE_STARTS)
+def test_serve_attends_the_bridge_only_with_starts_on(monkeypatch, tmp_path, capsys, bridge_path, env, expect, lines):
+    """Off (the default), or a setting that cannot be read: no attending connection, one log line
+    for the setting. On: the hub attends the bridge."""
+    pytest.importorskip("websockets")
+    H = load_hub(monkeypatch, tmp_path, **{"HUB_LISTEN": "127.0.0.1:0", "HUB_FRANK_BRIDGE": bridge_path, **env})
+    monkeypatch.setattr(H, "HomeAssistant", lambda url_file: None)
+    monkeypatch.setattr(H, "ATTEND_SETTLE", 0.05)
+
+    async def gather_a_while(hub):
+        await asyncio.sleep(0.5)
+
+    monkeypatch.setattr(H.Hub, "keep_gathering", gather_a_while)
+
+    async def main():
+        fb = await FakeBridge(bridge_path, status={"type": "status", "subscribed": False, "expires": None}).start()
+        await asyncio.wait_for(H.serve(), 10)
+        await fb.stop()
+        return fb
+
+    fb = asyncio.run(main())
+    err = capsys.readouterr().err.splitlines()
+    start, = [l for l in err if l.startswith("rsp-hub: listening on")]
+    assert start.endswith("; Frank starts %s" % expect)
+    assert [l for l in err if l.startswith("Frank starts")] == lines
+    assert len(fb.attends) == (1 if expect == "on" else 0)
+
+
+def test_a_start_reaches_the_board_and_the_replies_carry_re(monkeypatch, tmp_path, capsys, bridge_path):
+    """Through the hub's websocket: the start reaches the board that takes starts, its speaking
+    comes back as the result, and the frank requests from the conversation it opened go to the
+    bridge with re. Not from another board connection, and not after that conversation closed."""
+    websockets = pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+    H, hub, clock = start_hub(monkeypatch, tmp_path, bridge_path)
+    got = {}
+
+    async def main():
+        fb = await FakeBridge(bridge_path, [ACCEPTED, {"type": "answer", "id": ID, "text": BRIDGE_ANSWER}]).start()
+        task = await attending(hub, fb)
+        async with serve(hub.serve_client, "127.0.0.1", 0) as server:
+            url = "ws://127.0.0.1:%d" % server.sockets[0].getsockname()[1]
+            async with websockets.connect(url) as board, websockets.connect(url) as other:
+                await board.send(json.dumps({"type": "hello", "token": "sesame", "client": "board", "starts": True}))
+                await other.send(json.dumps({"type": "hello", "token": "sesame", "client": "other board"}))
+                for ws in (board, other):
+                    assert json.loads(await asyncio.wait_for(ws.recv(), 5))["type"] == "prefetch"
+                await fb.start_line(sid(1))
+                got["start"] = json.loads(await asyncio.wait_for(board.recv(), 5))
+                await board.send(json.dumps({"type": "session", "state": "open", "id": "c1", "quiet_offers": True,
+                                             "start": sid(1)}))
+                await board.send(json.dumps({"type": "start_result", "id": sid(1), "outcome": "speaking"}))
+                got["result"] = await fb.result()
+
+                async def frank(ws, rid):
+                    await ws.send(json.dumps({"type": "frank", "id": rid, "mode": "ask", "text": BRIDGE_WORDS}))
+                    got[rid] = json.loads(await asyncio.wait_for(ws.recv(), 10))
+
+                await frank(board, "f1")                      # from the conversation the start opened
+                await frank(other, "f2")                      # from another board connection
+                await board.send(json.dumps({"type": "session", "state": "closed", "id": "c1"}))
+                await frank(board, "f3")                      # after that conversation closed
+        await stop(fb, task)
+        return fb
+
+    fb = asyncio.run(main())
+    assert got["start"] == {"type": "start", "id": sid(1), "from": "frank", "text": START_TEXT,
+                            "expires_in": got["start"]["expires_in"]}
+    assert 27 < got["start"]["expires_in"] <= 30 - H.START_RESULT_EARLY - H.START_BOARD_EARLY
+    assert got["result"] == {"type": "result", "id": sid(1), "outcome": "speaking"}
+    assert all(got[r] == {"type": "frank_reply", "id": r, "text": BRIDGE_ANSWER} for r in ("f1", "f2", "f3"))
+    assert [r.get("re") for r in fb.requests] == [{"id": sid(1), "text": START_TEXT}, None, None]
+    assert all(set(r) == {"type", "id", "mode", "text", "ttl_s"} for r in fb.requests[1:])
+    err = capsys.readouterr().err
+    assert re.fullmatch(r"Frank start 01010101: 9 words; speaking after \d+\.\d s", start_lines(err)[0]), start_lines(err)
+    assert [l for l in frank_lines(err) if re.match(r"Frank f\d ask: \d+ words", l)] == [
+        "Frank f1 ask: 7 words, re 01010101", "Frank f2 ask: 7 words", "Frank f3 ask: 7 words"]
+    assert hub.starts.spoken == {}
+    assert_start_private(err)
+
+
+QUIET = [("22:00-07:00", (2026, 12, 4, 23, 30), (2026, 12, 5, 7, 0)), ("22:00-07:00", (2026, 12, 5, 6, 59, 59), (2026, 12, 5, 7, 0)),
+         ("22:00-07:00", (2026, 12, 4, 22, 0), (2026, 12, 5, 7, 0)), ("22:00-07:00", (2026, 12, 4, 21, 59, 59), None),
+         ("22:00-07:00", (2026, 12, 5, 7, 0), None), ("13:00-14:00", (2026, 12, 4, 13, 30), (2026, 12, 4, 14, 0)),
+         ("13:00-14:00", (2026, 12, 4, 14, 0), None), ("", (2026, 12, 5, 3, 0), None)]
+
+
+@pytest.mark.parametrize("quiet,now,until_", QUIET)
+def test_quiet_hours_say_not_now_until_their_end(monkeypatch, tmp_path, capsys, bridge_path, quiet, now, until_):
+    results, board, hub, H = run_starts(monkeypatch, tmp_path, bridge_path, [(local(*now), sid(1), None)],
+                                        HUB_FRANK_START_QUIET=quiet)
+    err = capsys.readouterr().err
+    if until_ is None:
+        assert results == [{"type": "result", "id": sid(1), "outcome": "speaking"}] and len(board.starts()) == 1
+    else:
+        end = local(*until_)
+        assert results == [{"type": "result", "id": sid(1), "outcome": "not_now", "retry_at": end.isoformat()}]
+        assert board.starts() == []
+        assert start_lines(err) == ["Frank start 01010101: 9 words; not sent (quiet hours until %s)" % end.strftime("%H:%M")]
+    assert_start_private(err)
+
+
+class UnreachableHA(FakeHA):
+    def call(self, name, args):
+        raise RuntimeError("Home Assistant MCP HTTP 502")
+
+
+@pytest.mark.parametrize("person,at_home,through", [("not_home", "1", False), ("work", "1", False), ("unknown", "1", True),
+                                                     ("unreachable", "1", True), ("home", "1", True), ("not_home", "0", True)])
+def test_a_person_not_at_home_is_not_now_and_not_known_goes_through(monkeypatch, tmp_path, capsys, bridge_path, person,
+                                                                       at_home, through):
+    ha = UnreachableHA() if person == "unreachable" else FakeHA(person_state=person)
+    load_hub(monkeypatch, tmp_path)                       # Personal comes from the hub under test below
+    H0 = load_hub(monkeypatch, tmp_path, HUB_FRANK_BRIDGE=bridge_path)
+    results, board, hub, H = run_starts(monkeypatch, tmp_path, bridge_path, [(local(2026, 12, 4, 14, 0), sid(1), None)],
+                                        ha=ha, agents=[H0.Personal()], HUB_FRANK_START_AT_HOME=at_home)
+    err = capsys.readouterr().err
+    assert hub.at_home() == {"not_home": False, "work": False, "home": True}.get(person)
+    if through:
+        assert results == [{"type": "result", "id": sid(1), "outcome": "speaking"}]
+    else:
+        assert results == [{"type": "result", "id": sid(1), "outcome": "not_now"}] and board.starts() == []
+        assert start_lines(err) == ["Frank start 01010101: 9 words; not sent (not at home)"]
+    assert "work" not in "\n".join(start_lines(err))
+    assert_start_private(err)
+
+
+def answer_with(outcome):
+    async def before(board):
+        board.answer = outcome
+    return before
+
+
+@pytest.mark.parametrize("quiet,next_day", [("22:00-07:00", (2026, 12, 5, 7, 0)), ("", (2026, 12, 5, 0, 0))])
+def test_the_gap_and_the_days_count_say_too_soon(monkeypatch, tmp_path, capsys, bridge_path, quiet, next_day):
+    """Only a start the board began to say counts: a busy or failed one does not."""
+    at = lambda h, m, s=0, us=0: local(2026, 12, 4, h, m, s, us)
+    steps = [(at(14, 0, 0, 250000), sid(1), None),               # counts
+             (at(14, 5), sid(2), None),                           # too soon: 600 s after 14:00:00.25
+             (at(14, 10, 1), sid(3), answer_with("busy")),        # the board's busy: does not count
+             (at(14, 10, 2), sid(4), answer_with("failed")),      # the board's failed: does not count
+             (at(14, 10, 3), sid(5), answer_with("speaking")),    # counts: the day's second
+             (at(20, 0), sid(6), None),                           # the day's count is used up
+             (local(*next_day), sid(7), None)]                    # a new day
+    results, board, hub, H = run_starts(monkeypatch, tmp_path, bridge_path, steps, HUB_FRANK_START_QUIET=quiet,
+                                        HUB_FRANK_START_PER_DAY="2")
+    assert [r["outcome"] for r in results] == ["speaking", "too_soon", "busy", "failed", "speaking", "too_soon", "speaking"]
+    assert results[1]["retry_at"] == at(14, 10, 1).isoformat()   # never earlier than allowed
+    assert results[5]["retry_at"] == local(*next_day).isoformat()
+    assert [m["id"] for m in board.starts()] == [sid(n) for n in (1, 3, 4, 5, 7)]
+    assert all(isinstance(t, datetime.datetime) for t in hub.starts.counted)    # times only, no text
+    err = capsys.readouterr().err
+    assert start_lines(err)[1] == "Frank start 02020202: 9 words; not sent (too soon, next 14:10)"
+    assert start_lines(err)[2:4] == ["Frank start 03030303: 9 words; board busy",
+                                     "Frank start 04040404: 9 words; the board did not say it"]
+    assert_start_private(err)
+
+
+class ClosedBoard(StartBoard):
+    async def send(self, text):
+        raise ConnectionError("closed")
+
+
+@pytest.mark.parametrize("boards,line", [("none", "no board"), ("without starts", "no board"), ("gone", "no board"),
+                                         ("send fails", "no board (the start could not be sent)")])
+def test_no_board_that_takes_starts_is_no_speaker(monkeypatch, tmp_path, capsys, bridge_path, boards, line):
+    H, hub, clock = start_hub(monkeypatch, tmp_path, bridge_path)
+    board = (ClosedBoard if boards == "send fails" else StartBoard)(hub)
+
+    async def main():
+        if boards != "none":
+            join(hub, board, starts=boards != "without starts")
+        if boards == "gone":
+            hub.disconnected(board)
+        fb = await FakeBridge(bridge_path).start()
+        task = await attending(hub, fb)
+        await fb.start_line(sid(1))
+        result = await fb.result()
+        await stop(fb, task)
+        return result
+
+    assert asyncio.run(main()) == {"type": "result", "id": sid(1), "outcome": "no_speaker"}
+    assert board.sent == [] and hub.starts.pending is None
+    err = capsys.readouterr().err
+    assert start_lines(err) == ["Frank start 01010101: 9 words; " + line]
+    assert_start_private(err)
+
+
+async def open_conversation(board):
+    await board.hub.on_message(board, {"type": "session", "state": "open", "id": "c0", "quiet_offers": True})
+
+
+@pytest.mark.parametrize("case,outcome,line", [
+    ("conversation open", "busy", "board busy (a conversation is open; not asked)"),
+    ("board busy", "busy", "board busy"), ("board failed", "failed", "the board did not say it")])
+def test_busy_and_the_boards_own_answers(monkeypatch, tmp_path, capsys, bridge_path, case, outcome, line):
+    before = open_conversation if case == "conversation open" else answer_with(case.split()[1])
+    results, board, hub, H = run_starts(monkeypatch, tmp_path, bridge_path, [(local(2026, 12, 4, 14, 0), sid(1), before)])
+    assert results == [{"type": "result", "id": sid(1), "outcome": outcome}]
+    assert len(board.starts()) == (0 if case == "conversation open" else 1)
+    assert hub.starts.counted == [] and hub.starts.spoken == {}
+    err = capsys.readouterr().err
+    assert start_lines(err) == ["Frank start 01010101: 9 words; " + line]
+    assert_start_private(err)
+
+
+def test_a_silent_board_fails_within_ttl_and_its_late_result_is_ignored(monkeypatch, tmp_path, capsys, bridge_path):
+    H, hub, clock = start_hub(monkeypatch, tmp_path, bridge_path)
+    board = join(hub, StartBoard(hub, answer=None))
+
+    async def main():
+        fb = await FakeBridge(bridge_path).start()
+        task = await attending(hub, fb)
+        t0 = time.monotonic()
+        await fb.start_line(sid(1), ttl_s=3)
+        result = await fb.result()
+        took = time.monotonic() - t0
+        await board.respond(sid(1), "speaking")          # too late
+        await board.close_session()
+        clock[0] += datetime.timedelta(seconds=1)
+        board.answer = "speaking"
+        await fb.start_line(sid(2))                       # the late one did not count
+        second = await fb.result()
+        await stop(fb, task)
+        return result, took, second
+
+    result, took, second = asyncio.run(main())
+    assert result == {"type": "result", "id": sid(1), "outcome": "failed"}
+    assert 3 - H.START_RESULT_EARLY - 0.2 < took < 3
+    assert board.starts()[0]["expires_in"] == 3 - H.START_RESULT_EARLY - H.START_BOARD_EARLY
+    assert second == {"type": "result", "id": sid(2), "outcome": "speaking"}
+    err = capsys.readouterr().err
+    lines = start_lines(err)
+    assert re.fullmatch(r"Frank start 01010101: 9 words; the board did not say it \(no answer within 2\.\d s\)", lines[0]), lines
+    assert lines[1] == "Frank start 01010101: a late or unknown start_result, ignored"
+    assert len(hub.starts.counted) == 1
+    assert_start_private(err)
+
+
+def test_the_attending_connection_drops_while_a_start_waits(monkeypatch, tmp_path, capsys, bridge_path):
+    """Nothing more is sent: no result, nothing to the board; the late result is ignored, does
+    not count, and the conversation it opens carries no re."""
+    H, hub, clock = start_hub(monkeypatch, tmp_path, bridge_path)
+    monkeypatch.setattr(H, "ATTEND_RETRY", 0.05)
+    board = join(hub, StartBoard(hub, answer=None))
+
+    async def main():
+        fb = await FakeBridge(bridge_path).start()
+        task = await attending(hub, fb)
+        await fb.start_line(sid(1))
+        assert await until(lambda: board.starts())
+        fb.attends[-1].close()                           # the bridge drops the attending connection
+        assert await until(lambda: len(fb.attends) == 2)  # and the hub attends again
+        assert await until(lambda: hub.starts.pending is None)
+        await board.respond(sid(1), "speaking")          # the board's late answer
+        reply_to = hub.starts.reply_to(board)
+        await asyncio.sleep(0.1)
+        await stop(fb, task)
+        return fb, reply_to
+
+    fb, reply_to = asyncio.run(main())
+    assert fb.results.empty() and len(board.sent) == 1
+    assert reply_to is None and hub.starts.counted == [] and hub.starts.spoken == {}
+    err = capsys.readouterr().err
+    assert start_lines(err) == ["Frank start 01010101: 9 words; abandoned: the attending connection dropped",
+                                "Frank start 01010101: a late or unknown start_result, ignored"]
+    assert [l for l in err.splitlines() if l.startswith("Frank starts")] == [
+        "Frank starts: attending the bridge", "Frank starts: attending connection lost (closed)",
+        "Frank starts: attending the bridge"]
+    assert_start_private(err)
+
+
+def test_a_bridge_that_refuses_attend_is_tried_again_after_60_s_and_ask_frank_still_works(monkeypatch, tmp_path, capsys,
+                                                                                          bridge_path):
+    H, hub, clock = start_hub(monkeypatch, tmp_path, bridge_path)
+    waits, more = [], asyncio.Event()
+
+    async def sleep(delay):
+        waits.append(delay)
+        if len(waits) > 1:
+            await more.wait()
+
+    hub.starts.sleep = sleep
+
+    async def main():
+        fb = await FakeBridge(bridge_path, [ACCEPTED, {"type": "answer", "id": ID, "text": BRIDGE_ANSWER}],
+                              refuse_attend=True).start()
+        task = asyncio.create_task(hub.starts.attend())
+        assert await until(lambda: len(waits) == 2)        # refused twice, 60 s apart each time
+        sent = await bridge_ask(hub)
+        await stop(fb, task)
+        return fb, sent
+
+    fb, sent = asyncio.run(main())
+    assert waits == [60.0, 60.0] and len(fb.attends) == 2
+    assert sent == [{"type": "frank_reply", "id": "r1", "text": BRIDGE_ANSWER}]
+    err = capsys.readouterr().err
+    assert [l for l in err.splitlines() if l.startswith("Frank starts")] == ["Frank starts: the bridge does not take starts"]
+    assert_start_private(err)
+
+
+MALFORMED = [({"id": "not-an-id"}, None), ({"text": ""}, sid(1)), ({"text": "x" * 601}, sid(1)),
+             ({"text": "a\x00b"}, sid(1)), ({"text": 7}, sid(1)), ({"ttl_s": "30"}, sid(1)), ({"ttl_s": True}, sid(1)),
+             ({"ttl_s": 1}, sid(1)), ({"ttl_s": 121}, sid(1))]
+
+
+@pytest.mark.parametrize("change,answered_id", MALFORMED)
+def test_a_malformed_start_gets_failed(monkeypatch, tmp_path, capsys, bridge_path, change, answered_id):
+    H, hub, clock = start_hub(monkeypatch, tmp_path, bridge_path)
+    board = join(hub, StartBoard(hub))
+
+    async def main():
+        fb = await FakeBridge(bridge_path).start()
+        task = await attending(hub, fb)
+        await fb.send_attending({"type": "start", "id": sid(1), "text": START_TEXT, "ttl_s": 30, **change})
+        result = await fb.result()
+        await stop(fb, task)
+        return result
+
+    assert asyncio.run(main()) == {"type": "result", "id": answered_id, "outcome": "failed"}
+    assert board.sent == []
+    err = capsys.readouterr().err
+    assert start_lines(err) == ["Frank start %s: malformed; failed" % (answered_id[:8] if answered_id else "-")]
+    assert_start_private(err)
+
+
+@pytest.mark.parametrize("how", ["closed", "another conversation", "board gone", "15 minutes"])
+def test_a_spoken_starts_text_is_forgotten(monkeypatch, tmp_path, capsys, bridge_path, how):
+    H, hub, clock = start_hub(monkeypatch, tmp_path, bridge_path)
+    if how == "15 minutes":
+        monkeypatch.setattr(H, "START_KEEP", 0.3)
+    board = join(hub, StartBoard(hub))
+
+    async def main():
+        fb = await FakeBridge(bridge_path).start()
+        task = await attending(hub, fb)
+        await fb.start_line(sid(1))
+        assert (await fb.result())["outcome"] == "speaking"
+        kept = hub.starts.spoken[board]
+        before = hub.starts.reply_to(board)
+        if how == "closed":
+            await board.close_session()
+        elif how == "another conversation":
+            await open_conversation(board)
+        elif how == "board gone":
+            hub.disconnected(board)
+        else:
+            await asyncio.sleep(0.5)
+        await stop(fb, task)
+        return kept, before
+
+    kept, before = asyncio.run(main())
+    assert before == {"id": sid(1), "text": START_TEXT}
+    assert hub.starts.spoken == {} and hub.starts.reply_to(board) is None and kept.text is None
+    assert_start_private(capsys.readouterr().err)
+
+
+def test_with_starts_off_nothing_reaches_the_board(monkeypatch, tmp_path, capsys, bridge_path):
+    """HUB_FRANK_START=0: a board that takes starts gets none, a start_result is ignored, and a
+    frank request carries no re."""
+    H, hub = bridge_hub(monkeypatch, tmp_path, bridge_path, HUB_FRANK_START="0")
+    assert hub.starts is None
+    board = join(hub, StartBoard(hub))
+
+    async def main():
+        fb = await FakeBridge(bridge_path, [ACCEPTED, {"type": "answer", "id": ID, "text": BRIDGE_ANSWER}]).start()
+        await hub.on_message(board, {"type": "session", "state": "open", "id": "c1", "quiet_offers": True, "start": sid(1)})
+        await hub.on_message(board, {"type": "start_result", "id": sid(1), "outcome": "speaking"})
+        await hub.on_message(board, {"type": "frank", "id": "f1", "mode": "ask", "text": BRIDGE_WORDS})
+        assert await until(lambda: len(board.sent) == 1)
+        await fb.stop()
+        return fb
+
+    fb = asyncio.run(main())
+    assert board.sent == [{"type": "frank_reply", "id": "f1", "text": BRIDGE_ANSWER}]
+    assert "re" not in fb.requests[0] and fb.attends == []
+    assert_start_private(capsys.readouterr().err)
+
+
+def test_a_board_that_goes_away_while_asked_did_not_say_it(monkeypatch, tmp_path, capsys, bridge_path):
+    H, hub, clock = start_hub(monkeypatch, tmp_path, bridge_path)
+    board = join(hub, StartBoard(hub, answer=None))
+
+    async def main():
+        fb = await FakeBridge(bridge_path).start()
+        task = await attending(hub, fb)
+        await fb.start_line(sid(1))
+        assert await until(lambda: board.starts())
+        hub.disconnected(board)
+        result = await fb.result(timeout=1)
+        await stop(fb, task)
+        return result
+
+    assert asyncio.run(main()) == {"type": "result", "id": sid(1), "outcome": "failed"}
+    assert hub.starts.counted == [] and hub.starts.spoken == {}
+    err = capsys.readouterr().err
+    assert start_lines(err) == ["Frank start 01010101: 9 words; the board did not say it (the board disconnected)"]
+    assert_start_private(err)
+
+
+def test_the_conversation_may_open_after_the_board_began_to_speak(monkeypatch, tmp_path, capsys, bridge_path):
+    """The session open message that names the start links it whichever comes first."""
+    H, hub, clock = start_hub(monkeypatch, tmp_path, bridge_path)
+    board = join(hub, StartBoard(hub, answer=None))
+
+    async def main():
+        fb = await FakeBridge(bridge_path).start()
+        task = await attending(hub, fb)
+        await fb.start_line(sid(1))
+        assert await until(lambda: board.starts())
+        await hub.on_message(board, {"type": "start_result", "id": sid(1), "outcome": "speaking"})
+        result = await fb.result()
+        before = hub.starts.reply_to(board)
+        await hub.on_message(board, {"type": "session", "state": "open", "id": "c1", "quiet_offers": True, "start": sid(1)})
+        after = hub.starts.reply_to(board)
+        await stop(fb, task)
+        return result, before, after
+
+    result, before, after = asyncio.run(main())
+    assert result == {"type": "result", "id": sid(1), "outcome": "speaking"}
+    assert before is None and after == {"id": sid(1), "text": START_TEXT}
+    assert_start_private(capsys.readouterr().err)
+
+
+def test_a_line_the_hub_cannot_read_drops_the_attending_connection(monkeypatch, tmp_path, capsys, bridge_path):
+    H, hub, clock = start_hub(monkeypatch, tmp_path, bridge_path)
+    waits = []
+
+    async def sleep(delay):
+        waits.append(delay)
+        await asyncio.Event().wait()
+
+    hub.starts.sleep = sleep
+
+    async def main():
+        fb = await FakeBridge(bridge_path).start()
+        task = await attending(hub, fb)
+        await fb.send_attending(b"Canary start 4b9e, not JSON\n")
+        assert await until(lambda: waits)
+        await stop(fb, task)
+        return fb
+
+    fb = asyncio.run(main())
+    assert waits == [60.0] and fb.attend_ends == 1 and fb.results.empty()
+    err = capsys.readouterr().err
+    assert [l for l in err.splitlines() if l.startswith("Frank starts")] == [
+        "Frank starts: attending the bridge", "Frank starts: attending connection lost (protocol error)"]
+    assert_start_private(err)

@@ -15,6 +15,8 @@ Channels into the conversation (rsp-assistant delivers them; see its docstring):
   prefetch   the facts, given to every session as it starts: they cost no time
   nudge      a tip whose topic came up in what the person said, spoken when the board is
              quiet; at most one per turn and HUB_MAX_NUDGES per session
+  start      a message from Frank that the board says without being asked, then listens:
+             only with HUB_FRANK_START=1, within the limits HUB_FRANK_START_* set
 
 Calendars and the tips model stay on this machine; what reaches Google is the prefetch text
 and the tips that are spoken. Settings come from the environment (see rsp-hub.env).
@@ -121,8 +123,10 @@ def day_name(d, today):
 
 class Personal:
     name = "personal"
+    at_home = None          # as of the last gather: True, False (not at home) or None (not known)
 
     def gather(self, ha):
+        self.at_home = None                    # a gather that fails knows nothing
         person = PERSON
         if not person:
             found = ha.call("ha_search", {"domain_filter": "person", "limit": 1, "result_fields": ["entity_id"]})
@@ -131,6 +135,7 @@ class Personal:
         state = st.get("state") or st.get("states", {}).get(person, {}).get("state")
         if state in (None, "unknown", "unavailable"):
             return ["Where the person is is not known right now."]
+        self.at_home = state == "home"         # not_home and every other zone are not at home
         if state == "not_home":
             return ["The person is away from home; where exactly is not known."]
         place = PLACES.get(state, state.replace("_", " "))
@@ -575,17 +580,22 @@ class FrankBridge:
             raise BridgeDown("protocol error")
         return m
 
-    async def request(self, rid, mode, text, ttl_s, trace):
+    async def request(self, rid, mode, text, ttl_s, trace, reply_to=None):
         """Frank's reply as the Dot would give it: {"kind": "answer", "text": ...} or {"kind":
         "none"}. Before "accepted": BridgeDown. After it: TimeoutError when the bridge says the
         request expired, BridgeLost when the answer does not come back. The connection is closed
-        on every way out, cancellation included, so the bridge forgets the request."""
+        on every way out, cancellation included, so the bridge forgets the request. `reply_to`
+        is {"id", "text"} of the start whose conversation the request comes from (sent as re),
+        or None."""
         opened = []
+        line = {"type": "request", "id": rid, "mode": mode, "text": text, "ttl_s": ttl_s}
+        if reply_to is not None:
+            line["re"] = {"id": reply_to["id"], "text": reply_to["text"]}
 
         async def first_line():
             reader, writer = await self.connect()
             opened.append(writer)
-            await self.send(writer, {"type": "request", "id": rid, "mode": mode, "text": text, "ttl_s": ttl_s})
+            await self.send(writer, line)
             trace.bridge_saw = True
             return reader, await self.receive(reader, rid)
 
@@ -745,6 +755,9 @@ class FrankTrace:
         # (or no Cairn Dot). None without a bridge, where every request goes through Cairn.
         self.path = self.bridge_id = self.accepted = self.end = None
         self.bridge_saw = False             # the request line reached the bridge, which logs it by id
+        # {"id", "text"} of the start whose conversation this request comes from (FrankStarts),
+        # for the bridge only: its text never goes into a line, its id only as 8 characters.
+        self.reply_to = None
 
     @property
     def cairn(self):
@@ -821,17 +834,337 @@ def dot_note(result):
             topics.append(w)
     return result["kind"], text.strip(), topics
 
+# ---- a conversation that Frank starts -------------------------------------------------------
+# Frank's speak tool reaches the hub through the bridge. With HUB_FRANK_START=1 and a bridge, the
+# hub keeps one connection to the bridge whose first line is {"type": "attend"}; the bridge sends
+# each start on it, {"type": "start", "id", "text", "ttl_s"}, and the hub answers it with exactly
+# one {"type": "result", "id", "outcome"} within ttl_s: the first limit that applies refuses it,
+# otherwise the board is asked and its start_result passed on. The text is kept in memory only
+# while it is needed: until the result, and for a start the board said, until the conversation
+# it opened closes, because the person's replies to Frank carry it as re. Log lines carry the
+# start's short id, a word count, the outcome and times; never the text.
+START_QUIET = "22:00-07:00"     # HUB_FRANK_START_QUIET when it is not set; set and empty = none
+START_ID = re.compile("[0-9a-f]{32}")
+START_TTL = (3, 120)            # the ttl_s a start may carry (seconds); the bridge sends 30
+START_RESULT_EARLY = 0.5        # the result goes out at the latest this long before ttl_s is up
+START_BOARD_EARLY = 1.0         # the board's time (expires_in) ends this long before that
+START_KEEP = 15 * 60.0          # a spoken start's text is gone after this, whatever the board says
+ATTEND_RETRY = 5.0              # the next attending connection after a lost or failed one (seconds)
+ATTEND_REFUSED_RETRY = 60.0     # ... after a bridge that refused attend (an older bridge), or worse
+ATTEND_SETTLE = 2.0             # an older bridge refuses at once: open this long, the bridge attends
+
+class StartLimits:
+    """When the board may say what Frank starts: HUB_FRANK_START_* (rsp-hub.env)."""
+
+    def __init__(self, quiet=None, at_home=True, gap=600.0, per_day=6):
+        self.quiet = quiet          # (start, end) in minutes after local midnight, or None
+        self.at_home, self.gap, self.per_day = at_home, gap, per_day
+
+    def quiet_end(self, t):
+        """The end of the quiet hours that `t` falls in, as a local time; None outside them."""
+        if self.quiet is None:
+            return None
+        start, end = self.quiet
+        local = t.astimezone()
+        m = local.hour * 60 + local.minute
+        if not (start <= m < end if start < end else m >= start or m < end):
+            return None
+        day = local.date() if m < end else local.date() + datetime.timedelta(days=1)
+        return datetime.datetime.combine(day, datetime.time(end // 60, end % 60)).astimezone()
+
+def quiet_hours(value):
+    """HH:MM-HH:MM as (start, end) in minutes after midnight; ValueError for anything else."""
+    m = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)", value.strip())
+    if not m:
+        raise ValueError("not HH:MM-HH:MM")
+    start, end = int(m[1]) * 60 + int(m[2]), int(m[3]) * 60 + int(m[4])
+    if start == end:
+        raise ValueError("no length")
+    return start, end
+
+def configured_starts(environ=None):
+    """(StartLimits, None) when HUB_FRANK_START=1 and every limit can be read, (None, None) when
+    starts are off, and (None, the setting's name) when a value cannot be read: fail closed."""
+    environ = os.environ if environ is None else environ
+    switch = environ.get("HUB_FRANK_START", "").strip()
+    if switch in ("", "0"):
+        return None, None
+    if switch != "1":
+        return None, "HUB_FRANK_START"
+    name = None
+    try:
+        name = "HUB_FRANK_START_QUIET"
+        quiet = environ.get(name, START_QUIET).strip()
+        quiet = quiet_hours(quiet) if quiet else None
+        name = "HUB_FRANK_START_AT_HOME"
+        at_home = environ.get(name, "").strip() or "1"
+        if at_home not in ("0", "1"):
+            raise ValueError
+        name = "HUB_FRANK_START_GAP_S"
+        gap = float(environ.get(name, "").strip() or "600")
+        if not (math.isfinite(gap) and gap >= 0):
+            raise ValueError
+        name = "HUB_FRANK_START_PER_DAY"
+        per_day = int(environ.get(name, "").strip() or "6")
+        if per_day < 1:
+            raise ValueError
+    except ValueError:
+        return None, name
+    return StartLimits(quiet, at_home == "1", gap, per_day), None
+
+def rfc3339(t):
+    """A local time with its offset, to the second, never earlier than `t`."""
+    t = t.astimezone()
+    if t.microsecond:
+        t += datetime.timedelta(microseconds=1_000_000 - t.microsecond)
+    return t.isoformat(timespec="seconds")
+
+class Start:
+    """One start that the board was asked to say."""
+
+    def __init__(self, sid, text, ws, writer, t0):
+        self.id, self.text, self.ws, self.writer, self.t0 = sid, text, ws, writer, t0
+        self.answer = asyncio.get_running_loop().create_future()   # the board's outcome, or why not
+        self.session = None         # its conversation on the board: None (not seen), open, closed
+        self.timer = None           # forgets a spoken start after START_KEEP
+
+class FrankStarts:
+    """The hub's side of a conversation that Frank starts: the attending connection to the
+    bridge, the limits, the board's start and start_result, and the start that the person's
+    replies to Frank refer to (re)."""
+
+    def __init__(self, hub, limits, bridge, clock=None):
+        self.hub, self.limits, self.bridge = hub, limits, bridge
+        self.clock = clock or (lambda: datetime.datetime.now().astimezone())   # the limits' clock
+        self.sleep = asyncio.sleep          # between attending connections
+        self.counted = []                   # when each start the board said began: today's and the last
+        self.pending = None                 # the Start the board was asked to say, until its outcome
+        self.spoken = {}                    # board connection -> the Start it said, until it is forgotten
+        self.said = None                    # the attending state last logged
+        self.tasks = set()
+
+    # -- the attending connection
+    def state(self, what):
+        if what != self.said:
+            log("Frank starts: " + what)
+            self.said = what
+
+    async def attend(self):
+        """Keep one attending connection to the bridge for as long as the hub runs."""
+        while True:
+            try:
+                delay = await self.attend_once()
+            except BridgeDown as e:
+                self.state("bridge not reachable" if e.why == "not reachable" else
+                           "attending connection lost (%s)" % e.why)
+                # A bridge that sends what the hub cannot read is asked as seldom as an older one.
+                delay = ATTEND_REFUSED_RETRY if e.why == "protocol error" else ATTEND_RETRY
+            except Exception as e:              # starts end only with the hub; the type only
+                self.state("attending failed (%s)" % type(e).__name__)
+                delay = ATTEND_REFUSED_RETRY
+            await self.sleep(delay)
+
+    async def attend_once(self):
+        """One attending connection, until it is lost (BridgeDown) or refused (the delay before
+        the next try). Whatever ends it abandons a start that the board has not begun to say."""
+        reader, writer = await self.bridge.connect()
+        try:
+            await self.bridge.send(writer, {"type": "attend"})
+            try:
+                m = await asyncio.wait_for(self.bridge.receive(reader), ATTEND_SETTLE)
+            except asyncio.TimeoutError:
+                m = None
+            if m is not None and m["type"] == "refused":
+                self.state("the bridge does not take starts")
+                return ATTEND_REFUSED_RETRY
+            self.state("attending the bridge")
+            while True:
+                if m is not None and m["type"] == "start":
+                    task = asyncio.ensure_future(self.start(m, writer))
+                    self.tasks.add(task)
+                    task.add_done_callback(self.tasks.discard)
+                m = None                                    # the text is the start's alone
+                m = await self.bridge.receive(reader)       # other types are for later versions
+        finally:
+            p = self.pending
+            if p is not None and p.writer is writer and not p.answer.done():
+                p.answer.set_result("abandoned")
+            writer.transport.abort()
+
+    # -- one start
+    async def start(self, m, writer):
+        """Exactly one result line for this start line, within its ttl_s; none only when the
+        attending connection dropped first, which the bridge answers itself."""
+        t0 = time.monotonic()
+        sid = m.get("id") if isinstance(m.get("id"), str) and START_ID.fullmatch(m["id"]) else None
+        head = "Frank start %s" % (sid[:8] if sid else "-")
+        text = " ".join(m["text"].split()) if isinstance(m.get("text"), str) else ""
+        ttl = m.get("ttl_s")
+        if (sid is None or not 1 <= len(text) <= 600 or not text.isprintable() or isinstance(ttl, bool)
+                or not isinstance(ttl, (int, float)) or not START_TTL[0] <= ttl <= START_TTL[1]):
+            log(head + ": malformed; failed")
+            return await self.result(writer, sid, "failed", t0 + START_TTL[0])
+        head += ": %d words" % len(text.split())
+        deadline = t0 + ttl - START_RESULT_EARLY
+        try:
+            outcome, retry_at, why = self.gate() or await self.ask(sid, text, writer, t0, deadline)
+        except Exception as e:                  # the type only: never text from anywhere
+            outcome, retry_at, why = "failed", None, "failed (%s)" % type(e).__name__
+        log("%s; %s" % (head, why))
+        if outcome is not None:
+            await self.result(writer, sid, outcome, deadline, retry_at)
+
+    def gate(self):
+        """The first limit that refuses a start now, as (outcome, retry_at or None, words for the
+        log), or None when the board may be asked. Frank learns the outcome and a time only."""
+        now = self.clock()
+        end = self.limits.quiet_end(now)
+        if end is not None:
+            return "not_now", end, "not sent (quiet hours until %s)" % end.strftime("%H:%M")
+        if self.limits.at_home and self.hub.at_home() is False:
+            return "not_now", None, "not sent (not at home)"
+        later = self.next_allowed(now)
+        if later is not None:
+            return "too_soon", later, "not sent (too soon, next %s)" % later.astimezone().strftime("%H:%M")
+        board = self.hub.speaker()
+        if board is None:
+            return "no_speaker", None, "no board"
+        if board in self.hub.sessions:
+            return "busy", None, "board busy (a conversation is open; not asked)"
+        if self.pending is not None:
+            return "busy", None, "board busy (another start is waiting; not asked)"
+        return None
+
+    def next_allowed(self, now):
+        """When the gap and the day's count allow the next start, if not now: the later of the
+        two, moved to the end of the quiet hours it would fall in."""
+        today = now.astimezone().date()
+        last = max(self.counted, default=None)
+        self.counted = [t for t in self.counted if t is last or t.astimezone().date() == today]
+        times = []
+        if last is not None and now < last + datetime.timedelta(seconds=self.limits.gap):
+            times.append(last + datetime.timedelta(seconds=self.limits.gap))
+        if sum(t.astimezone().date() == today for t in self.counted) >= self.limits.per_day:
+            times.append(datetime.datetime.combine(today + datetime.timedelta(days=1), datetime.time()).astimezone())
+        if not times:
+            return None
+        t = max(times)
+        return self.limits.quiet_end(t) or t
+
+    async def ask(self, sid, text, writer, t0, deadline):
+        """Send the board the start and wait for its start_result until the deadline. Only a
+        start the board began to say counts toward the limits and is kept for replies."""
+        board = self.hub.speaker()
+        p = self.pending = Start(sid, text, board, writer, t0)
+        got = None
+        try:
+            msg = {"type": "start", "id": sid, "from": "frank", "text": text,
+                   "expires_in": round(deadline - START_BOARD_EARLY - time.monotonic(), 1)}
+            try:
+                await asyncio.wait_for(board.send(json.dumps(msg)), max(0.0, deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                pass                            # the board is slow; its answer may still come
+            except Exception:
+                if not p.answer.done():
+                    return "no_speaker", None, "no board (the start could not be sent)"
+            try:
+                got = await asyncio.wait_for(asyncio.shield(p.answer), max(0.0, deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                return "failed", None, "the board did not say it (no answer within %.1f s)" % (time.monotonic() - t0)
+        finally:
+            if self.pending is p:
+                self.pending = None
+            if got != "speaking":
+                p.text = None                   # the text is kept only for a start the board said
+        if got == "speaking":
+            self.counted.append(self.clock())
+            if p.session != "closed":           # its conversation is still open, or not yet seen
+                self.keep(p)
+            else:
+                p.text = None                   # it has closed already: nothing to reply to
+            return "speaking", None, "speaking after %.1f s" % (time.monotonic() - t0)
+        if got == "busy":
+            return "busy", None, "board busy"
+        if got == "abandoned":
+            return None, None, "abandoned: the attending connection dropped"
+        return "failed", None, "the board did not say it%s" % {
+            "failed": "", "gone": " (the board disconnected)"}.get(got, " (an unknown answer)")
+
+    async def result(self, writer, sid, outcome, deadline, retry_at=None):
+        msg = {"type": "result", "id": sid, "outcome": outcome}
+        if retry_at is not None:
+            msg["retry_at"] = rfc3339(retry_at)
+        try:
+            await asyncio.wait_for(FrankBridge.send(writer, msg), max(0.1, deadline - time.monotonic()))
+        except (BridgeDown, asyncio.TimeoutError):
+            log("Frank start %s: the result could not be sent" % (sid[:8] if sid else "-"))
+
+    # -- what the board says
+    def on_result(self, ws, m):
+        p = self.pending
+        if p is not None and p.ws is ws and m.get("id") == p.id and not p.answer.done():
+            p.answer.set_result(m.get("outcome") if m.get("outcome") in ("speaking", "busy", "failed") else "unknown")
+            return
+        sid = m.get("id") if isinstance(m.get("id"), str) and START_ID.fullmatch(m["id"]) else None
+        log("Frank start %s: a late or unknown start_result, ignored" % (sid[:8] if sid else "-"))
+
+    def on_session(self, ws, m):
+        """A session message from a board: the conversation a start opened is linked to it by
+        the start's id, and any other session message on that board means it has closed."""
+        opened = m.get("start") if m.get("state") == "open" else None
+        p = self.pending
+        if p is not None and p.ws is ws:
+            p.session = "open" if opened is not None and opened == p.id else (
+                "closed" if p.session == "open" else p.session)
+        k = self.spoken.get(ws)
+        if k is not None:
+            if opened is not None and opened == k.id and k.session is None:
+                k.session = "open"              # the board said it before the session opened
+            else:
+                self.forget(ws)
+
+    def on_disconnect(self, ws):
+        p = self.pending
+        if p is not None and p.ws is ws and not p.answer.done():
+            p.answer.set_result("gone")
+        self.forget(ws)
+
+    def keep(self, p):
+        self.forget(p.ws)
+        self.spoken[p.ws] = p
+        p.timer = asyncio.get_running_loop().call_later(
+            max(0.0, START_KEEP - (time.monotonic() - p.t0)), self.forget, p.ws, p)
+
+    def forget(self, ws, p=None):
+        k = self.spoken.get(ws)
+        if k is not None and (p is None or k is p):
+            del self.spoken[ws]
+            if k.timer is not None:
+                k.timer.cancel()
+            k.text = None
+
+    def reply_to(self, ws):
+        """{"id", "text"} for a frank request from this board connection while the conversation
+        that a spoken start opened is open on it; otherwise None."""
+        k = self.spoken.get(ws)
+        if k is None or k.session != "open" or time.monotonic() - k.t0 > START_KEEP:
+            return None
+        return {"id": k.id, "text": k.text}
+
 # ---- the hub ------------------------------------------------------------------------------
 class Hub:
-    def __init__(self, ha=None, agents=None, tips=ask_tips, dot=None, wake=None, bridge=None):
+    def __init__(self, ha=None, agents=None, tips=ask_tips, dot=None, wake=None, bridge=None, starts=None):
         self.dot = dot
         self.bridge = bridge          # the Frank bridge (FrankBridge), or None
+        # Conversations that Frank starts: only with the limits (StartLimits) and a bridge.
+        self.starts = FrankStarts(self, starts, bridge) if starts is not None and bridge is not None else None
         self.wake, self.wake_task = wake, None
         self.ha = ha
         self.agents = agents if agents is not None else [Personal(), Weather()] + ([Agenda()] if CALENDARS else [])
         self.tips_fn = tips
         self.facts, self.tips, self.version = {}, [], 0
         self.clients = set()
+        self.speakers = {}            # the board connections whose hello had "starts": true, oldest first
         self.sessions = {}            # client -> {"heard": text this turn, "nudged": set, "count": n}
         self.spoken = {}              # client -> (Frank log id, when its reply was sent) until it speaks
         self.frank_gen = {}           # client -> count of its conversations and Frank requests so far
@@ -867,6 +1200,15 @@ class Hub:
 
     def wake_status(self):
         return "unwatched" if self.wake is None else self.wake.state or "unknown"
+
+    def at_home(self):
+        """Whether the person is at home as the personal agent last read it; None when not known."""
+        return next((getattr(a, "at_home", None) for a in self.agents if a.name == "personal"), None)
+
+    def speaker(self):
+        """The board connection that a start from Frank goes to: the newest that takes starts."""
+        boards = [ws for ws in self.speakers if ws in self.clients]
+        return boards[-1] if boards else None
 
     async def watch_wake(self):
         """Look at the Dot's wake subscription once and keep watching it, when configured;
@@ -921,7 +1263,7 @@ class Hub:
         either ends the request and closes its connection."""
         trace.path, trace.bridge_id = "bridge", uuid.uuid4().hex
         ttl = min(max(int(deadline - time.monotonic()), BRIDGE_TTL[0]), BRIDGE_TTL[1])
-        request = asyncio.ensure_future(self.bridge.request(trace.bridge_id, mode, text, ttl, trace))
+        request = asyncio.ensure_future(self.bridge.request(trace.bridge_id, mode, text, ttl, trace, trace.reply_to))
         closed = getattr(ws, "wait_closed", None)            # the board's connection, when served
         gone = asyncio.ensure_future(closed()) if closed else None
         waits = {request} | ({gone} if gone else set())
@@ -964,6 +1306,8 @@ class Hub:
     async def on_message(self, ws, m):
         kind = m.get("type")
         if kind == "session":
+            if self.starts is not None:
+                self.starts.on_session(ws, m)
             self.end_session(ws)
             self.frank_turn(ws)                # a reply's speech belongs to its own conversation
             if m.get("state") == "open":
@@ -991,13 +1335,17 @@ class Hub:
                 # A delayed Dot reply still belongs to this turn until the person speaks again.
                 s["turn_done"] = True
         elif kind == "frank":
+            reply_to = self.starts.reply_to(ws) if self.starts is not None else None
             gen = self.frank_turn(ws)          # what is said next may answer this one instead
             s = self.sessions.get(ws)
             if s is not None:
                 s["frank"] = True
                 if s["task"]:
                     s["task"].cancel()     # the person is asking Frank directly; no passive request
-            asyncio.get_running_loop().create_task(self.ask_frank(ws, m, gen))
+            asyncio.get_running_loop().create_task(self.ask_frank(ws, m, gen, reply_to))
+        elif kind == "start_result":
+            if self.starts is not None:
+                self.starts.on_result(ws, m)
 
     def frank_turn(self, ws):
         """A new conversation or Frank request on this board connection. An earlier reply's speech
@@ -1006,17 +1354,19 @@ class Hub:
         self.frank_gen[ws] = self.frank_gen.get(ws, 0) + 1
         return self.frank_gen[ws]
 
-    async def ask_frank(self, ws, m, gen=None):
+    async def ask_frank(self, ws, m, gen=None, reply_to=None):
         """The person asked for Frank (their Dot) by name, or Gemini judged that Frank knows what
         they need. Their words go to Frank; its answer goes back to be spoken. The log shows the
         round trip under a short id: words counted, never logged; the reply judged, never quoted.
-        `gen` is the board connection's generation when the request arrived (see frank_turn)."""
+        `gen` is the board connection's generation when the request arrived (see frank_turn);
+        `reply_to` the start whose conversation it came from (FrankStarts.reply_to), or None."""
         if gen is None:
             gen = self.frank_gen.get(ws, 0)
         rid, mode = m.get("id"), "tell" if m.get("mode") == "tell" else "ask"
         text = " ".join(str(m.get("text", "")).split())[:600]
         reply = {"type": "frank_reply", "id": rid}
         trace = FrankTrace(rid, mode)
+        trace.reply_to = reply_to
         bound = None
         try:
             if not self.frank_on():
@@ -1025,7 +1375,7 @@ class Hub:
             if not text:
                 trace.log("not sent (nothing to pass on)")
                 raise FrankNotSent(FRANK_NO_WORDS)
-            trace.log("%d words" % len(text.split()))
+            trace.log("%d words%s" % (len(text.split()), ", re " + reply_to["id"][:8] if reply_to else ""))
             bound = FRANK_TRACE.set(trace)      # unbound in finally, on every path, the bridge's too
             trace.sent = True
             result = await self.frank_request(ws, mode, text, trace)
@@ -1185,8 +1535,7 @@ class Hub:
         except Exception:
             await ws.close(1008, "no hello")
             return
-        self.clients.add(ws)
-        log("client %s connected" % (hello.get("client") or "?"))
+        self.connected(ws, hello)
         try:
             await ws.send(json.dumps({"type": "prefetch", "text": self.prefetch_text(), "version": self.version, "frank": self.frank_on()}))
             async for raw in ws:
@@ -1194,31 +1543,53 @@ class Hub:
         except Exception as e:
             log("client: %r" % e)
         finally:
-            self.clients.discard(ws)
-            self.end_session(ws)
-            self.spoken.pop(ws, None)
-            self.frank_gen.pop(ws, None)
+            self.disconnected(ws)
+
+    def connected(self, ws, hello):
+        self.clients.add(ws)
+        if hello.get("starts") is True:
+            self.speakers[ws] = True
+        log("client %s connected%s" % (hello.get("client") or "?", ", takes starts" if ws in self.speakers else ""))
+
+    def disconnected(self, ws):
+        self.clients.discard(ws)
+        self.speakers.pop(ws, None)
+        if self.starts is not None:
+            self.starts.on_disconnect(ws)
+        self.end_session(ws)
+        self.spoken.pop(ws, None)
+        self.frank_gen.pop(ws, None)
 
 async def serve():
     import websockets
     dot = configured_dot()
     bridge = configured_bridge()
-    hub = Hub(HomeAssistant(HA_URL_FILE), dot=dot, wake=configured_wake(dot), bridge=bridge)
+    limits, unread = configured_starts()
+    if limits is not None and bridge is None:
+        limits, unread = None, "HUB_FRANK_START=1 without HUB_FRANK_BRIDGE"
+    elif unread:
+        unread += " cannot be read"
+    hub = Hub(HomeAssistant(HA_URL_FILE), dot=dot, wake=configured_wake(dot), bridge=bridge, starts=limits)
     host, port = LISTEN.rsplit(":", 1)
     async with websockets.serve(hub.serve_client, host, int(port), max_size=2**20):
-        watch = None
+        watch = attend = None
         try:
             wake = await hub.watch_wake()
             watch = asyncio.create_task(BridgeWatch(bridge).run()) if bridge else None
-            log("rsp-hub: listening on %s; agents %s; calendars %d; Dot %s; wake %s; Frank bridge %s" % (
+            if unread:
+                log("Frank starts: %s; starts off" % unread)
+            log("rsp-hub: listening on %s; agents %s; calendars %d; Dot %s; wake %s; Frank bridge %s; Frank starts %s" % (
                 LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS), "on" if hub.dot else "off", wake,
-                ("on, Cairn fallback %s" % ("on" if FRANK_FALLBACK and dot else "off")) if bridge else "off"))
+                ("on, Cairn fallback %s" % ("on" if FRANK_FALLBACK and dot else "off")) if bridge else "off",
+                "on" if hub.starts else "off"))
+            attend = asyncio.create_task(hub.starts.attend()) if hub.starts else None
             await hub.keep_gathering()
         finally:
             await hub.stop_wake()
-            if watch is not None:
-                watch.cancel()
-                await asyncio.gather(watch, return_exceptions=True)
+            for task in (watch, attend):
+                if task is not None:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
