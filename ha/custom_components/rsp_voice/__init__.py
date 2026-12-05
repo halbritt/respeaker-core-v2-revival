@@ -8,7 +8,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, HomeAssistantError
-from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import config_validation as cv, device_registry as dr, entity_registry as er
 
 from .client import RspVoiceAuthError, RspVoiceClient, RspVoiceConnectionError, make_aiohttp_ws_connect
 from .const import (
@@ -31,11 +31,14 @@ if TYPE_CHECKING:
 START_CONVERSATION_SCHEMA = vol.Schema(
     {
         vol.Optional("entity_id"): cv.entity_ids,
+        vol.Optional("device_id"): vol.Any(cv.string, [cv.string]),
+        vol.Optional("area_id"): vol.Any(cv.string, [cv.string]),
         vol.Required(ATTR_MESSAGE): cv.string,
         vol.Optional(ATTR_EXTRA_SYSTEM_PROMPT, default=""): cv.string,
         vol.Optional(ATTR_LISTEN, default=True): cv.boolean,
         vol.Optional(ATTR_EXPIRES_IN, default=30): vol.All(vol.Coerce(int), vol.Range(min=5, max=120)),
-    }
+    },
+    extra=vol.ALLOW_EXTRA,
 )
 
 
@@ -49,18 +52,58 @@ class RspVoiceRuntime:
     satellite: RspVoiceAssistSatellite | None = None
 
 
-def _resolve_satellites(hass: HomeAssistant, entity_ids: list[str] | None) -> list[RspVoiceAssistSatellite]:
+def _as_str_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, (list, tuple, set)):
+        return [str(item) for item in raw]
+    return [str(raw)]
+
+
+def _resolve_satellites(
+    hass: HomeAssistant,
+    entity_ids: list[str],
+    device_ids: list[str],
+    area_ids: list[str],
+) -> list[RspVoiceAssistSatellite]:
     runtimes: dict[str, RspVoiceRuntime] = hass.data.get(DOMAIN, {})
-    sats = [rt.satellite for rt in runtimes.values() if rt.satellite is not None]
-    if entity_ids:
-        wanted = set(entity_ids)
-        matched = [sat for sat in sats if sat.entity_id in wanted]
-        if not matched:
-            raise HomeAssistantError(f"No ReSpeaker assist_satellite matches {sorted(wanted)}")
-        return matched
-    if len(sats) == 1:
-        return sats
-    raise HomeAssistantError("Specify entity_id for rsp_voice.start_conversation")
+    pairs = [(rt.entry.entry_id, rt.satellite) for rt in runtimes.values() if rt.satellite is not None]
+    if not (entity_ids or device_ids or area_ids):
+        if len(pairs) == 1:
+            return [pairs[0][1]]
+        raise HomeAssistantError("Specify target for rsp_voice.start_conversation")
+
+    wanted_entities = set(entity_ids)
+    wanted_devices = set(device_ids)
+    wanted_areas = set(area_ids)
+    dev_reg = dr.async_get(hass) if (wanted_devices or wanted_areas) else None
+    ent_reg = er.async_get(hass) if wanted_areas else None
+    matched: list[RspVoiceAssistSatellite] = []
+
+    for entry_id, sat in pairs:
+        hit = sat.entity_id in wanted_entities
+        if not hit and dev_reg is not None and wanted_devices:
+            for did in wanted_devices:
+                dev = dev_reg.async_get(did)
+                if dev is not None and (DOMAIN, entry_id) in dev.identifiers:
+                    hit = True
+                    break
+        if not hit and wanted_areas:
+            ent = ent_reg.async_get(sat.entity_id) if ent_reg is not None else None
+            ent_area = getattr(ent, "area_id", None) if ent is not None else None
+            if ent_area is not None:
+                hit = ent_area in wanted_areas
+            elif dev_reg is not None:
+                dev = dev_reg.async_get_device(identifiers={(DOMAIN, entry_id)})
+                hit = dev is not None and getattr(dev, "area_id", None) in wanted_areas
+        if hit:
+            matched.append(sat)
+
+    if not matched:
+        raise HomeAssistantError("No matching ReSpeaker assist_satellite target")
+    return matched
 
 
 def _register_services(hass: HomeAssistant) -> None:
@@ -68,14 +111,12 @@ def _register_services(hass: HomeAssistant) -> None:
         return
 
     async def _handle_start_conversation(call: ServiceCall) -> None:
-        raw_ids: Any = call.data.get("entity_id")
-        if isinstance(raw_ids, str):
-            entity_ids: list[str] | None = [raw_ids]
-        elif isinstance(raw_ids, list):
-            entity_ids = [str(eid) for eid in raw_ids]
-        else:
-            entity_ids = None
-        targets = _resolve_satellites(hass, entity_ids)
+        targets = _resolve_satellites(
+            hass,
+            _as_str_list(call.data.get("entity_id")),
+            _as_str_list(call.data.get("device_id")),
+            _as_str_list(call.data.get("area_id")),
+        )
         for sat in targets:
             await sat.async_start_conversation_action(
                 message=call.data[ATTR_MESSAGE],

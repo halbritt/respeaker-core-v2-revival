@@ -46,10 +46,12 @@ def _make_stub_modules(
     monkeypatch.setitem(sys.modules, "aiohttp", aiohttp_mod)
 
     vol_mod = types.ModuleType("voluptuous")
-    vol_mod.Schema = lambda s: s  # type: ignore[attr-defined]
+    vol_mod.Schema = lambda s, **kw: s  # type: ignore[attr-defined]
     vol_mod.Required = lambda k, default=None: k  # type: ignore[attr-defined]
     vol_mod.Optional = lambda k, default=None: k  # type: ignore[attr-defined]
     vol_mod.All = lambda *a: a[0] if a else None  # type: ignore[attr-defined]
+    vol_mod.Any = lambda *a: a[0] if a else None  # type: ignore[attr-defined]
+    vol_mod.ALLOW_EXTRA = object()  # type: ignore[attr-defined]
     vol_mod.Coerce = lambda t: t  # type: ignore[attr-defined]
     vol_mod.Range = lambda **kw: (lambda v: v)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "voluptuous", vol_mod)
@@ -259,8 +261,47 @@ def _make_stub_modules(
         manufacturer: str = ""
         model: str = ""
 
+    @dataclass
+    class _DeviceEntry:
+        id: str
+        identifiers: set[tuple[str, str]]
+        area_id: str | None = None
+
+    class _DeviceRegistry:
+        def __init__(self, hass: Any) -> None:
+            self._devices: dict[str, _DeviceEntry] = hass.data.setdefault("_devices", {})
+
+        def async_get(self, device_id: str) -> _DeviceEntry | None:
+            return self._devices.get(device_id)
+
+        def async_get_device(self, *, identifiers: set[tuple[str, str]]) -> _DeviceEntry | None:
+            for dev in self._devices.values():
+                if dev.identifiers & identifiers:
+                    return dev
+            return None
+
     dr_mod.DeviceInfo = DeviceInfo  # type: ignore[attr-defined]
+    dr_mod._DeviceEntry = _DeviceEntry  # type: ignore[attr-defined]
+    dr_mod.async_get = lambda hass: _DeviceRegistry(hass)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "homeassistant.helpers.device_registry", dr_mod)
+
+    er_mod = types.ModuleType("homeassistant.helpers.entity_registry")
+
+    @dataclass
+    class _EntityEntry:
+        entity_id: str
+        area_id: str | None = None
+
+    class _EntityRegistry:
+        def __init__(self, hass: Any) -> None:
+            self._entities: dict[str, _EntityEntry] = hass.data.setdefault("_ent_reg", {})
+
+        def async_get(self, entity_id: str) -> _EntityEntry | None:
+            return self._entities.get(entity_id)
+
+    er_mod._EntityEntry = _EntityEntry  # type: ignore[attr-defined]
+    er_mod.async_get = lambda hass: _EntityRegistry(hass)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.entity_registry", er_mod)
 
     ent_mod = types.ModuleType("homeassistant.helpers.entity")
 
@@ -863,3 +904,95 @@ def test_setup_entry_auth_failed_not_ready_and_standalone_client(monkeypatch: py
             await pkg.async_setup_entry(hass, down_entry)
 
     asyncio.run(_run_setup_errors())
+
+
+def test_prereview_fixes_midplay_state_timeout_enum_target_and_translations(
+    ha_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify the 4 pre-review fixes on wt/respeaker-63."""
+    hass, pkg, setup_hub = ha_env
+    from homeassistant.components.assist_satellite import AssistSatelliteAnnouncement
+    from homeassistant.components.media_player import MediaPlayerState
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers import device_registry as dr
+
+    # (e) translations/en.json matches strings.json and includes services.start_conversation
+    strings_data = json.loads((COMPONENT_DIR / "strings.json").read_text(encoding="utf-8"))
+    en_data = json.loads((COMPONENT_DIR / "translations" / "en.json").read_text(encoding="utf-8"))
+    assert strings_data == en_data
+    assert "start_conversation" in en_data.get("services", {})
+
+    client_mod = importlib.import_module("custom_components.rsp_voice.client")
+    orig_init = client_mod.RspVoiceClient.__init__
+
+    def _fast_timeouts(self, *args, **kwargs):
+        kwargs.setdefault("command_timeout", 0.15)
+        kwargs.setdefault("announce_timeout", 2.0)
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(client_mod.RspVoiceClient, "__init__", _fast_timeouts)
+
+    async def _run() -> None:
+        async with StandInHub() as hub:
+            play_ws: list[tuple[Any, str]] = []
+
+            async def _on_play(ws: Any, msg: dict[str, Any]) -> None:
+                if "silent_timeout" in msg["url"]:
+                    return  # never reply at all -> must fail in command_timeout (0.15s), not announce_timeout (2s)
+                await ws.send(json.dumps({"type": "play_state", "id": msg["id"], "outcome": "playing"}))
+                play_ws.append((ws, msg["id"]))
+
+            hub.play_handler = _on_play
+            entry, ents = await setup_hub(hub)
+            mp = ents["media_player"]
+            sat = ents["assist_satellite"]
+            state_sensor = ents["state"]
+            try:
+                # (a) {"type": "state", "state": "idle"} mid-playback does NOT clear PLAYING before play_state "played"
+                await mp.async_play_media("music", "http://127.0.0.1:8123/a.mp3")
+                assert mp.state == MediaPlayerState.PLAYING
+                await hub.push({"type": "state", "state": "idle"})
+                await asyncio.sleep(0.03)
+                assert mp.state == MediaPlayerState.PLAYING
+                ws_conn, rid = play_ws[-1]
+                await ws_conn.send(json.dumps({"type": "play_state", "id": rid, "outcome": "played"}))
+                await asyncio.sleep(0.03)
+                assert mp.state == MediaPlayerState.IDLE
+
+                # (b) wait_for_finish=True fails within command_timeout (0.15s) when "playing" never arrives
+                t0 = asyncio.get_running_loop().time()
+                with pytest.raises(HomeAssistantError, match="Timed out"):
+                    await sat.async_announce(AssistSatelliteAnnouncement(media_id="http://127.0.0.1:8123/silent_timeout"))
+                elapsed = asyncio.get_running_loop().time() - t0
+                assert elapsed < 0.8
+
+                # (c) Unknown state string -> None instead of raising in HA enum validation
+                await hub.push({"type": "state", "state": "unexpected_mode"})
+                await asyncio.sleep(0.03)
+                assert state_sensor.native_value is None
+
+                # (d) rsp_voice.start_conversation targeted by device_id (and area_id)
+                hass.data.setdefault("_devices", {})["dev-1"] = dr._DeviceEntry(
+                    id="dev-1",
+                    identifiers={("rsp_voice", entry.entry_id)},
+                    area_id="area-1",
+                )
+                await hass.services.async_call(
+                    "rsp_voice",
+                    "start_conversation",
+                    {"device_id": "dev-1", "message": "Targeted by device"},
+                )
+                assert hub.received[-1]["type"] == "ha_start"
+                assert hub.received[-1]["text"] == "Targeted by device"
+
+                await hass.services.async_call(
+                    "rsp_voice",
+                    "start_conversation",
+                    {"area_id": ["area-1"], "message": "Targeted by area"},
+                )
+                assert hub.received[-1]["type"] == "ha_start"
+                assert hub.received[-1]["text"] == "Targeted by area"
+            finally:
+                await pkg.async_unload_entry(hass, entry)
+
+    asyncio.run(_run())

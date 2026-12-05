@@ -20,5 +20,29 @@
     "abort": {
       "already_configured": "This ReSpeaker Hub is already configured."
     }
+  },
+  "services": {
+    "start_conversation": {
+      "name": "Start conversation",
+      "description": "Speak a message on the ReSpeaker speaker using Gemini Live and optionally listen for a spoken reply.",
+      "fields": {
+        "message": {
+          "name": "Message",
+          "description": "Text for the speaker to say (1 to 600 characters)."
+        },
+        "extra_system_prompt": {
+          "name": "Extra system prompt",
+          "description": "Optional context passed to the assistant for the conversation."
+        },
+        "listen": {
+          "name": "Listen for reply",
+          "description": "Whether to open the microphone after speaking."
+        },
+        "expires_in": {
+          "name": "Expires in",
+          "description": "Maximum seconds to wait for the speaker to start speaking."
+        }
+      }
+    }
   }
 }

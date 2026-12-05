@@ -269,8 +269,6 @@ class RspVoiceClient:
             self.board_online = bool(msg["board_online"])
         if "state" in msg and isinstance(msg["state"], str):
             self.board_state = msg["state"]
-            if self.board_state == "idle":
-                self.active_play_id = None
         if "models" in msg and isinstance(msg["models"], list):
             self.models = [str(m) for m in msg["models"]]
         if "default_model" in msg:
@@ -361,7 +359,11 @@ class RspVoiceClient:
         wait_for_finish: bool = False,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Send ha_play and wait for either initial 'playing' or terminal 'played'."""
+        """Send ha_play and await 'playing' (within command_timeout), then optionally 'played'."""
+        if not self.hub_connected:
+            raise RspVoiceConnectionError("Not connected to rsp-hub")
+        if not self.board_online or self._ws is None:
+            raise RspVoiceConnectionError("ReSpeaker board is offline")
         rid = uuid.uuid4().hex
         payload = {
             "type": "ha_play",
@@ -370,14 +372,34 @@ class RspVoiceClient:
             "announce": bool(announce),
             "chime": self.chime if chime is None else bool(chime),
         }
-        waiters = self._play_finished if wait_for_finish else self._play_started
-        want = "played" if wait_for_finish else "playing"
-        wait_s = timeout if timeout is not None else (self._announce_timeout if wait_for_finish else self._command_timeout)
-        msg = await self._send_and_wait(payload, waiters, wait_s)
-        outcome = msg.get("outcome")
-        if outcome != want:
-            raise RspVoiceCommandError(msg.get("error") or f"Playback {outcome or 'failed'}")
-        return msg
+        loop = asyncio.get_running_loop()
+        started_fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        finished_fut: asyncio.Future[dict[str, Any]] | None = loop.create_future() if wait_for_finish else None
+        self._play_started[rid] = started_fut
+        if finished_fut is not None:
+            self._play_finished[rid] = finished_fut
+        start_wait = min(self._command_timeout, timeout) if timeout is not None else self._command_timeout
+        finish_wait = timeout if timeout is not None else self._announce_timeout
+        try:
+            await self._ws.send_json(payload)
+            try:
+                msg = await asyncio.wait_for(started_fut, timeout=start_wait)
+            except TimeoutError as err:
+                raise RspVoiceCommandError("Timed out waiting for rsp-hub (ha_play)") from err
+            if msg.get("outcome") != "playing":
+                raise RspVoiceCommandError(msg.get("error") or f"Playback {msg.get('outcome') or 'failed'}")
+            if finished_fut is None:
+                return msg
+            try:
+                done_msg = await asyncio.wait_for(finished_fut, timeout=finish_wait)
+            except TimeoutError as err:
+                raise RspVoiceCommandError("Timed out waiting for playback completion") from err
+            if done_msg.get("outcome") != "played":
+                raise RspVoiceCommandError(done_msg.get("error") or f"Playback {done_msg.get('outcome') or 'failed'}")
+            return done_msg
+        finally:
+            self._play_started.pop(rid, None)
+            self._play_finished.pop(rid, None)
 
     async def async_stop(self) -> None:
         """Send ha_stop to interrupt active playback."""

@@ -37,9 +37,9 @@ class RspVoiceStateSensor(RspVoiceEntity, SensorEntity):
         super().__init__(entry, client, device_name, "state")
 
     @property
-    def native_value(self) -> str:
-        """Return current speaker state string."""
-        return self._client.board_state
+    def native_value(self) -> str | None:
+        """Return current speaker state string if valid for the enum, else None."""
+        return self._client.board_state if self._client.board_state in SPEAKER_STATES else None
 
 
 class RspVoiceAzimuthSensor(RspVoiceEntity, SensorEntity):
