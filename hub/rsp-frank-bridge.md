@@ -190,10 +190,21 @@ These are the steps of the first live run (RESPEAKER-44).
    Dot. Without Connect the Dot sees neither the tool nor the event, although ChatGPT has
    already read both lists.
 4. Owner: check that the plugin page lists the tool `answer` and the event `voice.requested`.
-5. Owner, in the Dot's chat: ask it to subscribe to `voice.requested`, and for every event to
-   call `answer` once, at once, with the event's id and a reply of at most three short spoken
-   sentences, using no other tool unless the question needs it. Choose immediate delivery,
-   without batching, if offered. If ChatGPT asks to approve the answer tool, allow it always.
+5. Owner, in a new chat with the Dot if possible: send the subscribing message recorded in
+   RESPEAKER-44. The Dot follows this message, not text inside an event, so the message says
+   all of this:
+   - Subscribe to `voice.requested` from the voice plugin. Each event is the person talking
+     through the home speaker; its data holds an id, ask or tell, and the person's own words.
+   - For every event, at once, call `answer` exactly once with that id and the reply. Answer
+     as if the person had typed it, using what the Dot knows about them where it helps.
+   - The reply is read aloud: plain spoken English, at most three short sentences, no lists.
+     For a tell, note it or act on it, and reply with a one-sentence acknowledgement.
+   - Send empty text only when the Dot really cannot help. Do not use Cairn for these.
+   - This is separate from the "Voice enrichment" cues; their rule that the Dot never receives
+     the person's words does not apply here.
+
+   Choose immediate delivery, without batching, if offered. If ChatGPT asks to approve the
+   answer tool, allow it always.
 6. Lead, in this order:
    - The bridge log shows `subscription … active until …`.
    - Set `HUB_FRANK_BRIDGE` in the hub's settings to the bridge's socket and restart the hub.
