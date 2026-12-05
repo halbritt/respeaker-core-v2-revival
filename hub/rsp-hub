@@ -24,7 +24,7 @@ and the tips that are spoken. Settings come from the environment (see rsp-hub.en
   rsp-hub                 # the service
   rsp-hub --show          # gather once and print what a session would be given
 """
-import argparse, asyncio, contextvars, datetime, hmac, json, math, os, re, socket, stat, struct, sys, time, urllib.error, urllib.request, uuid
+import argparse, asyncio, contextvars, datetime, fnmatch, hmac, http.client, json, math, os, re, socket, stat, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from pathlib import Path
 
 def env(name, default, cast=str):
@@ -61,58 +61,102 @@ def log(msg):
     print(msg, file=sys.stderr, flush=True)
 
 # ---- Home Assistant, through its MCP server (the URL file is the credential) -------------
+HA_MAX_BYTES = 4_000_000
+
 class HomeAssistant:
     def __init__(self, url_file, timeout=30):
         self.url = Path(url_file).read_text().strip()
-        if not self.url.startswith(("http://", "https://")):
+        parts = urllib.parse.urlsplit(self.url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError("bad Home Assistant MCP URL file")
+        self._scheme, self._host, self._port = parts.scheme, parts.hostname, parts.port
+        self._path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
         self.timeout, self.session, self.n = timeout, None, 0
+        self._conn, self._lock = None, threading.RLock()
+
+    def _connect(self):
+        if self._conn is None:
+            cls = http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
+            self._conn = cls(self._host, self._port, timeout=self.timeout)
+        return self._conn
+
+    def _drop_conn(self):
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self):
+        with self._lock:
+            self._drop_conn()
+            self.session = None
 
     def request(self, method, params=None, notification=False):
-        self.n += 1
-        payload = {"jsonrpc": "2.0", "method": method}
-        if not notification:
-            payload["id"] = self.n
-        if params is not None:
-            payload["params"] = params
-        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
-        if self.session:
-            headers["Mcp-Session-Id"] = self.session
-        req = urllib.request.Request(self.url, json.dumps(payload).encode(), headers)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                self.session = r.headers.get("Mcp-Session-Id", self.session)
-                raw = r.read(4_000_000).decode()
-        except urllib.error.HTTPError as e:
-            raise RuntimeError("Home Assistant MCP HTTP %d" % e.code) from None
-        if notification:
-            return None
-        msgs = [json.loads(l[5:].strip()) for l in raw.splitlines() if l.startswith("data:")] or [json.loads(raw)]
-        reply = [m for m in msgs if m.get("id") == self.n]
-        if len(reply) != 1 or "error" in reply[0]:
-            raise RuntimeError("Home Assistant MCP protocol error")
-        return reply[0]["result"]
+        with self._lock:
+            self.n += 1
+            req_id = self.n
+            payload = {"jsonrpc": "2.0", "method": method}
+            if not notification:
+                payload["id"] = req_id
+            if params is not None:
+                payload["params"] = params
+            headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+            if self.session:
+                headers["Mcp-Session-Id"] = self.session
+            conn = self._connect()
+            try:
+                conn.request("POST", self._path, body=json.dumps(payload).encode(), headers=headers)
+                resp = conn.getresponse()
+                raw_bytes = resp.read(HA_MAX_BYTES + 1)
+                if len(raw_bytes) > HA_MAX_BYTES:
+                    self._drop_conn()
+                    raise RuntimeError("Home Assistant MCP response too large")
+                status = resp.status
+                sess = resp.getheader("Mcp-Session-Id")
+                if sess:
+                    self.session = sess
+                if resp.getheader("Connection", "").lower() == "close":
+                    self._drop_conn()
+            except (OSError, http.client.HTTPException):
+                self._drop_conn()
+                raise
+            if status >= 400:
+                self._drop_conn()
+                raise RuntimeError("Home Assistant MCP HTTP %d" % status)
+            if notification:
+                return None
+            raw = raw_bytes.decode()
+            msgs = [json.loads(l[5:].strip()) for l in raw.splitlines() if l.startswith("data:")] or [json.loads(raw)]
+            reply = [m for m in msgs if m.get("id") == req_id]
+            if len(reply) != 1 or "error" in reply[0]:
+                raise RuntimeError("Home Assistant MCP protocol error")
+            return reply[0]["result"]
 
     def open(self):
-        self.session = None
-        self.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
-                                    "clientInfo": {"name": "rsp-hub", "version": "0"}})
-        self.request("notifications/initialized", notification=True)
+        with self._lock:
+            self.session = None
+            self.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                        "clientInfo": {"name": "rsp-hub", "version": "0"}})
+            self.request("notifications/initialized", notification=True)
 
     def call(self, name, arguments):
-        if self.session is None:
-            self.open()
-        try:
-            reply = self.request("tools/call", {"name": name, "arguments": arguments})
-        except (RuntimeError, urllib.error.URLError):
-            self.open()                         # the MCP session may have expired: once more
-            reply = self.request("tools/call", {"name": name, "arguments": arguments})
-        body = reply.get("structuredContent")
-        if body is None:
-            body = json.loads(next(p["text"] for p in reply["content"] if p["type"] == "text"))
-        if reply.get("isError") or body.get("success") is False:
-            raise RuntimeError("Home Assistant: %s failed" % name)
-        return body.get("data", body)
+        with self._lock:
+            if self.session is None:
+                self.open()
+            try:
+                reply = self.request("tools/call", {"name": name, "arguments": arguments})
+            except (OSError, http.client.HTTPException, ValueError, RuntimeError):
+                self.close()                    # the socket or MCP session may have expired: once more
+                self.open()
+                reply = self.request("tools/call", {"name": name, "arguments": arguments})
+            body = reply.get("structuredContent")
+            if body is None:
+                body = json.loads(next(p["text"] for p in reply["content"] if p["type"] == "text"))
+            if reply.get("isError") or body.get("success") is False:
+                raise RuntimeError("Home Assistant: %s failed" % name)
+            return body.get("data", body)
 
 # ---- the agents ---------------------------------------------------------------------------
 def spoken_time(dt):
@@ -1161,13 +1205,541 @@ class FrankStarts:
             return None
         return {"id": k.id, "text": k.text}
 
+# ---- Home Assistant control & queries (RESPEAKER-61) --------------------------------------
+HOME_ACT_DOMAINS = ("light", "climate", "fan", "humidifier", "media_player", "scene", "todo")
+HOME_READ_DOMAINS = ("lock", "binary_sensor", "sensor", "weather", "person")
+HOME_HARD_DENY_DOMAINS = frozenset({
+    "hassio", "homeassistant", "automation", "update",
+    "alarm_control_panel", "shell_command", "command_line", "python_script",
+})
+HOME_ROOM_DOMAINS = frozenset({"light", "climate", "fan", "humidifier", "media_player", "sensor", "binary_sensor"})
+HOME_DOMAIN_RE = re.compile(r"[a-z0-9_]+")
+HOME_ENTITY_RE = re.compile(r"(switch|script)\.([a-z0-9_]+)")
+HOME_OBJ_RE = re.compile(r"[a-z0-9_]+")
+HOME_DISABLED = "Home control is not enabled on the hub."
+HOME_DISALLOWED = "That Home Assistant control is not allowed by voice."
+HOME_LOCK_DENIED = "Lock actions are not allowed by voice; I can only check lock status."
+HOME_TIMEOUT = "Home Assistant took too long to answer."
+HOME_UNAVAILABLE = "Home Assistant could not be reached right now."
+HOME_BAD_REQUEST = "I didn't understand that home request."
+
+def norm_key(text):
+    return " ".join(str(text or "").lower().replace("_", " ").replace("-", " ").split())
+
+def clean_spoken(text, limit=400):
+    s = " ".join(str(text or "").split())
+    s = "".join(c for c in s if c.isprintable())
+    if len(s) > limit:
+        s = s[:limit - 3].rstrip() + "..."
+    return s
+
+class HomePolicy:
+    """Validated settings for Home Assistant control and queries (HUB_HOME_*)."""
+
+    def __init__(self, area="", act_domains=HOME_ACT_DOMAINS, read_domains=HOME_READ_DOMAINS,
+                 switches=(), scripts=(), exclude=(), timeout_s=10.0):
+        self.area = area
+        self.act_domains = frozenset(act_domains)
+        self.read_domains = frozenset(read_domains)
+        self.switches = frozenset(switches)
+        self.scripts = frozenset(scripts)
+        self.exclude = tuple(exclude)
+        self.timeout_s = timeout_s
+
+def _parse_domains(raw, allow_lock=False):
+    out = set()
+    for part in raw.split(","):
+        d = part.strip().lower()
+        if not d:
+            continue
+        if not HOME_DOMAIN_RE.fullmatch(d) or d in HOME_HARD_DENY_DOMAINS or (not allow_lock and d == "lock"):
+            raise ValueError
+        out.add(d)
+    return out
+
+def _parse_entities(raw, domain):
+    out = set()
+    for part in raw.split(","):
+        item = part.strip().lower()
+        if not item:
+            continue
+        if "." in item:
+            m = HOME_ENTITY_RE.fullmatch(item)
+            if not m or m.group(1) != domain:
+                raise ValueError
+            out.add(item)
+        elif domain == "script" and HOME_OBJ_RE.fullmatch(item):
+            out.add("script." + item)
+        else:
+            raise ValueError
+    return out
+
+def configured_home(environ=None):
+    """(HomePolicy, None) when HUB_HOME=1 and every setting is valid, (None, None) when off,
+    and (None, setting_name) on a malformed value: fail closed."""
+    environ = os.environ if environ is None else environ
+    switch = environ.get("HUB_HOME", "").strip()
+    if switch in ("", "0"):
+        return None, None
+    if switch != "1":
+        return None, "HUB_HOME"
+    name = None
+    try:
+        name = "HUB_HOME_AREA"
+        area = environ.get(name, "").strip()
+        if area and (not area.isprintable() or "\n" in area or "\r" in area):
+            raise ValueError
+        name = "HUB_HOME_ACT_DOMAINS"
+        act_raw = environ[name] if name in environ else ",".join(HOME_ACT_DOMAINS)
+        act_domains = _parse_domains(act_raw, allow_lock=False)
+        name = "HUB_HOME_READ_DOMAINS"
+        read_raw = environ[name] if name in environ else ",".join(HOME_READ_DOMAINS)
+        read_domains = _parse_domains(read_raw, allow_lock=True)
+        name = "HUB_HOME_SWITCHES"
+        switches = _parse_entities(environ.get(name, ""), "switch")
+        name = "HUB_HOME_SCRIPTS"
+        scripts = _parse_entities(environ.get(name, ""), "script")
+        name = "HUB_HOME_EXCLUDE"
+        exclude = []
+        for part in environ.get(name, "").split(","):
+            pat = part.strip().lower()
+            if not pat:
+                continue
+            if not pat.isprintable() or any(c.isspace() for c in pat):
+                raise ValueError
+            exclude.append(pat)
+        name = "HUB_HOME_TIMEOUT_S"
+        timeout_s = float(environ.get(name, "").strip() or "10")
+        if not (math.isfinite(timeout_s) and 0 < timeout_s <= 120):
+            raise ValueError
+    except ValueError:
+        return None, name
+    return HomePolicy(area, act_domains, read_domains, switches, scripts, exclude, timeout_s), None
+
+class HomeEntity:
+    def __init__(self, entity_id, domain, friendly_name, state, area_key, area_name, aliases, exposed, is_group=False):
+        self.entity_id = entity_id
+        self.domain = domain
+        self.friendly_name = friendly_name
+        self.state = state
+        self.area_key = area_key
+        self.area_name = area_name
+        self.aliases = aliases
+        self.exposed = exposed
+        self.is_group = is_group
+        obj = entity_id.split(".", 1)[1] if "." in entity_id else entity_id
+        self._exact = {entity_id.lower(), obj.lower(), norm_key(friendly_name)} | {norm_key(a) for a in aliases if a}
+
+    def match_score(self, target_norm):
+        if target_norm in self._exact:
+            return 2
+        twords = target_norm.split()
+        for candidate in self._exact:
+            cwords = candidate.split()
+            if twords and all(any(cw == tw or tw in cw for cw in cwords) for tw in twords):
+                return 1
+            if target_norm in candidate:
+                return 1
+        return 0
+
+class HomeCatalog:
+    def __init__(self, areas, area_labels, entities):
+        self.areas = areas              # normalized slug/name/alias -> canonical area key
+        self.area_labels = area_labels  # canonical area key -> display name
+        self.entities = entities        # tuple of HomeEntity
+
+class HomeControl:
+    """Allowlisted Home Assistant state queries and actions over ha-mcp."""
+
+    def __init__(self, policy):
+        self.policy = policy
+        self._lock = threading.Lock()
+        self.catalog = None
+
+    def refresh(self, ha):
+        areas_res = ha.call("ha_list_floors_areas", {"area_fields": ["area_id", "name", "aliases"]})
+        area_list = areas_res if isinstance(areas_res, list) else (areas_res or {}).get("areas", [])
+        areas, area_labels = {}, {}
+        for item in area_list:
+            if not isinstance(item, dict):
+                continue
+            aid = str(item.get("area_id") or "").strip()
+            aname = str(item.get("name") or aid).strip()
+            key = norm_key(aid or aname)
+            if not key:
+                continue
+            area_labels[key] = aname or aid
+            for raw_alias in [aid, aname] + list(item.get("aliases") or []):
+                nk = norm_key(raw_alias)
+                if nk:
+                    areas[nk] = key
+        ent_res = ha.call("ha_get_entity", {"exposed_to": "conversation"}) or {}
+        exposed_map = ent_res.get("exposed_entities") or {}
+        expose_new = bool(ent_res.get("expose_new_entities"))
+        domains = sorted(
+            (self.policy.act_domains | self.policy.read_domains
+             | ({"switch"} if self.policy.switches else set())
+             | ({"script"} if self.policy.scripts else set())) - HOME_HARD_DENY_DOMAINS
+        )
+        seen_ids, entities = set(), []
+        for dom in domains:
+            res = ha.call("ha_search", {
+                "domain_filter": dom, "include_hidden": False, "limit": 200,
+                "result_fields": ["entity_id", "friendly_name", "state", "area", "aliases"],
+            }) or {}
+            for row in res.get("entities", []):
+                eid = str(row.get("entity_id") or "").strip().lower()
+                if not eid or "." not in eid or eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
+                edom = eid.split(".", 1)[0]
+                if edom in HOME_HARD_DENY_DOMAINS:
+                    continue
+                area_raw = row.get("area")
+                akey = areas.get(norm_key(area_raw), norm_key(area_raw)) if area_raw else None
+                aname = area_labels.get(akey, str(area_raw)) if akey else ""
+                if edom == "switch":
+                    exposed = eid in self.policy.switches
+                elif edom == "script":
+                    exposed = eid in self.policy.scripts
+                elif edom in self.policy.act_domains:
+                    if exposed_map:
+                        entry = exposed_map.get(eid)
+                        exposed = bool(entry.get("conversation")) if isinstance(entry, dict) else bool(entry)
+                    else:
+                        exposed = expose_new
+                else:
+                    exposed = False
+                fname = str(row.get("friendly_name") or eid.split(".", 1)[1].replace("_", " ")).strip()
+                aliases = [str(a).strip() for a in (row.get("aliases") or []) if a]
+                entities.append(HomeEntity(eid, edom, fname, str(row.get("state") or ""), akey, aname,
+                                           aliases, exposed, bool(row.get("is_group"))))
+        with self._lock:
+            self.catalog = HomeCatalog(areas, area_labels, tuple(entities))
+
+    def _allowed_domains(self, mode):
+        extra = ({"switch"} if self.policy.switches else set()) | ({"script"} if self.policy.scripts else set())
+        base = self.policy.act_domains if mode == "act" else (self.policy.act_domains | self.policy.read_domains)
+        denied = HOME_HARD_DENY_DOMAINS | ({"lock"} if mode == "act" else set())
+        return (base - denied) | extra
+
+    def _safety_gate(self, mode, domain, action, target):
+        tdom = target.split(".", 1)[0].lower() if re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", target.lower()) else ""
+        if domain in HOME_HARD_DENY_DOMAINS or tdom in HOME_HARD_DENY_DOMAINS:
+            return "denied_domain", HOME_DISALLOWED
+        if mode == "act" and (domain == "lock" or tdom == "lock" or (not domain and action in ("unlock", "open", "lock"))):
+            return "denied_lock", HOME_LOCK_DENIED
+        allowed = self._allowed_domains(mode)
+        if (domain and domain not in allowed) or (tdom and tdom not in allowed):
+            return "disallowed", HOME_DISALLOWED
+        if mode == "act" and tdom == "switch" and target.lower() not in self.policy.switches:
+            return "disallowed", HOME_DISALLOWED
+        if mode == "act" and tdom == "script" and target.lower() not in self.policy.scripts:
+            return "disallowed", HOME_DISALLOWED
+        return None
+
+    def _is_sweep_excluded(self, entity):
+        eid = entity.entity_id.lower()
+        slug = norm_key(entity.friendly_name).replace(" ", "_")
+        if fnmatch.fnmatchcase(eid, "*grow_light*") or fnmatch.fnmatchcase(slug, "*grow_light*"):
+            return True
+        return any(fnmatch.fnmatchcase(eid, p) or fnmatch.fnmatchcase(slug, p) for p in self.policy.exclude)
+
+    @staticmethod
+    def _pick_matches(pool, target_norm):
+        scored = [(s, e) for e in pool if (s := e.match_score(target_norm)) > 0]
+        if not scored:
+            return []
+        best = max(s for s, _ in scored)
+        hits = [e for s, e in scored if s == best]
+        non_group = [e for e in hits if not e.is_group]
+        return non_group if non_group else hits
+
+    @staticmethod
+    def _clarify_target(hits):
+        names = [e.friendly_name for e in hits[:4]]
+        if len(names) == 2:
+            return clean_spoken("Which one: %s or %s?" % (names[0], names[1]))
+        return clean_spoken("Which one: %s, or %s?" % (", ".join(names[:-1]), names[-1]))
+
+    def _resolve(self, cat, mode, domain, target, area):
+        pool = [e for e in cat.entities if (not domain or e.domain == domain) and (
+            mode == "query" or e.exposed or e.entity_id in self.policy.switches or e.entity_id in self.policy.scripts)]
+        tnorm, anorm = norm_key(target), norm_key(area)
+        if domain in ("light", "fan") and tnorm in ("all", domain, domain + "s", "all " + domain + "s"):
+            if not any(e.match_score(tnorm) == 2 for e in pool):
+                tnorm = ""
+        whole = anorm in ("all", "everywhere", "whole home", "whole house", "all rooms")
+        if anorm and not whole:
+            akey = cat.areas.get(anorm)
+            if akey is None:
+                return None, ("not_found", "I couldn't find that room in Home Assistant.")
+            pool = [e for e in pool if e.area_key == akey]
+        elif not anorm and not whole and not tnorm:
+            if domain == "todo" and len(pool) == 1:
+                return pool, None
+            if domain in HOME_ROOM_DOMAINS or (not domain and any(e.domain in HOME_ROOM_DOMAINS for e in pool)):
+                if self.policy.area:
+                    dkey = cat.areas.get(norm_key(self.policy.area))
+                    if dkey is None:
+                        return None, ("not_found", "Default home room was not found.")
+                    pool = [e for e in pool if e.area_key == dkey]
+                elif len({e.area_key for e in pool if e.area_key is not None}) > 1:
+                    return None, ("clarify_area", "Which room?")
+        if tnorm:
+            hits = self._pick_matches(pool, tnorm)
+            if not hits:
+                return None, ("not_found", "I couldn't find a matching device.")
+            if len(hits) > 1 and not anorm and not whole and self.policy.area:
+                dkey = cat.areas.get(norm_key(self.policy.area))
+                narrowed = [e for e in hits if dkey is not None and e.area_key == dkey]
+                if narrowed:
+                    hits = narrowed
+            if len(hits) > 1:
+                return None, ("clarify_target", self._clarify_target(hits))
+            return hits, None
+        swept = [e for e in pool if not self._is_sweep_excluded(e)]
+        non_group = [e for e in swept if not e.is_group]
+        swept = non_group if non_group else swept
+        return (swept, None) if swept else (None, ("not_found", "I couldn't find any matching devices."))
+
+    @staticmethod
+    def _light_data(value):
+        if value is None or value == "":
+            return {}
+        if isinstance(value, dict):
+            data = {}
+            if "brightness_pct" in value and value["brightness_pct"] is not None:
+                data["brightness_pct"] = max(0, min(100, int(round(float(value["brightness_pct"])))))
+            kt = value.get("color_temp_kelvin", value.get("kelvin"))
+            if kt is not None:
+                data["color_temp_kelvin"] = max(1500, min(9000, int(round(float(kt)))))
+            if isinstance(value.get("color_name"), str) and value["color_name"].strip():
+                data["color_name"] = value["color_name"].strip().lower()
+            rgb = value.get("rgb_color")
+            if isinstance(rgb, (list, tuple)) and len(rgb) == 3:
+                data["rgb_color"] = [max(0, min(255, int(c))) for c in rgb]
+            return data
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            n = float(value)
+            if 0 <= n <= 100:
+                return {"brightness_pct": int(round(n))}
+            if 1500 <= n <= 9000:
+                return {"color_temp_kelvin": int(round(n))}
+            raise ValueError("light value out of range")
+        s = str(value).strip().lower()
+        if not s:
+            return {}
+        if m := re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:%|percent)", s):
+            return {"brightness_pct": max(0, min(100, int(round(float(m.group(1))))))}
+        if m := re.fullmatch(r"(\d+)\s*(?:k|kelvin)", s):
+            return {"color_temp_kelvin": max(1500, min(9000, int(m.group(1))))}
+        if s.isdigit():
+            n = int(s)
+            if 0 <= n <= 100:
+                return {"brightness_pct": n}
+            if 1500 <= n <= 9000:
+                return {"color_temp_kelvin": n}
+            raise ValueError("light value out of range")
+        temps = {"warm": 2700, "warm white": 2700, "soft white": 3000,
+                 "neutral": 4000, "neutral white": 4000, "cool white": 5000, "daylight": 5000}
+        if s in temps:
+            return {"color_temp_kelvin": temps[s]}
+        if re.fullmatch(r"[a-z ]+", s):
+            return {"color_name": s}
+        raise ValueError("unsupported light value")
+
+    @classmethod
+    def _service_call(cls, domain, action, value):
+        act = (action or "").strip().lower()
+        if domain == "light":
+            if act in ("turn_off", "off"):
+                return "turn_off", {}
+            if act == "toggle":
+                return "toggle", {}
+            if act in ("", "turn_on", "on", "set", "dim", "brighten"):
+                return "turn_on", cls._light_data(value)
+            raise ValueError("unsupported light action")
+        if domain == "climate":
+            if act in ("turn_off", "off", "turn_on", "on"):
+                return ("turn_off" if act in ("turn_off", "off") else "turn_on"), {}
+            if act in ("set_temperature", "set_temp") or (act == "set" and not isinstance(value, str)):
+                raw = value.get("temperature") if isinstance(value, dict) else value
+                temp = float(raw)
+                if not (math.isfinite(temp) and 0 <= temp <= 120):
+                    raise ValueError("bad temperature")
+                data = {"temperature": temp}
+                if isinstance(value, dict) and isinstance(value.get("hvac_mode"), str):
+                    data["hvac_mode"] = value["hvac_mode"].strip().lower()
+                return "set_temperature", data
+            if act in ("set_hvac_mode", "set_mode", "mode") or (act == "set" and isinstance(value, str)):
+                mode = (value.get("hvac_mode") if isinstance(value, dict) else value) or ""
+                mode = str(mode).strip().lower()
+                if mode not in ("heat", "cool", "heat_cool", "auto", "dry", "fan_only", "off"):
+                    raise ValueError("bad hvac_mode")
+                return "set_hvac_mode", {"hvac_mode": mode}
+            raise ValueError("unsupported climate action")
+        if domain == "fan":
+            if act in ("", "turn_on", "on", "turn_off", "off", "toggle"):
+                svc = {"on": "turn_on", "off": "turn_off", "": "turn_on"}.get(act, act)
+                return svc, {}
+            if act in ("set_percentage", "set"):
+                pct = int(round(float(value.get("percentage") if isinstance(value, dict) else value)))
+                return "set_percentage", {"percentage": max(0, min(100, pct))}
+            raise ValueError("unsupported fan action")
+        if domain == "humidifier":
+            if act in ("", "turn_on", "on", "turn_off", "off"):
+                return ("turn_off" if act in ("turn_off", "off") else "turn_on"), {}
+            if act in ("set_humidity", "set"):
+                hum = int(round(float(value.get("humidity") if isinstance(value, dict) else value)))
+                return "set_humidity", {"humidity": max(0, min(100, hum))}
+            if act in ("set_mode", "mode"):
+                return "set_mode", {"mode": str(value).strip()}
+            raise ValueError("unsupported humidifier action")
+        if domain == "media_player":
+            alias = {"on": "turn_on", "off": "turn_off", "play": "media_play", "pause": "media_pause",
+                     "stop": "media_stop", "next": "media_next_track", "previous": "media_previous_track"}
+            svc = alias.get(act or "turn_on", act or "turn_on")
+            if svc in ("turn_on", "turn_off", "media_play", "media_pause", "media_stop",
+                       "media_next_track", "media_previous_track"):
+                return svc, {}
+            if svc in ("volume_set", "set_volume"):
+                lvl = float(value.get("volume_level") if isinstance(value, dict) else value)
+                if lvl > 1.0:
+                    lvl /= 100.0
+                return "volume_set", {"volume_level": max(0.0, min(1.0, lvl))}
+            if svc == "volume_mute":
+                return "volume_mute", {"is_volume_muted": bool(value)}
+            raise ValueError("unsupported media_player action")
+        if domain == "switch":
+            if act in ("", "turn_on", "on", "turn_off", "off", "toggle"):
+                return {"on": "turn_on", "off": "turn_off", "": "turn_on"}.get(act, act), {}
+            raise ValueError("unsupported switch action")
+        if domain in ("scene", "script"):
+            if act in ("", "turn_on", "on", "activate", "run", "set"):
+                return "turn_on", {}
+            raise ValueError("unsupported %s action" % domain)
+        raise ValueError("unsupported domain")
+
+    @staticmethod
+    def _state_of(st, eid):
+        if isinstance(st.get("states"), dict) and eid in st["states"]:
+            st = st["states"][eid]
+        return str(st.get("state") or "unknown"), (st.get("attributes") or {})
+
+    @classmethod
+    def _format_one(cls, e, state, attrs):
+        if e.domain == "climate":
+            cur, tgt = attrs.get("current_temperature"), attrs.get("temperature")
+            parts = ["%s is %s" % (e.friendly_name, state.replace("_", " "))]
+            if cur is not None:
+                parts.append("currently %s" % cur)
+            if tgt is not None:
+                parts.append("set to %s" % tgt)
+            return ", ".join(parts) + "."
+        if e.domain == "light" and state == "on" and isinstance(attrs.get("brightness"), (int, float)):
+            pct = round(attrs["brightness"] * 100 / 255)
+            return "%s is on at %d percent." % (e.friendly_name, pct)
+        return "%s is %s." % (e.friendly_name, state.replace("_", " "))
+
+    def _query(self, ha, entities):
+        if len(entities) == 1 and entities[0].domain == "todo":
+            e = entities[0]
+            res = ha.call("ha_get_todo", {"entity_id": e.entity_id}) or {}
+            items = [str(it.get("summary") or "").strip() for it in res.get("items", [])
+                     if isinstance(it, dict) and it.get("status") != "completed" and it.get("summary")]
+            if not items:
+                return clean_spoken("%s is empty." % e.friendly_name)
+            return clean_spoken("On %s: %s." % (e.friendly_name, ", ".join(items[:10])))
+        states = []
+        for e in entities[:10]:
+            raw = ha.call("ha_get_state", {"entity_id": e.entity_id}) or {}
+            states.append((e, *self._state_of(raw, e.entity_id)))
+        if len(states) == 1:
+            return clean_spoken(self._format_one(*states[0]))
+        vals = {s for _, s, _ in states}
+        if len(vals) == 1:
+            only = next(iter(vals)).replace("_", " ")
+            return clean_spoken("All %d are %s." % (len(states), only))
+        return clean_spoken("; ".join("%s is %s" % (e.friendly_name, s.replace("_", " ")) for e, s, _ in states))
+
+    def _act(self, ha, domain, action, entities, value):
+        if len({e.domain for e in entities}) > 1:
+            return None, ("clarify_target", self._clarify_target(entities))
+        dom = domain or entities[0].domain
+        if dom in HOME_HARD_DENY_DOMAINS or dom == "lock":
+            return None, ("denied_domain", HOME_DISALLOWED)
+        if dom == "todo":
+            if len(entities) > 1:
+                return None, ("clarify_target", self._clarify_target(entities))
+            e = entities[0]
+            item = str(value.get("summary", value.get("item", "")) if isinstance(value, dict) else (value or "")).strip()
+            if not item:
+                return None, ("bad_request", "What item should I update on the list?")
+            act = (action or "add_item").strip().lower()
+            if act in ("add_item", "add", "create"):
+                ha.call("ha_set_todo_item", {"entity_id": e.entity_id, "summary": item})
+                return clean_spoken("Added %s to %s." % (item, e.friendly_name)), None
+            if act in ("complete_item", "complete", "done", "check_off"):
+                ha.call("ha_set_todo_item", {"entity_id": e.entity_id, "item": item, "status": "completed"})
+                return clean_spoken("Completed %s on %s." % (item, e.friendly_name)), None
+            return None, ("bad_request", HOME_BAD_REQUEST)
+        svc, data = self._service_call(dom, action, value)
+        eids = [e.entity_id for e in entities]
+        ha.call("ha_call_service", {
+            "domain": dom, "service": svc, "entity_id": ",".join(eids), "data": data, "wait": len(eids) == 1,
+        })
+        noun = entities[0].friendly_name if len(entities) == 1 else "%d %ss" % (len(entities), dom.replace("_", " "))
+        verb = {"turn_on": "Turned on", "turn_off": "Turned off", "toggle": "Toggled",
+                "set_temperature": "Set", "set_hvac_mode": "Set", "set_percentage": "Set",
+                "set_humidity": "Set", "volume_set": "Set volume on"}.get(svc, "Updated")
+        return clean_spoken("%s %s." % (verb, noun)), None
+
+    def execute(self, ha, msg):
+        """Validate, resolve, and execute one home request. Returns (reply_fields, verdict, count)."""
+        mode = str(msg.get("mode") or "").strip().lower()
+        domain = str(msg.get("domain") or "").strip().lower()
+        action = str(msg.get("action") or "").strip().lower()
+        target = str(msg.get("target") or "").strip()
+        area = str(msg.get("area") or "").strip()
+        value = msg.get("value")
+        if mode not in ("query", "act"):
+            return {"error": HOME_BAD_REQUEST}, "bad_request", 0
+        blocked = self._safety_gate(mode, domain, action, target)
+        if blocked is not None:
+            return {"error": blocked[1]}, blocked[0], 0
+        with self._lock:
+            cat = self.catalog
+        if cat is None:
+            self.refresh(ha)
+            with self._lock:
+                cat = self.catalog
+        entities, issue = self._resolve(cat, mode, domain, target, area)
+        if issue is not None:
+            verdict, sentence = issue
+            key = "text" if verdict.startswith("clarify_") else "error"
+            return {key: sentence}, verdict, 0
+        if mode == "query":
+            return {"text": self._query(ha, entities)}, "ok", len(entities)
+        try:
+            spoken, err = self._act(ha, domain, action, entities, value)
+        except ValueError:
+            return {"error": HOME_BAD_REQUEST}, "bad_request", len(entities)
+        if err is not None:
+            verdict, sentence = err
+            key = "text" if verdict.startswith("clarify_") else "error"
+            return {key: sentence}, verdict, len(entities)
+        return {"text": spoken}, "ok", len(entities)
+
 # ---- the hub ------------------------------------------------------------------------------
 class Hub:
-    def __init__(self, ha=None, agents=None, tips=ask_tips, dot=None, wake=None, bridge=None, starts=None):
+    def __init__(self, ha=None, agents=None, tips=ask_tips, dot=None, wake=None, bridge=None, starts=None, home=None):
         self.dot = dot
         self.bridge = bridge          # the Frank bridge (FrankBridge), or None
         # Conversations that Frank starts: only with the limits (StartLimits) and a bridge.
         self.starts = FrankStarts(self, starts, bridge) if starts is not None and bridge is not None else None
+        self.home_ctrl = home if isinstance(home, HomeControl) else (HomeControl(home) if home is not None else None)
+        self._home_tasks = set()
         self.wake, self.wake_task = wake, None
         self.ha = ha
         self.agents = agents if agents is not None else [Personal(), Weather()] + ([Agenda()] if CALENDARS else [])
@@ -1196,6 +1768,11 @@ class Hub:
                 continue
             if facts != self.facts.get(a.name):
                 self.facts[a.name], changed = facts, True
+        if self.home_on():
+            try:
+                await asyncio.to_thread(self.home_ctrl.refresh, self.ha)
+            except Exception as e:
+                log("home catalog: %s" % type(e).__name__)
         if changed:
             self.version += 1
             try:
@@ -1205,8 +1782,12 @@ class Hub:
                 log("tips: %r" % e)
             log("facts v%d: %d lines, %d tips: %s" % (self.version, sum(map(len, self.facts.values())),
                 len(self.tips), " | ".join("%s %s" % (t["tip"], t["topics"]) for t in self.tips)))
-            await self.broadcast({"type": "prefetch", "text": self.prefetch_text(), "version": self.version, "frank": self.frank_on()})
+            await self.broadcast({"type": "prefetch", "text": self.prefetch_text(), "version": self.version,
+                                  "frank": self.frank_on(), "home": self.home_on()})
         return changed
+
+    def home_on(self):
+        return self.home_ctrl is not None and self.ha is not None
 
     def wake_status(self):
         return "unwatched" if self.wake is None else self.wake.state or "unknown"
@@ -1356,6 +1937,42 @@ class Hub:
         elif kind == "start_result":
             if self.starts is not None:
                 self.starts.on_result(ws, m)
+        elif kind == "home":
+            task = asyncio.create_task(self.handle_home(ws, m))
+            self._home_tasks.add(task)
+            task.add_done_callback(self._home_tasks.discard)
+
+    async def handle_home(self, ws, m):
+        t0 = time.monotonic()
+        rid = m.get("id")
+        rid8 = re.sub("[^0-9A-Za-z]", "", str(rid or ""))[:8] or "-"
+        mode = str(m.get("mode") or "-").strip().lower() or "-"
+        domain = str(m.get("domain") or "-").strip().lower() or "-"
+        action = str(m.get("action") or "-").strip().lower() or "-"
+        reply = {"type": "home_reply", "id": rid}
+        verdict, count = "error", 0
+        try:
+            if not self.home_on():
+                verdict = "disabled"
+                reply["error"] = HOME_DISABLED
+            else:
+                res, verdict, count = await asyncio.wait_for(
+                    asyncio.to_thread(self.home_ctrl.execute, self.ha, m),
+                    self.home_ctrl.policy.timeout_s,
+                )
+                reply.update(res)
+        except asyncio.TimeoutError:
+            verdict = "timeout"
+            reply["error"] = HOME_TIMEOUT
+        except Exception as e:
+            verdict = "error (%s)" % type(e).__name__
+            reply["error"] = HOME_UNAVAILABLE
+        log("Home %s %s %s/%s (%d): %s (+%.2fs)" % (
+            rid8, mode[:12], domain[:24], action[:24], count, verdict, time.monotonic() - t0))
+        try:
+            await ws.send(json.dumps(reply))
+        except Exception:
+            log("Home %s: board disconnected; reply not delivered" % rid8)
 
     def frank_turn(self, ws):
         """A new conversation or Frank request on this board connection. An earlier reply's speech
@@ -1547,7 +2164,8 @@ class Hub:
             return
         self.connected(ws, hello)
         try:
-            await ws.send(json.dumps({"type": "prefetch", "text": self.prefetch_text(), "version": self.version, "frank": self.frank_on()}))
+            await ws.send(json.dumps({"type": "prefetch", "text": self.prefetch_text(), "version": self.version,
+                                  "frank": self.frank_on(), "home": self.home_on()}))
             async for raw in ws:
                 await self.on_message(ws, json.loads(raw))
         except Exception as e:
@@ -1579,7 +2197,8 @@ async def serve():
         limits, unread = None, "HUB_FRANK_START=1 without HUB_FRANK_BRIDGE"
     elif unread:
         unread += " cannot be read"
-    hub = Hub(HomeAssistant(HA_URL_FILE), dot=dot, wake=configured_wake(dot), bridge=bridge, starts=limits)
+    home_cfg, home_unread = configured_home()
+    hub = Hub(HomeAssistant(HA_URL_FILE), dot=dot, wake=configured_wake(dot), bridge=bridge, starts=limits, home=home_cfg)
     host, port = LISTEN.rsplit(":", 1)
     async with websockets.serve(hub.serve_client, host, int(port), max_size=2**20):
         watch = attend = None
@@ -1588,18 +2207,23 @@ async def serve():
             watch = asyncio.create_task(BridgeWatch(bridge).run()) if bridge else None
             if unread:
                 log("Frank starts: %s; starts off" % unread)
-            log("rsp-hub: listening on %s; agents %s; calendars %d; Dot %s; wake %s; Frank bridge %s; Frank starts %s" % (
-                LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS), "on" if hub.dot else "off", wake,
+            if home_unread:
+                log("Home: %s cannot be read; home off" % home_unread)
+            log("rsp-hub: listening on %s; agents %s; calendars %d; home %s; Dot %s; wake %s; Frank bridge %s; Frank starts %s" % (
+                LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS), "on" if hub.home_on() else "off",
+                "on" if hub.dot else "off", wake,
                 ("on, Cairn fallback %s" % ("on" if FRANK_FALLBACK and dot else "off")) if bridge else "off",
                 "on" if hub.starts else "off"))
             attend = asyncio.create_task(hub.starts.attend()) if hub.starts else None
             await hub.keep_gathering()
         finally:
             await hub.stop_wake()
-            for task in (watch, attend):
+            for task in [watch, attend, *hub._home_tasks]:
                 if task is not None:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
+            if hub.ha is not None and hasattr(hub.ha, "close"):
+                hub.ha.close()
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

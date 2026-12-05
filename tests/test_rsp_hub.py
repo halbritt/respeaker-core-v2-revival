@@ -2730,3 +2730,454 @@ def test_a_start_with_no_time_left_for_the_board_is_failed_without_asking(monkey
     err = capsys.readouterr().err
     assert start_lines(err) == ["Frank start 01010101: 9 words; the board did not say it (no time left to ask it)"]
     assert_start_private(err)
+
+
+# ---- Home Assistant keep-alive MCP & voice control (RESPEAKER-61) -------------------------
+def mcp_standin_server(handler_fn):
+    import http.server
+    import socketserver
+
+    state = {"conns": 0, "requests": []}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def setup(self):
+            state["conns"] += 1
+            super().setup()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            msg = json.loads(self.rfile.read(length))
+            state["requests"].append((msg.get("method"), self.headers.get("Mcp-Session-Id"), msg.get("params")))
+            status, headers, body, drop = handler_fn(msg, self.headers, len(state["requests"]))
+            if drop:
+                self.close_connection = True
+                return
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    srv = Server(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, state
+
+
+def test_home_assistant_keepalive_reuses_socket_and_session(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    seen = []
+
+    def handle(msg, headers, seq):
+        m = msg.get("method")
+        if m == "initialize":
+            out = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": "2025-03-26"}}).encode()
+            return 200, {"Content-Type": "application/json", "Mcp-Session-Id": "sess-1"}, out, False
+        if m == "notifications/initialized":
+            return 202, {"Content-Type": "application/json"}, b"", False
+        seen.append(headers.get("Mcp-Session-Id"))
+        res = {"structuredContent": {"success": True, "data": {"state": "on", "seq": seq}}}
+        if len(seen) == 2:
+            raw = ("data: " + json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n\n").encode()
+            return 200, {"Content-Type": "text/event-stream"}, raw, False
+        return 200, {"Content-Type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}).encode(), False
+
+    srv, state = mcp_standin_server(handle)
+    try:
+        url_file = tmp_path / "ha-url"
+        url_file.write_text(f"http://127.0.0.1:{srv.server_port}/private_test\n")
+        ha = H.HomeAssistant(url_file)
+        try:
+            assert ha.call("ha_get_state", {"entity_id": "light.study"})["state"] == "on"
+            assert ha.call("ha_get_state", {"entity_id": "light.study"})["seq"] == 4
+            assert ha.call("ha_get_state", {"entity_id": "light.study"})["seq"] == 5
+        finally:
+            ha.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert state["conns"] == 1
+    assert seen == ["sess-1", "sess-1", "sess-1"]
+    assert [m for m, _, _ in state["requests"]] == ["initialize", "notifications/initialized", "tools/call", "tools/call", "tools/call"]
+
+
+@pytest.mark.parametrize("failure", ["eof", "http404"])
+def test_home_assistant_reconnects_on_drop_or_expired_session(monkeypatch, tmp_path, failure):
+    H = load_hub(monkeypatch, tmp_path)
+    sessions = []
+    failed_once = [False]
+
+    def handle(msg, headers, seq):
+        m = msg.get("method")
+        if m == "initialize":
+            sid_val = "sess-%d" % (len(sessions) + 1)
+            sessions.append(sid_val)
+            out = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}).encode()
+            return 200, {"Content-Type": "application/json", "Mcp-Session-Id": sid_val}, out, False
+        if m == "notifications/initialized":
+            return 202, {"Content-Type": "application/json"}, b"", False
+        if not failed_once[0]:
+            failed_once[0] = True
+            if failure == "eof":
+                return 200, {}, b"", True
+            return 404, {"Content-Type": "application/json"}, b"expired", False
+        out = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"structuredContent": {"data": {"ok": True}}}}).encode()
+        return 200, {"Content-Type": "application/json"}, out, False
+
+    srv, state = mcp_standin_server(handle)
+    try:
+        url_file = tmp_path / "ha-url"
+        url_file.write_text(f"http://127.0.0.1:{srv.server_port}/private_test\n")
+        ha = H.HomeAssistant(url_file)
+        try:
+            assert ha.call("ha_get_state", {"entity_id": "light.study"}) == {"ok": True}
+        finally:
+            ha.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert sessions == ["sess-1", "sess-2"]
+    assert state["conns"] == 2
+
+
+def test_home_assistant_caps_oversized_body_and_serializes_threads(monkeypatch, tmp_path):
+    import concurrent.futures
+    H = load_hub(monkeypatch, tmp_path)
+    monkeypatch.setattr(H, "HA_MAX_BYTES", 256)
+
+    def handle(msg, headers, seq):
+        m = msg.get("method")
+        if m == "initialize":
+            out = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}).encode()
+            return 200, {"Content-Type": "application/json", "Mcp-Session-Id": "s1"}, out, False
+        if m == "notifications/initialized":
+            return 202, {"Content-Type": "application/json"}, b"", False
+        name = msg["params"]["name"]
+        if name == "huge":
+            out = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"structuredContent": {"data": {"x": "a" * 300}}}}).encode()
+            return 200, {"Content-Type": "application/json"}, out, False
+        time.sleep(0.02)
+        out = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"structuredContent": {"data": {"ok": name}}}}).encode()
+        return 200, {"Content-Type": "application/json"}, out, False
+
+    srv, state = mcp_standin_server(handle)
+    try:
+        url_file = tmp_path / "ha-url"
+        url_file.write_text(f"http://127.0.0.1:{srv.server_port}/private_test\n")
+        ha = H.HomeAssistant(url_file)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [pool.submit(ha.call, "item-%d" % i, {}) for i in range(4)]
+                assert sorted(f.result()["ok"] for f in futs) == ["item-0", "item-1", "item-2", "item-3"]
+            with pytest.raises(RuntimeError, match="too large"):
+                ha.call("huge", {})
+        finally:
+            ha.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+BAD_HOME = [
+    ("HUB_HOME", "yes"), ("HUB_HOME_AREA", "a\nb"), ("HUB_HOME_ACT_DOMAINS", "lock"),
+    ("HUB_HOME_ACT_DOMAINS", "hassio"), ("HUB_HOME_ACT_DOMAINS", "bad.domain"),
+    ("HUB_HOME_READ_DOMAINS", "automation"), ("HUB_HOME_SWITCHES", "light.foo"),
+    ("HUB_HOME_SCRIPTS", "light.bar"), ("HUB_HOME_EXCLUDE", "bad glob"),
+    ("HUB_HOME_TIMEOUT_S", "0"), ("HUB_HOME_TIMEOUT_S", "nan"), ("HUB_HOME_TIMEOUT_S", "soon"),
+]
+
+
+def test_home_settings_fail_closed_and_are_documented(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    assert H.configured_home() == (None, None)
+    assert H.Hub(ha=None, agents=[], tips=lambda f: []).home_on() is False
+    assert H.configured_home({"HUB_HOME": "0", "HUB_HOME_TIMEOUT_S": "soon"}) == (None, None)
+    settings = (HUB.parent / "rsp-hub.env").read_text().splitlines()
+    decided = {
+        "HUB_HOME": "0", "HUB_HOME_AREA": "", "HUB_HOME_ACT_DOMAINS": ",".join(H.HOME_ACT_DOMAINS),
+        "HUB_HOME_READ_DOMAINS": ",".join(H.HOME_READ_DOMAINS), "HUB_HOME_SWITCHES": "",
+        "HUB_HOME_SCRIPTS": "", "HUB_HOME_EXCLUDE": "", "HUB_HOME_TIMEOUT_S": "10",
+    }
+    for name, value in decided.items():
+        i = settings.index("%s=%s" % (name, value))
+        assert settings[i - 1].startswith("# "), name
+    assert {l.split("=")[0] for l in settings if l.startswith("HUB_HOME")} == set(decided)
+    policy, unread = H.configured_home({**decided, "HUB_HOME": "1", "HUB_HOME_SCRIPTS": "goodnight"})
+    assert unread is None and policy.scripts == frozenset({"script.goodnight"}) and policy.timeout_s == 10.0
+
+
+@pytest.mark.parametrize("name,value", BAD_HOME)
+def test_bad_home_setting_fails_closed(monkeypatch, tmp_path, name, value):
+    H = load_hub(monkeypatch, tmp_path)
+    assert H.configured_home({"HUB_HOME": "1", name: value}) == (None, name)
+
+
+@pytest.mark.parametrize("env,expect,warn", [
+    ({}, "off", []),
+    ({"HUB_HOME": "1"}, "on", []),
+    ({"HUB_HOME": "1", "HUB_HOME_TIMEOUT_S": "soon"}, "off", ["Home: HUB_HOME_TIMEOUT_S cannot be read; home off"]),
+])
+def test_serve_logs_home_state_and_rejects_malformed_setting(monkeypatch, tmp_path, capsys, env, expect, warn):
+    pytest.importorskip("websockets")
+    H = load_hub(monkeypatch, tmp_path, HUB_LISTEN="127.0.0.1:0", **env)
+    monkeypatch.setattr(H, "HomeAssistant", lambda url_file: object())
+
+    async def gather_once(hub):
+        return False
+
+    monkeypatch.setattr(H.Hub, "keep_gathering", gather_once)
+    asyncio.run(asyncio.wait_for(H.serve(), 10))
+    err = capsys.readouterr().err.splitlines()
+    start, = [l for l in err if l.startswith("rsp-hub: listening on")]
+    assert ("; home %s;" % expect) in start
+    assert [l for l in err if l.startswith("Home:")] == warn
+
+
+class HomeFakeHA:
+    """Stand-in ha-mcp answering floor/area, exposure, search, state, service, and todo calls."""
+
+    def __init__(self, delay=0.0):
+        self.delay = delay
+        self.calls = []
+        self.areas = [
+            {"area_id": "suite_2", "name": "Guest Suite", "aliases": ["guest room"]},
+            {"area_id": "sunroom", "name": "Sunroom", "aliases": []},
+        ]
+        self.exposed = {
+            "light.ceiling_a": {"conversation": True},
+            "light.ceiling_b": {"conversation": True},
+            "light.plant_grow_light": {"conversation": True},
+            "light.night_accent": {"conversation": True},
+            "light.desk_lamp": {"conversation": True},
+            "light.floor_lamp": {"conversation": True},
+            "light.suite_group": {"conversation": True},
+            "light.sunroom_spot": {"conversation": True},
+            "light.unexposed_closet": {"conversation": False},
+            "climate.window_ac": {"conversation": True},
+            "todo.shopping_list": {"conversation": True},
+        }
+        self.expose_new = False
+        self.entities = [
+            {"entity_id": "light.ceiling_a", "friendly_name": "Ceiling A", "state": "on", "area": "Guest Suite", "aliases": []},
+            {"entity_id": "light.ceiling_b", "friendly_name": "Ceiling B", "state": "on", "area": "Guest Suite", "aliases": []},
+            {"entity_id": "light.plant_grow_light", "friendly_name": "Plant Grow Light", "state": "on", "area": "Guest Suite", "aliases": ["grow light"]},
+            {"entity_id": "light.night_accent", "friendly_name": "Night Accent", "state": "on", "area": "Guest Suite", "aliases": []},
+            {"entity_id": "light.desk_lamp", "friendly_name": "Desk Lamp", "state": "off", "area": "Guest Suite", "aliases": []},
+            {"entity_id": "light.floor_lamp", "friendly_name": "Floor Lamp", "state": "off", "area": "Guest Suite", "aliases": []},
+            {"entity_id": "light.suite_group", "friendly_name": "Suite Lamps", "state": "off", "area": "Guest Suite", "aliases": [], "is_group": True},
+            {"entity_id": "light.sunroom_spot", "friendly_name": "Sunroom Spot", "state": "on", "area": "Sunroom", "aliases": []},
+            {"entity_id": "light.unexposed_closet", "friendly_name": "Closet Light", "state": "off", "area": "Guest Suite", "aliases": []},
+            {"entity_id": "climate.window_ac", "friendly_name": "Window AC", "state": "cool", "area": None, "aliases": ["thermostat"]},
+            {"entity_id": "lock.patio_bolt", "friendly_name": "Patio Bolt", "state": "locked", "area": None, "aliases": ["patio lock"]},
+            {"entity_id": "switch.coffee_pot", "friendly_name": "Coffee Pot", "state": "off", "area": "Sunroom", "aliases": []},
+            {"entity_id": "switch.router", "friendly_name": "Core Router", "state": "on", "area": "Sunroom", "aliases": []},
+            {"entity_id": "script.bedtime_scene", "friendly_name": "Bedtime Scene", "state": "off", "area": None, "aliases": []},
+            {"entity_id": "script.dangerous_reset", "friendly_name": "Dangerous Reset", "state": "off", "area": None, "aliases": []},
+            {"entity_id": "todo.shopping_list", "friendly_name": "Shopping List", "state": "1", "area": None, "aliases": ["groceries"]},
+        ]
+        self.states = {
+            "lock.patio_bolt": {"state": "locked", "attributes": {}},
+            "climate.window_ac": {"state": "cool", "attributes": {"current_temperature": 73, "temperature": 68}},
+            "light.ceiling_a": {"state": "on", "attributes": {"brightness": 128}},
+        }
+        self.todo_items = [{"summary": "milk", "status": "needs_action"}, {"summary": "bread", "status": "completed"}]
+
+    def call(self, name, args):
+        if self.delay:
+            time.sleep(self.delay)
+        self.calls.append((name, args))
+        if name == "ha_list_floors_areas":
+            return {"areas": self.areas}
+        if name == "ha_get_entity":
+            return {"exposed_entities": self.exposed, "expose_new_entities": self.expose_new}
+        if name == "ha_search":
+            dom = args.get("domain_filter")
+            return {"entities": [e for e in self.entities if e["entity_id"].startswith(dom + ".")]}
+        if name == "ha_get_state":
+            return self.states.get(args["entity_id"], {"state": "unknown", "attributes": {}})
+        if name == "ha_call_service":
+            return {"success": True}
+        if name == "ha_get_todo":
+            return {"items": list(self.todo_items)}
+        if name == "ha_set_todo_item":
+            return {"success": True}
+        raise AssertionError(name)
+
+
+def test_home_area_slug_sweep_excludes_grow_light_and_exclude_glob(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    policy, unread = H.configured_home({
+        "HUB_HOME": "1", "HUB_HOME_AREA": "suite_2", "HUB_HOME_EXCLUDE": "*night_accent*",
+    })
+    assert unread is None
+    ha = HomeFakeHA()
+    ctrl = H.HomeControl(policy)
+    ctrl.refresh(ha)
+    ha.calls.clear()
+
+    res, verdict, count = ctrl.execute(ha, {"mode": "act", "domain": "light", "action": "turn_off"})
+    assert verdict == "ok" and count == 4 and "Turned off 4 lights" in res["text"]
+    _, svc_args = ha.calls[-1]
+    eids = svc_args["entity_id"].split(",")
+    assert set(eids) == {"light.ceiling_a", "light.ceiling_b", "light.desk_lamp", "light.floor_lamp"}
+    assert "light.plant_grow_light" not in eids
+    assert "light.night_accent" not in eids
+    assert "light.unexposed_closet" not in eids
+    assert svc_args["wait"] is False
+
+    ha.calls.clear()
+    res, verdict, count = ctrl.execute(ha, {
+        "mode": "act", "domain": "light", "action": "turn_on", "target": "grow light",
+        "value": {"brightness_pct": 60, "color_temp_kelvin": 2700},
+    })
+    assert verdict == "ok" and count == 1
+    _, svc_args = ha.calls[-1]
+    assert svc_args["entity_id"] == "light.plant_grow_light" and svc_args["wait"] is True
+    assert svc_args["data"] == {"brightness_pct": 60, "color_temp_kelvin": 2700}
+    assert "color_temp" not in svc_args["data"]
+
+
+def test_home_unaread_climate_clarifications_exposure_and_allowlists(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    ha = HomeFakeHA()
+    policy, _ = H.configured_home({
+        "HUB_HOME": "1", "HUB_HOME_AREA": "suite_2",
+        "HUB_HOME_SWITCHES": "switch.coffee_pot", "HUB_HOME_SCRIPTS": "bedtime_scene",
+    })
+    ctrl = H.HomeControl(policy)
+    ctrl.refresh(ha)
+    ha.calls.clear()
+
+    res, verdict, _ = ctrl.execute(ha, {
+        "mode": "act", "domain": "climate", "action": "set_temperature", "target": "window ac", "value": 68,
+    })
+    assert verdict == "ok" and ha.calls[-1][1]["entity_id"] == "climate.window_ac"
+    assert ha.calls[-1][1]["data"] == {"temperature": 68.0} and ha.calls[-1][1]["wait"] is True
+
+    ha.calls.clear()
+    res, verdict, _ = ctrl.execute(ha, {"mode": "act", "domain": "light", "action": "turn_off", "target": "lamp"})
+    assert verdict == "clarify_target" and res["text"] == "Which one: Desk Lamp or Floor Lamp?"
+    assert ha.calls == []
+
+    res, verdict, _ = ctrl.execute(ha, {"mode": "act", "domain": "light", "action": "turn_on", "target": "closet light"})
+    assert verdict == "not_found" and "error" in res and ha.calls == []
+
+    res, verdict, _ = ctrl.execute(ha, {"mode": "act", "domain": "switch", "action": "turn_on", "target": "coffee pot"})
+    assert verdict == "ok" and ha.calls[-1][1]["entity_id"] == "switch.coffee_pot"
+    ha.calls.clear()
+    res, verdict, _ = ctrl.execute(ha, {"mode": "act", "domain": "switch", "action": "turn_on", "target": "switch.router"})
+    assert verdict == "disallowed" and ha.calls == []
+    res, verdict, _ = ctrl.execute(ha, {"mode": "act", "domain": "script", "action": "turn_on", "target": "dangerous_reset"})
+    assert verdict == "not_found" and ha.calls == []
+    res, verdict, _ = ctrl.execute(ha, {"mode": "act", "domain": "script", "action": "turn_on", "target": "bedtime_scene"})
+    assert verdict == "ok" and ha.calls[-1][1]["entity_id"] == "script.bedtime_scene"
+
+    # Unset default room across multiple areas asks Which room? without calling HA
+    no_area = H.HomeControl(H.configured_home({"HUB_HOME": "1"})[0])
+    no_area.refresh(ha)
+    ha.calls.clear()
+    res, verdict, _ = no_area.execute(ha, {"mode": "act", "domain": "light", "action": "turn_off"})
+    assert verdict == "clarify_area" and res == {"text": "Which room?"} and ha.calls == []
+
+
+def test_home_todo_lock_read_only_and_hard_denials(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    ha = HomeFakeHA()
+    # Even a programmatic HomePolicy listing denied domains must be blocked in Python before ha.call()
+    policy = H.HomePolicy(act_domains=set(H.HOME_ACT_DOMAINS) | {"lock", "automation", "hassio"})
+    ctrl = H.HomeControl(policy)
+    ctrl.refresh(ha)
+    ha.calls.clear()
+
+    res, verdict, _ = ctrl.execute(ha, {"mode": "query", "domain": "todo"})
+    assert verdict == "ok" and res["text"] == "On Shopping List: milk."
+    assert ha.calls == [("ha_get_todo", {"entity_id": "todo.shopping_list"})]
+
+    ha.calls.clear()
+    res, verdict, _ = ctrl.execute(ha, {"mode": "act", "domain": "todo", "action": "add_item", "value": "oatmeal"})
+    assert verdict == "ok" and ha.calls == [("ha_set_todo_item", {"entity_id": "todo.shopping_list", "summary": "oatmeal"})]
+
+    ha.calls.clear()
+    res, verdict, _ = ctrl.execute(ha, {"mode": "act", "domain": "todo", "action": "complete_item", "value": "milk"})
+    assert verdict == "ok" and ha.calls == [("ha_set_todo_item", {"entity_id": "todo.shopping_list", "item": "milk", "status": "completed"})]
+
+    ha.calls.clear()
+    res, verdict, _ = ctrl.execute(ha, {"mode": "query", "domain": "lock"})
+    assert verdict == "ok" and res["text"] == "Patio Bolt is locked."
+    assert ha.calls == [("ha_get_state", {"entity_id": "lock.patio_bolt"})]
+
+    ha.calls.clear()
+    for bad in (
+        {"mode": "act", "domain": "lock", "action": "unlock", "target": "patio bolt"},
+        {"mode": "act", "domain": "lock", "action": "lock", "target": "lock.patio_bolt"},
+        {"mode": "act", "domain": "", "action": "open", "target": "lock.patio_bolt"},
+        {"mode": "act", "domain": "automation", "action": "trigger", "target": "automation.x"},
+        {"mode": "act", "domain": "hassio", "action": "host_reboot"},
+        {"mode": "act", "domain": "homeassistant", "action": "restart"},
+        {"mode": "query", "domain": "hassio"},
+    ):
+        res, verdict, _ = ctrl.execute(ha, bad)
+        assert "error" in res and verdict.startswith("denied_")
+    assert ha.calls == []
+
+
+def test_home_ws_rpc_prefetch_timeout_disabled_and_privacy_log(monkeypatch, tmp_path, capsys):
+    websockets = pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+    H = load_hub(monkeypatch, tmp_path)
+    ha = HomeFakeHA()
+    policy, _ = H.configured_home({"HUB_HOME": "1", "HUB_HOME_AREA": "Guest Suite"})
+    hub = H.Hub(ha=ha, agents=[], tips=lambda f: [], home=policy)
+    off_hub = H.Hub(ha=ha, agents=[], tips=lambda f: [], home=None)
+
+    async def main():
+        await hub.gather()
+        assert hub.prefetch_text() == ""
+        async with serve(hub.serve_client, "127.0.0.1", 0) as s1, serve(off_hub.serve_client, "127.0.0.1", 0) as s2:
+            async with websockets.connect("ws://127.0.0.1:%d" % s1.sockets[0].getsockname()[1]) as ws:
+                await ws.send(json.dumps({"type": "hello", "token": "sesame", "client": "board"}))
+                pre = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                assert pre["type"] == "prefetch" and pre["home"] is True and pre["text"] == ""
+                rid1 = uuid.uuid4().hex
+                await ws.send(json.dumps({
+                    "type": "home", "id": rid1, "mode": "act", "domain": "todo",
+                    "action": "add_item", "target": "groceries", "value": "canary-secret-item",
+                }))
+                rep1 = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                assert rep1 == {"type": "home_reply", "id": rid1, "text": "Added canary-secret-item to Shopping List."}
+
+                hub.home_ctrl.policy.timeout_s = 0.05
+                ha.delay = 0.3
+                rid2 = uuid.uuid4().hex
+                await ws.send(json.dumps({
+                    "type": "home", "id": rid2, "mode": "query", "domain": "lock", "target": "patio bolt",
+                }))
+                rep2 = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                assert rep2 == {"type": "home_reply", "id": rid2, "error": H.HOME_TIMEOUT}
+
+            async with websockets.connect("ws://127.0.0.1:%d" % s2.sockets[0].getsockname()[1]) as ws2:
+                await ws2.send(json.dumps({"type": "hello", "token": "sesame", "client": "board"}))
+                pre2 = json.loads(await asyncio.wait_for(ws2.recv(), 5))
+                assert pre2["home"] is False
+                rid3 = uuid.uuid4().hex
+                await ws2.send(json.dumps({"type": "home", "id": rid3, "mode": "query", "domain": "light"}))
+                rep3 = json.loads(await asyncio.wait_for(ws2.recv(), 5))
+                assert rep3 == {"type": "home_reply", "id": rid3, "error": H.HOME_DISABLED}
+
+    asyncio.run(main())
+    err = capsys.readouterr().err
+    home_logs = [l for l in err.splitlines() if l.startswith("Home ")]
+    assert len(home_logs) == 3
+    for secret in ("canary-secret-item", "Guest Suite", "Shopping List", "Patio Bolt", "groceries"):
+        assert secret not in err
