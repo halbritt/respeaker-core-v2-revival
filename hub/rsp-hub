@@ -2424,9 +2424,23 @@ class Hub:
 
     @staticmethod
     def _pump_media_http(url, stop_ev, loop, queue):
+        async def _try_put(item):
+            await asyncio.wait_for(queue.put(item), 0.2)
+
         def _put(item):
-            if not loop.is_closed():
-                asyncio.run_coroutine_threadsafe(queue.put(item), loop).result()
+            while not stop_ev.is_set() and not loop.is_closed():
+                coro = _try_put(item)
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(coro, loop)
+                except RuntimeError:
+                    coro.close()
+                    return False
+                try:
+                    fut.result()
+                    return True
+                except (asyncio.TimeoutError, TimeoutError):
+                    continue
+            return False
 
         try:
             opener = urllib.request.build_opener(_NoRedirectHandler())
@@ -2444,7 +2458,8 @@ class Hub:
                     if total > HA_MEDIA_MAX_BYTES:
                         _put(("Media exceeds 32 MB limit.",))
                         return
-                    _put(data)
+                    if not _put(data):
+                        return
             if not stop_ev.is_set():
                 _put(None)
         except Exception as e:
@@ -2465,13 +2480,16 @@ class Hub:
             pump_fut = loop.run_in_executor(None, self._pump_media_http, url, stop_ev, loop, queue)
 
             async def _feed():
+                finished = False
                 try:
                     while True:
                         item = await queue.get()
                         if item is None:
+                            finished = True
                             break
                         if isinstance(item, tuple):
                             err_box[0] = item[0]
+                            finished = True
                             break
                         if proc.stdin is not None:
                             proc.stdin.write(item)
@@ -2479,6 +2497,11 @@ class Hub:
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
                 finally:
+                    if not finished:
+                        stop_ev.set()
+                        while not queue.empty():
+                            with contextlib.suppress(asyncio.QueueEmpty):
+                                queue.get_nowait()
                     if proc.stdin is not None:
                         with contextlib.suppress(Exception):
                             proc.stdin.close()
@@ -2503,6 +2526,8 @@ class Hub:
                 await target_ws.send(json.dumps({
                     "type": "play_chunk", "id": rid, "pcm_b64": base64.b64encode(buf[:even_len]).decode(),
                 }))
+            if entry["stopped"]:
+                stop_ev.set()
             await asyncio.gather(pump_fut, feed_task, return_exceptions=True)
             stderr_bytes = await stderr_task
             rc = await proc.wait()

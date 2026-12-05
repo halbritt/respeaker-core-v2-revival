@@ -3727,3 +3727,66 @@ def test_ha_bridge_room_sensors_enabled_and_rsp_voice_client_wire(monkeypatch, t
             await hub.close()
 
     asyncio.run(main())
+
+
+def test_ha_bridge_corrupt_large_media_no_queue_deadlock(monkeypatch, tmp_path):
+    import contextlib
+    import http.server
+    import socketserver
+    websockets = pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+    H = load_hub(monkeypatch, tmp_path)
+    ha_tok = tmp_path / "ha-token"
+    ha_tok.write_text("ha-secret\n")
+    corrupt_body = (b"NOT_AUDIO" * ((24 * 32768) // 9 + 1))[:24 * 32768]
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(corrupt_body)))
+            self.end_headers()
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, OSError):
+                self.wfile.write(corrupt_body)
+
+    class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    srv = Server(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = "http://127.0.0.1:%d" % srv.server_port
+        cfg, err = H.configured_ha_bridge(environ={"HUB_HA_CLIENT_TOKEN_FILE": str(ha_tok), "HUB_HA_MEDIA_ORIGIN": base})
+        assert err is None
+        cmds = [(sys.executable, "-c", "import sys; sys.stdin.buffer.read(64); sys.exit(1)")]
+        if shutil.which("ffmpeg"):
+            cmds.append(None)
+
+        async def run_one(ff_cmd):
+            hub = H.Hub(ha=None, agents=[], tips=lambda f: [], ha_bridge=cfg, ffmpeg_cmd=ff_cmd)
+            try:
+                async with serve(hub.serve_client, "127.0.0.1", 0) as s:
+                    u = "ws://127.0.0.1:%d" % s.sockets[0].getsockname()[1]
+                    async with websockets.connect(u) as ha_ws, websockets.connect(u) as brd:
+                        await ha_ws.send(json.dumps({"type": "hello", "token": "ha-secret", "client": "ha-rsp-voice"}))
+                        assert json.loads(await asyncio.wait_for(ha_ws.recv(), 3))["type"] == "snapshot"
+                        await brd.send(json.dumps({"type": "hello", "token": "sesame", "client": "board", "home_play": True}))
+                        await asyncio.wait_for(brd.recv(), 3)
+                        assert json.loads(await asyncio.wait_for(ha_ws.recv(), 3))["board_online"] is True
+
+                        t0 = time.monotonic()
+                        await ha_ws.send(json.dumps({"type": "ha_play", "id": "corrupt1", "url": base + "/corrupt.bin"}))
+                        msg = json.loads(await asyncio.wait_for(ha_ws.recv(), 3.0))
+                        assert time.monotonic() - t0 < 3.0
+                        assert msg["type"] == "play_state" and msg["id"] == "corrupt1" and msg["outcome"] == "failed"
+            finally:
+                await hub.close()
+
+        for cmd in cmds:
+            asyncio.run(run_one(cmd))
+    finally:
+        srv.shutdown()
+        srv.server_close()
