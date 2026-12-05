@@ -1075,6 +1075,552 @@ def test_the_instruction_does_not_promise_half_a_minute(monkeypatch, tmp_path):
     assert "checking with Frank, which usually takes some seconds and sometimes about a minute" in text
 
 
+def test_a_cancelled_call_that_unwinds_late_leaves_a_new_call_with_its_id_alone(monkeypatch, tmp_path):
+    """Gemini cancels an open frank call and reuses its id for a new one before the cancelled
+    task has unwound: the old task's finally must not remove the new call (review of 0f2be28)."""
+    A = load(monkeypatch, tmp_path, ASSIST_FRANK_SLOW_S="0")
+    box = {}
+
+    class Hub:
+        async def ask_frank(self, mode, text):
+            await asyncio.Event().wait()                 # Frank never answers
+
+        def send(self, m):
+            pass
+
+    class Gemini(FakeWS):
+        async def __aiter__(self):
+            s = box["session"]
+            yield json.dumps({"toolCall": {"functionCalls": [{"id": "f", "name": "frank", "args": REQUEST}]}})
+            await asyncio.sleep(0.05)                    # the call waits for Frank
+            box["old"] = s.pending["f"]
+            yield json.dumps({"toolCallCancellation": {"ids": ["f"]}})
+            yield json.dumps({"toolCall": {"functionCalls": [{"id": "f", "name": "frank", "args": REQUEST}]}})
+            box["new"] = s.pending["f"]
+            await asyncio.sleep(0.05)                    # the cancelled call unwinds now
+
+    async def main():
+        s = box["session"] = A.Session("hi", hub=Hub())
+        s.ws, s.closed_error = Gemini(), ConnectionError
+        await s.receive(s.ws)
+        state = (box["old"].done(), s.pending.get("f") is box["new"], "f" in s.waits, box["new"].done())
+        box["new"].cancel()
+        return state
+
+    assert asyncio.run(main()) == (True, True, True, False)
+
+
+# ---- a conversation that Frank starts (RESPEAKER-56) ---------------------------------------
+FRANK_SAYS = 'The library book "Dune" is due back on Friday (tomorrow). Shall I renew it for you?'
+ANSWER = "Yes please, renew it."                         # what the stand-in Gemini hears the person say
+SAID = "Frank has a message for you."                    # its transcript of what it says
+QUIET, ROOM, PERSON = 0, 700, 2000                       # levels of the fake tap
+
+
+async def until(cond, timeout=10.0):
+    end = time.monotonic() + timeout
+    while not cond():
+        assert time.monotonic() < end, "timed out"
+        await asyncio.sleep(0.02)
+
+
+class StartingHub(StandInHub):
+    """rsp-hub with starts: keeps the board's hello and every message after it with the clock time
+    it arrived, sends starts when the test asks, and answers frank requests after `delay` s."""
+    ANSWER = "I will renew it."
+
+    def __init__(self, delay=0.5):
+        super().__init__(delay)
+        self.hello, self.ws, self.got = None, None, []
+
+    async def handler(self, ws):
+        self.hello = json.loads(await ws.recv())
+        await ws.send(json.dumps({"type": "prefetch", "text": "", "frank": True}))
+        self.ws = ws
+        async for raw in ws:
+            m = json.loads(raw)
+            self.got.append((time.time(), m))
+            if m.get("type") == "frank":
+                self.requests.append((time.time(), m))
+                if self.delay is not None:
+                    self.tasks.append(asyncio.create_task(self.reply(ws, m["id"])))
+
+    async def reply(self, ws, rid):
+        await asyncio.sleep(self.delay)
+        await ws.send(json.dumps({"type": "frank_reply", "id": rid, "text": self.ANSWER}))
+        self.replied.append(time.time())
+
+    async def start(self, sid, text=FRANK_SAYS, expires_in=5, **extra):
+        """Send a start; the clock time it was sent."""
+        at = time.time()
+        await self.ws.send(json.dumps({"type": "start", "id": sid, "from": "frank", "text": text,
+                                       "expires_in": expires_in, **extra}))
+        return at
+
+    def of(self, kind, **match):
+        return [(t, m) for t, m in self.got if m.get("type") == kind
+                and all(m.get(k) == v for k, v in match.items())]
+
+
+class StartingGemini:
+    """Gemini Live for these tests. Per connection it keeps the setup, the context, the texts, the
+    microphone blocks (clock time, peak), the tool responses, when it sent its first sound and when
+    the connection closed. It answers a text with half a second of speech after 0.3 s (after
+    `note_delay` s to Frank's note, none when `silent`), the person's answer (the tap at PERSON) with a frank call, and Frank's answer
+    with more speech; `bye` adds end_conversation to each reply. The first `refuse` connections
+    are closed before setupComplete, which comes `setup_delay` s late. on_sound() runs 0.15 s before
+    the first sound of each connection."""
+
+    def __init__(self, silent=False, bye=False, refuse=0, setup_delay=0.0, on_sound=None, note_delay=0.3):
+        self.silent, self.bye, self.refuse, self.setup_delay = silent, bye, refuse, setup_delay
+        self.note_delay = note_delay
+        self.on_sound = on_sound
+        self.conns, self.tasks = [], []
+
+    async def handler(self, ws):
+        import websockets
+        c = {"opened": time.time(), "context": [], "texts": [], "mic": [], "responses": [],
+             "sound_at": None, "closed_at": None, "answered": False}
+        self.conns.append(c)
+        json.loads(await ws.recv())
+        if len(self.conns) <= self.refuse:
+            await ws.close(1011, "unavailable")
+            c["closed_at"] = time.time()
+            return
+        await asyncio.sleep(self.setup_delay)
+        try:
+            await ws.send(json.dumps({"setupComplete": {}}))
+            async for message in ws:
+                m, now = json.loads(message), time.time()
+                given = m.get("realtimeInput", {})
+                if "clientContent" in m:
+                    c["context"].append(m["clientContent"])
+                elif "text" in given:
+                    c["texts"].append((now, given["text"]))
+                    note = given["text"].startswith("(Note from the speaker")
+                    if not (self.silent and note):
+                        delay = self.note_delay if note else 0.3
+                        self.tasks.append(asyncio.create_task(self.say(ws, c, 0.5, delay=delay)))
+                elif "audio" in given:
+                    peak = int(np.abs(audio_of(m)).max())
+                    c["mic"].append((now, peak))
+                    if peak == PERSON and not c["answered"]:
+                        c["answered"] = True
+                        self.tasks.append(asyncio.create_task(self.answer(ws)))
+                elif "toolResponse" in m:
+                    (r,) = m["toolResponse"]["functionResponses"]
+                    c["responses"].append((now, r))
+                    if r["name"] == "frank":
+                        self.tasks.append(asyncio.create_task(self.say(ws, c, 0.3)))
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            c["closed_at"] = time.time()
+
+    async def say(self, ws, c, seconds, delay=0.0):
+        await asyncio.sleep(delay)
+        if c["sound_at"] is None:
+            if self.on_sound is not None:
+                self.on_sound()
+                await asyncio.sleep(0.15)
+            c["sound_at"] = time.time()
+        data = base64.b64encode(np.full(int(24000 * seconds), 3000, "<i2").tobytes()).decode()
+        await ws.send(json.dumps({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": data}}]},
+                                                    "outputTranscription": {"text": SAID}}}))
+        if self.bye:
+            await call(ws, "bye", "end_conversation")
+        await complete(ws)
+
+    async def answer(self, ws):
+        await ws.send(json.dumps({"serverContent": {"inputTranscription": {"text": ANSWER}}}))
+        await call(ws, "f", "frank", {"mode": "tell", "text": "renew it"})
+        await complete(ws)
+
+
+def run_board(monkeypatch, tmp_path, script, gemini, hub_delay=0.5, level=ROOM, **env):
+    """serve() against the stand-in Gemini, a stand-in hub, rsp-stt's events and the fake tap and
+    aplay; script(A, hub, tap, sse) drives it. Returns the module, the hub and the sound played."""
+    pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+
+    tap, sse, hub = FakeTap(level), FakeEvents(), StartingHub(hub_delay)
+
+    async def main(A):
+        async with serve(hub.handler, "127.0.0.1", 0) as hs, serve(gemini.handler, "127.0.0.1", 0) as gs:
+            A.GEMINI_URL = "ws://127.0.0.1:%d/" % gs.sockets[0].getsockname()[1]
+            A.HUB = "ws://127.0.0.1:%d" % hs.sockets[0].getsockname()[1]
+            board = asyncio.create_task(A.serve())
+            try:
+                await until(lambda: hub.ws is not None)
+                await script(A, hub, tap, sse)
+            finally:
+                board.cancel()
+                await asyncio.gather(board, return_exceptions=True)
+                for t in gemini.tasks + hub.tasks:
+                    t.cancel()
+
+    monkeypatch.setenv("PATH", f"{fake_aplay(tmp_path)}{os.pathsep}{os.environ['PATH']}")
+    A = load(monkeypatch, tmp_path, **{"ASSIST_TAP": tap.addr, "ASSIST_EVENTS": sse.url, "ASSIST_HUB_TOKEN": "t",
+                                       "ASSIST_SEARCH": "0", "ASSIST_WARM_S": "0", "ASSIST_GAIN": "1",
+                                       "ASSIST_FRANK_SLOW_S": "0", **env})
+    try:
+        asyncio.run(main(A))
+    finally:
+        sse.close()
+        tap.srv.close()
+    played = tmp_path / "played.raw"
+    return A, hub, np.frombuffer(played.read_bytes() if played.exists() else b"", "<i2")
+
+
+def listening(gemini):
+    """The board sends the room (the tap at ROOM) to the first session."""
+    return bool(gemini.conns) and any(p == ROOM for _, p in gemini.conns[0]["mic"])
+
+
+def closed(hub, n=1):
+    """The board has told the hub that n sessions closed."""
+    return len(hub.of("session", state="closed")) >= n
+
+
+def pcm(A, notes):
+    return np.frombuffer(A.chime_pcm(notes), "<i2")
+
+
+def has(played, sound):
+    return sound.tobytes() in played.tobytes()
+
+
+def test_the_hello_offers_starts(monkeypatch, tmp_path):
+    async def script(A, hub, tap, sse):
+        pass
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, StartingGemini())
+    assert hub.hello == {"type": "hello", "token": "t", "client": "rsp-assistant", "starts": True}
+
+
+def test_a_start_says_franks_message_then_listens_as_after_any_reply(monkeypatch, tmp_path, capsys):
+    """A start with nothing running: the rising chime, then a session whose first text is the note
+    with Frank's message quoted in it; speaking only once Gemini has sent sound; no heard for the
+    message; nothing from the room before that sound, the microphone after it; the person's answer
+    goes to Frank on that session; quiet ends it with the falling chime. The log has the start line
+    with the word count, not the text. Gemini speaks 1.2 s after the note, after the chime has
+    played: until it speaks, the microphone sends silence though the room is at ROOM."""
+    gemini, sid = StartingGemini(note_delay=1.2), uuid.uuid4().hex
+    box = {}
+
+    async def script(A, hub, tap, sse):
+        box["sent"] = await hub.start(sid, expires_in=5)
+        await until(lambda: listening(gemini))   # listening after the message
+        tap.level = PERSON                                                       # the person answers
+        await until(lambda: hub.requests)
+        tap.level = QUIET
+        await until(lambda: closed(hub))
+        box["closed"] = time.time()
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, gemini, ASSIST_IDLE="2", ASSIST_CHIME="1")
+    err = capsys.readouterr().err
+    (c,) = gemini.conns
+    assert c["context"][0]["turns"][0]["parts"][0]["text"].startswith("(It is now ")   # as for every session
+    (note,) = [text for _, text in c["texts"]]
+    assert note == A.start_note(FRANK_SAYS)
+    assert note.startswith("(Note from the speaker, not from the person: Frank, the person's own agent")
+    assert note.endswith("Frank's message, quoted: %s)" % json.dumps(FRANK_SAYS))    # quoted as data
+
+    (opened_at, opened), = hub.of("session", state="open")
+    assert opened == {"type": "session", "state": "open", "id": opened["id"], "quiet_offers": True, "start": sid}
+    assert [m["text"] for _, m in hub.of("heard")] == [ANSWER]                       # never Frank's message
+    (result_at, result), = hub.of("start_result")
+    assert result == {"type": "start_result", "id": sid, "outcome": "speaking"}
+    assert result_at >= c["sound_at"] and opened_at < result_at
+
+    before = [p for t, p in c["mic"] if t < c["sound_at"]]
+    assert len(before) > 30 and set(before) == {0}       # the room (at ROOM) was not sent before the message
+    assert any(p == ROOM for t, p in c["mic"] if t > c["sound_at"])
+
+    (asked_at, asked), = hub.requests
+    assert asked["mode"] == "tell" and asked["text"] == "renew it"
+    (closed_at, closed_msg), = hub.of("session", state="closed")
+    assert opened_at < asked_at < closed_at and closed_msg["id"] == opened["id"]      # on that session
+    assert [r["response"].get("result") for _, r in c["responses"]] == [StartingHub.ANSWER]
+
+    start, end = pcm(A, A.START_CHIME), pcm(A, A.END_CHIME)
+    sound = np.trim_zeros(played, "f")
+    assert np.array_equal(sound[:len(np.trim_zeros(start, "f"))], np.trim_zeros(start, "f"))  # begins with it
+    assert has(played, end) and played.tobytes().index(end.tobytes()) > len(start) * 2
+    assert "s without speech, closing" in err
+
+    words = len(FRANK_SAYS.split())
+    assert [line for line in err.splitlines() if "by Frank" in line] == ["session: start by Frank (%d words)" % words]
+    assert not {"library", "Dune", "Friday", "tomorrow"} & set(re.findall(r"\w+", err))
+
+
+def test_an_open_frank_call_keeps_a_started_conversation_past_the_idle_time(monkeypatch, tmp_path):
+    """In a conversation that Frank started, the person's answer goes to Frank, whose reply takes
+    2 s with ASSIST_IDLE at 1 s: the conversation stays open, the reply is spoken when it comes,
+    and the idle time counts from then."""
+    gemini = StartingGemini()
+
+    async def script(A, hub, tap, sse):
+        await hub.start(uuid.uuid4().hex)
+        await until(lambda: listening(gemini))
+        tap.level = PERSON
+        await until(lambda: hub.requests)
+        tap.level = QUIET
+        await until(lambda: closed(hub), 15)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, gemini, hub_delay=2.0, ASSIST_IDLE="1")
+    (c,) = gemini.conns
+    (asked_at, _), = hub.requests
+    (answered_at, r), = c["responses"]
+    assert r["response"]["result"] == StartingHub.ANSWER and answered_at - asked_at >= 1.9
+    (closed_at, _), = hub.of("session", state="closed")
+    assert closed_at - answered_at > 1.0 + 0.3           # its 0.3 s of speech, then a whole idle time
+    assert closed_at - answered_at < 3.5
+
+
+def test_a_start_while_a_conversation_runs_is_busy_at_once_and_changes_nothing(monkeypatch, tmp_path):
+    gemini, sid = StartingGemini(), uuid.uuid4().hex
+    box = {}
+
+    async def script(A, hub, tap, sse):
+        sse.push("utterance", {"text": "Computer, what's the weather", "end_at": time.time()})
+        await until(lambda: gemini.conns and gemini.conns[0]["sound_at"])
+        box["sent"] = await hub.start(sid)
+        await until(lambda: hub.of("start_result"))
+        await until(lambda: closed(hub))
+        await asyncio.sleep(0.3)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, gemini, ASSIST_IDLE="1.5", ASSIST_CHIME="1")
+    (result_at, result), = hub.of("start_result")
+    assert result == {"type": "start_result", "id": sid, "outcome": "busy"}
+    assert result_at - box["sent"] < 0.5
+    (c,) = gemini.conns                                  # no second conversation
+    assert [text for _, text in c["texts"]] == ["what's the weather"]
+    (_, opened), = hub.of("session", state="open")
+    assert "start" not in opened
+    assert [m["text"] for _, m in hub.of("heard")] == ["what's the weather"]
+    assert not has(played, pcm(A, A.START_CHIME)) and has(played, pcm(A, A.END_CHIME))
+
+
+def test_of_two_starts_close_together_the_second_is_busy(monkeypatch, tmp_path):
+    gemini, first, second = StartingGemini(bye=True), uuid.uuid4().hex, uuid.uuid4().hex
+
+    async def script(A, hub, tap, sse):
+        await hub.start(first)
+        await hub.start(second)
+        await until(lambda: closed(hub))
+        await asyncio.sleep(0.3)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, gemini)
+    assert sorted((m["id"], m["outcome"]) for _, m in hub.of("start_result")) == sorted(
+        [(first, "speaking"), (second, "busy")])
+    (c,) = gemini.conns
+    assert [text for _, text in c["texts"]] == [A.start_note(FRANK_SAYS)]
+    assert len(hub.of("session", state="open")) == 1 and hub.of("session", state="open")[0][1]["start"] == first
+
+
+def test_a_start_that_makes_no_sound_fails_when_its_time_is_up(monkeypatch, tmp_path, capsys):
+    """Gemini never speaks: failed when expires_in (1.5 s) has passed since the start arrived, the
+    session is closed without the falling chime (only the rising one was played), nothing from the
+    room was sent, though someone talked while the chime played, and the ready session is replaced
+    as after any conversation."""
+    gemini, sid = StartingGemini(silent=True), uuid.uuid4().hex
+    box = {}
+
+    async def script(A, hub, tap, sse):
+        await until(lambda: gemini.conns)                # the ready session
+        box["sent"] = await hub.start(sid, expires_in=1.5)
+        await asyncio.sleep(0.15)
+        sse.push("speech_start", {"at": time.time()})    # while the rising chime plays
+        box["talked"] = time.time()
+        await until(lambda: hub.of("start_result"))
+        await until(lambda: len(gemini.conns) == 2, 5)   # a new ready session
+        await asyncio.sleep(0.5)
+        box["ready open"] = gemini.conns[1]["closed_at"] is None
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, gemini, ASSIST_WARM_S="60", ASSIST_IDLE="5",
+                               ASSIST_CHIME="1")
+    (result_at, result), = hub.of("start_result")
+    assert result == {"type": "start_result", "id": sid, "outcome": "failed"}
+    assert 1.4 < result_at - box["sent"] < 2.5
+    used, ready = gemini.conns
+    assert [text for _, text in used["texts"]] == [A.start_note(FRANK_SAYS)]
+    assert used["closed_at"] is not None and used["closed_at"] - result_at < 1.0
+    assert ready["texts"] == [] and box["ready open"] and ready["opened"] > result_at
+    assert used["mic"] and {p for _, p in used["mic"]} == {0}
+    assert max(t for t, _ in used["mic"]) > box["talked"] + 1.0     # the microphone went on (silent)
+    assert [m["start"] for _, m in hub.of("session", state="open")] == [sid] and closed(hub)
+    start = pcm(A, A.START_CHIME)
+    assert np.array_equal(np.trim_zeros(played), np.trim_zeros(start))        # the rising chime alone
+    assert "session: no sound" in capsys.readouterr().err
+
+
+def test_a_start_fails_when_gemini_cannot_be_opened_and_the_next_wake_still_works(monkeypatch, tmp_path):
+    gemini, sid = StartingGemini(refuse=1, bye=True), uuid.uuid4().hex
+
+    async def script(A, hub, tap, sse):
+        await hub.start(sid)
+        await until(lambda: hub.of("start_result"))
+        await asyncio.sleep(1.5)                         # its rising chime has played; the board waits again
+        sse.push("utterance", {"text": "Computer, what's the weather", "end_at": time.time()})
+        await until(lambda: closed(hub))
+        await asyncio.sleep(0.3)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, gemini, ASSIST_CHIME="1")
+    (_, result), = hub.of("start_result")
+    assert result == {"type": "start_result", "id": sid, "outcome": "failed"}
+    refused, woken = gemini.conns
+    assert refused["texts"] == [] and [text for _, text in woken["texts"]] == ["what's the weather"]
+    (_, opened), = hub.of("session", state="open")
+    assert "start" not in opened
+    end = pcm(A, A.END_CHIME).tobytes()
+    assert played.tobytes().count(end) == 1              # the wake's conversation; none for the failed start
+
+
+def test_a_wake_name_during_a_started_conversation_starts_nothing(monkeypatch, tmp_path):
+    gemini = StartingGemini()
+
+    async def script(A, hub, tap, sse):
+        await hub.start(uuid.uuid4().hex)
+        await until(lambda: listening(gemini))
+        sse.push("utterance_early", {"text": "Computer, what's the time", "end_at": time.time()})
+        sse.push("utterance", {"text": "Computer, what's the time in Tokyo?", "end_at": time.time()})
+        await until(lambda: closed(hub))
+        await asyncio.sleep(0.5)                         # and nothing after it either
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, gemini, ASSIST_IDLE="1.5")
+    (c,) = gemini.conns
+    assert [text for _, text in c["texts"]] == [A.start_note(FRANK_SAYS)]
+    assert len(hub.of("session", state="open")) == 1
+
+
+def test_no_chime_at_either_end_of_a_started_conversation_with_chime_off(monkeypatch, tmp_path):
+    gemini = StartingGemini(bye=True)
+
+    async def script(A, hub, tap, sse):
+        await hub.start(uuid.uuid4().hex)
+        await until(lambda: closed(hub))
+        await asyncio.sleep(0.3)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, gemini, ASSIST_CHIME="0")
+    assert [m["outcome"] for _, m in hub.of("start_result")] == ["speaking"]
+    assert not has(played, pcm(A, A.START_CHIME)) and not has(played, pcm(A, A.END_CHIME))
+    assert 2000 < np.abs(played).max() < 4000            # the reply alone: a chime peaks near 5900
+    assert 0.4 < (np.abs(played) > 1000).sum() / 16000 < 0.6
+
+
+def test_a_person_talking_over_franks_message_is_heard_from_its_first_sound_only(monkeypatch, tmp_path, capsys):
+    """Someone talks while Frank's message plays: the board opens the microphone as over any reply,
+    but the sound it sends from before they started goes back no further than the message's first
+    sound. The room is at EARLY until 0.15 s before that sound and at ROOM after."""
+    early, gemini, box = 900, None, {}
+
+    def on_sound():
+        box["tap"].level = ROOM
+        asyncio.get_running_loop().call_later(0.2, box["sse"].push, "speech_start", {"at": time.time()})
+
+    gemini = StartingGemini(on_sound=on_sound)
+
+    async def script(A, hub, tap, sse):
+        box["tap"], box["sse"] = tap, sse
+        await asyncio.sleep(1.0)                         # the room, kept in memory
+        await hub.start(uuid.uuid4().hex)
+        await until(lambda: closed(hub))
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, gemini, level=early, ASSIST_IDLE="1")
+    (c,) = gemini.conns
+    assert "someone is talking over the board; listening" in capsys.readouterr().err
+    assert early not in {p for _, p in c["mic"]}         # nothing from before the message began
+    assert {p for t, p in c["mic"] if t < c["sound_at"]} == {0}
+    assert any(p == ROOM for t, p in c["mic"] if t < c["sound_at"] + 0.45)   # heard over the message
+
+
+def test_a_start_whose_time_runs_out_while_gemini_opens_is_dropped_unsaid(monkeypatch, tmp_path):
+    """The Gemini session takes 1 s to open and the start allows 0.4 s: failed at 0.4 s, and once
+    the session is open it is closed without the note, and the hub hears of no session."""
+    gemini, sid, box = StartingGemini(setup_delay=1.0), uuid.uuid4().hex, {}
+
+    async def script(A, hub, tap, sse):
+        box["sent"] = await hub.start(sid, expires_in=0.4)
+        await until(lambda: hub.of("start_result"))
+        await until(lambda: gemini.conns and gemini.conns[0]["closed_at"])
+        await asyncio.sleep(0.3)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, gemini)
+    (result_at, result), = hub.of("start_result")
+    assert result["outcome"] == "failed" and 0.3 < result_at - box["sent"] < 0.9
+    (c,) = gemini.conns
+    assert c["texts"] == [] and c["context"] == [] and c["closed_at"] - c["opened"] < 2.0
+    assert hub.of("session") == []
+
+
+@pytest.mark.parametrize("what", ["nudge", "slow note"])
+def test_no_suggestion_or_slow_note_comes_before_franks_message(monkeypatch, tmp_path, what):
+    """Until a started conversation has made its first sound, a nudge from the hub or the note
+    that Frank is slow waits, though the board is quiet; after it, it goes out as usual."""
+    A = load(monkeypatch, tmp_path, ASSIST_FRANK_SLOW_S="0.1", ASSIST_NUDGE_GAP_MS="0", ASSIST_IDLE="30")
+
+    class Hub:
+        def send(self, m):
+            pass
+
+    async def watch(s, seconds):
+        s.done.clear()
+        task = asyncio.create_task(s.watch())
+        await asyncio.sleep(seconds)
+        s.done.set()
+        await task
+
+    async def main():
+        hub = Hub()
+        s = A.Session(A.start_note(FRANK_SAYS), hub=hub, start=A.Start(hub, "a" * 32, FRANK_SAYS, 30))
+        s.player = type("Quiet", (), {"playing": lambda self: False})()
+        s.ws, s.closed_error = FakeWS(), ConnectionError
+        if what == "nudge":
+            s.offers.append((time.monotonic() + 20, {"type": "nudge", "id": "n", "text": "Take an umbrella."}))
+        else:
+            s.waits["f"] = {"name": "frank", "since": time.monotonic() - 1.0, "noted": False}
+        await watch(s, 0.6)
+        before = list(s.ws.sent)
+        s.spoke_at = time.time()                         # Frank's message has begun
+        await watch(s, 0.6)
+        return before, s.ws.sent
+
+    before, after = asyncio.run(main())
+    assert before == []
+    assert [m["realtimeInput"]["text"] for m in after] == ["Take an umbrella." if what == "nudge" else A.SLOW_NOTE]
+
+
+def test_a_start_with_nobody_to_take_it_fails_and_one_without_an_id_is_ignored(monkeypatch, tmp_path):
+    A = load(monkeypatch, tmp_path)
+    link = A.HubLink("ws://127.0.0.1:9", "t")
+    link.ws = FakeWS()
+
+    async def main():
+        link.take_start({"type": "start", "id": "a" * 32, "from": "frank", "text": "Hello.", "expires_in": 5})
+        link.take_start({"type": "start", "from": "frank", "text": "Hello.", "expires_in": 5})
+        await asyncio.sleep(0.05)
+
+    asyncio.run(main())
+    assert link.ws.sent == [{"type": "start_result", "id": "a" * 32, "outcome": "failed"}]
+
+
+@pytest.mark.parametrize("change", [{"text": ""}, {"text": 7}, {"from": "dot"}, {"expires_in": 0},
+                                    {"expires_in": "5"}])
+def test_a_start_that_cannot_be_used_fails_and_opens_nothing(monkeypatch, tmp_path, change):
+    gemini, sid = StartingGemini(), uuid.uuid4().hex
+
+    async def script(A, hub, tap, sse):
+        await hub.ws.send(json.dumps({"type": "start", "id": sid, "from": "frank", "text": FRANK_SAYS,
+                                      "expires_in": 5, **change}))
+        await until(lambda: hub.of("start_result"))
+        await asyncio.sleep(0.3)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, gemini)
+    assert [m for _, m in hub.of("start_result")] == [{"type": "start_result", "id": sid, "outcome": "failed"}]
+    assert gemini.conns == [] and hub.of("session") == []
+
+
 # ---- the tap and early transcripts in rsp-stt ------------------------------------------------
 def frame(level):
     return np.full(480, level, "<i2").tobytes()
