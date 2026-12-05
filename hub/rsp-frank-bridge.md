@@ -28,6 +28,9 @@ client dials out; there is no inbound or public endpoint.
 - The Cairn path in rsp-hub is the fallback when the bridge cannot take a request (unless
   `HUB_FRANK_FALLBACK=0`). That path keeps the person's words as a shared Cairn note, and the
   hub logs each fallback.
+- With `HUB_FRANK_FALLBACK=0`, or without a Cairn Dot, a request that the bridge cannot take
+  goes nowhere else: the board gets the hub's fixed sentence "Frank could not be reached.", and
+  the hub's line for the request says `no fallback` (or `no Cairn Dot`).
 
 ## What ChatGPT sees
 
@@ -171,7 +174,8 @@ stdio child ends the tunnel, so a bridge that refuses to start shows in the serv
   then take the Cairn path, as before (none when `HUB_DOT=0`).
 - **The bridge:** stop and disable the tunnel profile's service. The hub's status check then
   logs `Frank bridge: not reachable`, and requests fall back to Cairn unless
-  `HUB_FRANK_FALLBACK=0`.
+  `HUB_FRANK_FALLBACK=0`; with it, the board gets "Frank could not be reached." for each
+  request.
 - **The subscription:** ask Frank to stop the voice.requested subscription, or delete
   `subscriptions.json` while the bridge is stopped.
 
@@ -207,9 +211,12 @@ These are the steps of the first live run (RESPEAKER-44).
    answer tool, allow it always.
 6. Lead, in this order:
    - The bridge log shows `subscription … active until …`.
-   - Set `HUB_FRANK_BRIDGE` in the hub's settings to the bridge's socket and restart the hub.
-   - The hub logs its start line, which ends `Frank bridge on, Cairn fallback on`, and then
-     `Frank bridge: subscription active until …`.
+   - Set `HUB_FRANK_BRIDGE` in the hub's settings to the bridge's socket, and
+     `HUB_FRANK_FALLBACK=0` to keep Cairn out of voice requests to Frank. Restart the hub.
+   - The hub logs its start line, which ends `Frank bridge on, Cairn fallback off`, and then
+     `Frank bridge: subscription active until …`. An installation that keeps the fallback
+     (`HUB_FRANK_FALLBACK=1` and a Cairn Dot, `HUB_DOT=1`) sees
+     `Frank bridge on, Cairn fallback on` instead.
 
 **The Dot sees neither the tool nor the event.** The lead reads the tunnel service's log:
 
