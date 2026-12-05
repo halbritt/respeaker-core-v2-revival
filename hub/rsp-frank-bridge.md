@@ -175,22 +175,42 @@ stdio child ends the tunnel, so a bridge that refuses to start shows in the serv
 - **The subscription:** ask Frank to stop the voice.requested subscription, or delete
   `subscriptions.json` while the bridge is stopped.
 
-## Owner setup (draft from RESPEAKER-44; to be confirmed on the owner's first run)
+## Owner setup
+
+These are the steps of the first live run (RESPEAKER-44).
 
 1. Owner: create the tunnel in the OpenAI platform's tunnel settings and give the lead its id.
    The runtime key stays in its existing private file.
 2. Lead: install the tunnel profile and its user service from the infrastructure repository,
    with the bridge as the stdio command and the bridge's settings. Check the tunnel's health,
-   and that the bridge log says `waiting for ChatGPT and the hub`.
+   and that the bridge log says `waiting for ChatGPT and the hub`. The bridge's lines are in
+   the tunnel service's log; they are the lines that begin `rsp-frank-bridge:`.
 3. Owner: in ChatGPT's plugin settings, add a custom MCP server, choose Tunnel, select the new
-   tunnel and "No authentication". Create and install the plugin for the Dot.
+   tunnel and "No authentication". Create and install the plugin, then press Connect for the
+   Dot. Without Connect the Dot sees neither the tool nor the event, although ChatGPT has
+   already read both lists.
 4. Owner: check that the plugin page lists the tool `answer` and the event `voice.requested`.
 5. Owner, in the Dot's chat: ask it to subscribe to `voice.requested`, and for every event to
    call `answer` once, at once, with the event's id and a reply of at most three short spoken
    sentences, using no other tool unless the question needs it. Choose immediate delivery,
    without batching, if offered. If ChatGPT asks to approve the answer tool, allow it always.
-6. Lead: the bridge log shows `subscription … active until …`, and the hub log shows
-   `Frank bridge: subscription active until …`. Set `HUB_FRANK_BRIDGE` and restart the hub.
+6. Lead, in this order:
+   - The bridge log shows `subscription … active until …`.
+   - Set `HUB_FRANK_BRIDGE` in the hub's settings to the bridge's socket and restart the hub.
+   - The hub logs its start line, which ends `Frank bridge on, Cairn fallback on`, and then
+     `Frank bridge: subscription active until …`.
+
+**The Dot sees neither the tool nor the event.** The lead reads the tunnel service's log:
+
+- **Plugin created, but not connected for the Dot.** ChatGPT's discovery calls are there:
+  three forwarded commands, `openai-mcp-discover`, then requests 0 and 1. After them there is
+  no forwarded command and no `subscription … active until …` line from the bridge. The owner
+  presses Connect for the Dot (step 3) and sends the subscribing message again (step 5).
+- **No plugin for this tunnel.** There are no discovery calls at all. Check step 2's health
+  check and step 3.
+- **The Dot tried to subscribe and failed.** The bridge logs
+  `subscription … refused: the callback failed verification (…)`, with `challenge_failed` or
+  `timeout`.
 
 ## Tests
 
