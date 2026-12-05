@@ -24,7 +24,7 @@ and the tips that are spoken. Settings come from the environment (see rsp-hub.en
   rsp-hub                 # the service
   rsp-hub --show          # gather once and print what a session would be given
 """
-import argparse, asyncio, contextvars, datetime, fnmatch, hmac, http.client, json, math, os, re, socket, stat, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+import argparse, asyncio, base64, contextlib, contextvars, datetime, fnmatch, hmac, http.client, json, math, os, re, socket, stat, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from pathlib import Path
 
 def env(name, default, cast=str):
@@ -1825,15 +1825,99 @@ class HomeControl:
             return {key: sentence}, verdict, len(entities)
         return {"text": spoken}, "ok", len(entities)
 
+# ---- Home Assistant integration bridge (RESPEAKER-65) -----------------------------------
+HA_CLIENT_NAME = "ha-rsp-voice"
+HA_MAX_GAIN = 0.65
+HA_MEDIA_TIMEOUT = 15.0
+HA_MEDIA_MAX_BYTES = 32 * 1024 * 1024
+HA_PCM_CHUNK_BYTES = 6400
+HA_FFMPEG_CMD = ("ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "-ar", "16000", "pipe:1")
+HA_SPEAKER_STATES = frozenset({"idle", "listening", "speaking", "playing", "offline"})
+
+def _parse_origin(url, require_origin_only=False):
+    parts = urllib.parse.urlsplit(str(url or "").strip())
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("bad origin")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("userinfo disallowed")
+    if require_origin_only and (parts.path not in ("", "/") or parts.query or parts.fragment):
+        raise ValueError("path disallowed")
+    port = parts.port
+    return scheme, parts.hostname.lower(), (port if port is not None else (443 if scheme == "https" else 80))
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirects disallowed", headers, fp)
+
+class HABridgeConfig:
+    """Validated settings for the HA custom_component bridge (HUB_HA_*)."""
+
+    def __init__(self, token, room_sensors=False, quiet=None, media_origin=None, ha_origin=None):
+        self.token = token
+        self.room_sensors = room_sensors
+        self.quiet = quiet
+        self.media_origin = media_origin
+        self.ha_origin = ha_origin
+
+def configured_ha_bridge(ha_url_file=None, environ=None):
+    """(HABridgeConfig, None) when HUB_HA_CLIENT_TOKEN_FILE is configured and valid,
+    (None, None) when disabled, and (None, setting_name) on malformed config."""
+    environ = os.environ if environ is None else environ
+    token_raw = environ.get("HUB_HA_CLIENT_TOKEN_FILE", "").strip()
+    if not token_raw:
+        return None, None
+    try:
+        token = Path(os.path.expanduser(token_raw)).read_text().strip()
+        if not token:
+            return None, "HUB_HA_CLIENT_TOKEN_FILE"
+    except OSError:
+        return None, "HUB_HA_CLIENT_TOKEN_FILE"
+    name = None
+    try:
+        name = "HUB_HA_ROOM_SENSORS"
+        rs = environ.get(name, "").strip() or "0"
+        if rs not in ("0", "1"):
+            raise ValueError
+        name = "HUB_HA_START_QUIET"
+        q_raw = environ[name].strip() if name in environ else START_QUIET
+        quiet = quiet_hours(q_raw) if q_raw else None
+        name = "HUB_HA_MEDIA_ORIGIN"
+        o_raw = environ.get(name, "").strip()
+        media_origin = _parse_origin(o_raw, require_origin_only=True) if o_raw else None
+    except ValueError:
+        return None, name
+    ha_origin = None
+    url_path = os.path.expanduser(str(ha_url_file)) if ha_url_file is not None else os.path.expanduser(environ.get("HUB_HA_URL_FILE", HA_URL_FILE))
+    try:
+        ha_origin = _parse_origin(Path(url_path).read_text().strip())
+    except (OSError, ValueError):
+        pass
+    return HABridgeConfig(token, rs == "1", quiet, media_origin, ha_origin), None
+
 # ---- the hub ------------------------------------------------------------------------------
 class Hub:
-    def __init__(self, ha=None, agents=None, tips=ask_tips, dot=None, wake=None, bridge=None, starts=None, home=None):
+    def __init__(self, ha=None, agents=None, tips=ask_tips, dot=None, wake=None, bridge=None, starts=None, home=None,
+                 ha_bridge=None, now_fn=None, ffmpeg_cmd=None):
         self.dot = dot
         self.bridge = bridge          # the Frank bridge (FrankBridge), or None
         # Conversations that Frank starts: only with the limits (StartLimits) and a bridge.
         self.starts = FrankStarts(self, starts, bridge) if starts is not None and bridge is not None else None
         self.home_ctrl = home if isinstance(home, HomeControl) else (HomeControl(home) if home is not None else None)
+        self.ha_bridge = ha_bridge
+        self.now_fn = now_fn or (lambda: datetime.datetime.now().astimezone())
+        self.ffmpeg_cmd = tuple(ffmpeg_cmd) if ffmpeg_cmd is not None else HA_FFMPEG_CMD
         self._home_tasks = set()
+        self._ha_tasks = set()
+        self._ha_plays = {}
+        self._ha_starts = {}
+        self._ha_sets = {}
+        self.ha_clients = set()
+        self.ha_boards = {}
+        self.board_status = {
+            "board_online": False, "state": "offline", "models": [], "default_model": None,
+            "mute": False, "chime": True, "gain": 0.6, "speech": False, "az": None,
+        }
         self.wake, self.wake_task = wake, None
         self.ha = ha
         self.agents = agents if agents is not None else [Personal(), Weather()] + ([Agenda()] if CALENDARS else [])
@@ -1894,6 +1978,117 @@ class Hub:
         """The board connection that a start from Frank goes to: the newest that takes starts."""
         boards = [ws for ws in self.speakers if ws in self.clients]
         return boards[-1] if boards else None
+
+    def ha_speaker(self, require_play=False):
+        """Newest connected speaker board eligible for HA bridge play/start/set."""
+        boards = [
+            ws for ws, caps in self.ha_boards.items()
+            if ws in self.clients and (caps["home_play"] if require_play else (caps["home_play"] or caps["starts"]))
+        ]
+        return boards[-1] if boards else None
+
+    def ha_snapshot(self):
+        rs = bool(self.ha_bridge and self.ha_bridge.room_sensors)
+        online = bool(self.board_status["board_online"])
+        return {
+            "type": "snapshot",
+            "board_online": online,
+            "state": self.board_status["state"] if online else "offline",
+            "models": list(self.board_status["models"]),
+            "default_model": self.board_status["default_model"],
+            "mute": bool(self.board_status["mute"]),
+            "chime": bool(self.board_status["chime"]),
+            "gain": float(self.board_status["gain"]),
+            "room_sensors": rs,
+            "speech": bool(self.board_status["speech"]) if rs else False,
+            "az": self.board_status["az"] if rs else None,
+        }
+
+    def _apply_board_fields(self, msg, board_online=True, default_idle=False):
+        delta = {"board_online": bool(board_online)}
+        self.board_status["board_online"] = bool(board_online)
+        st = msg.get("state")
+        if isinstance(st, str) and st in HA_SPEAKER_STATES:
+            self.board_status["state"] = st
+            delta["state"] = st
+        elif board_online and default_idle:
+            self.board_status["state"] = "idle"
+            delta["state"] = "idle"
+        if isinstance(msg.get("models"), list):
+            models = [str(m) for m in msg["models"] if m]
+            self.board_status["models"] = models
+            delta["models"] = models
+        if "default_model" in msg:
+            dm = str(msg["default_model"]) if isinstance(msg["default_model"], str) and msg["default_model"] else None
+            self.board_status["default_model"] = dm
+            delta["default_model"] = dm
+        for key in ("mute", "chime"):
+            if key in msg and isinstance(msg[key], bool):
+                self.board_status[key] = msg[key]
+                delta[key] = msg[key]
+        if "gain" in msg:
+            g = msg["gain"]
+            if not isinstance(g, bool) and isinstance(g, (int, float)) and math.isfinite(g):
+                clamped = min(HA_MAX_GAIN, max(0.0, float(g)))
+                self.board_status["gain"] = clamped
+                delta["gain"] = clamped
+        return delta
+
+    @staticmethod
+    async def _send_ws(ws, msg):
+        with contextlib.suppress(Exception):
+            await ws.send(json.dumps(msg))
+
+    async def broadcast_ha(self, msg):
+        raw = json.dumps(msg)
+        for ws in list(self.ha_clients):
+            try:
+                await ws.send(raw)
+            except Exception:
+                self.ha_clients.discard(ws)
+
+    def _spawn_ha(self, coro):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            coro.close()
+            return None
+        task = asyncio.create_task(coro)
+        self._ha_tasks.add(task)
+        task.add_done_callback(self._ha_tasks.discard)
+        return task
+
+    def _effective_ha_origin(self):
+        if self.ha is not None:
+            sc, ho, po = getattr(self.ha, "_scheme", None), getattr(self.ha, "_host", None), getattr(self.ha, "_port", None)
+            if isinstance(sc, str) and isinstance(ho, str) and ho:
+                return sc.lower(), ho.lower(), (po if po is not None else (443 if sc.lower() == "https" else 80))
+            url = getattr(self.ha, "url", None)
+            if isinstance(url, str) and url.strip():
+                with contextlib.suppress(ValueError):
+                    return _parse_origin(url)
+        return self.ha_bridge.ha_origin if self.ha_bridge is not None else None
+
+    def is_allowed_media_url(self, url):
+        if self.ha_bridge is None or not isinstance(url, str) or not url.strip():
+            return False
+        try:
+            origin = _parse_origin(url)
+        except ValueError:
+            return False
+        if self.ha_bridge.media_origin is not None:
+            return origin == self.ha_bridge.media_origin
+        ha_origin = self._effective_ha_origin()
+        if ha_origin is None:
+            return False
+        ha_scheme, ha_host, ha_port = ha_origin
+        return origin in ((ha_scheme, ha_host, ha_port), (ha_scheme, ha_host, 8123))
+
+    async def close(self):
+        for task in [*self._home_tasks, *self._ha_tasks]:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
 
     async def watch_wake(self):
         """Look at the Dot's wake subscription once and keep watching it, when configured;
@@ -2029,12 +2224,332 @@ class Hub:
                     s["task"].cancel()     # the person is asking Frank directly; no passive request
             asyncio.get_running_loop().create_task(self.ask_frank(ws, m, gen, reply_to))
         elif kind == "start_result":
+            rid = m.get("id")
+            pending = self._ha_starts.get(rid)
+            if pending is not None and pending[0] is ws and not pending[1].done():
+                outcome = m.get("outcome") if m.get("outcome") in ("speaking", "busy", "failed") else "failed"
+                res = {"outcome": outcome}
+                if m.get("error"):
+                    res["error"] = str(m["error"])
+                pending[1].set_result(res)
+                return
             if self.starts is not None:
                 self.starts.on_result(ws, m)
+        elif kind == "board_state":
+            if ws in self.ha_boards:
+                delta = self._apply_board_fields(m, board_online=True)
+                await self.broadcast_ha({"type": "state", **delta})
+        elif kind == "room_activity":
+            await self._on_room_activity(ws, m)
+        elif kind == "play_result":
+            await self._on_play_result(ws, m)
+        elif kind == "board_set_ack":
+            pending = self._ha_sets.get(m.get("id"))
+            if pending is not None and pending[0] is ws and not pending[1].done():
+                res = {"ok": bool(m.get("ok"))}
+                if m.get("error"):
+                    res["error"] = str(m["error"])
+                pending[1].set_result(res)
         elif kind == "home":
             task = asyncio.create_task(self.handle_home(ws, m))
             self._home_tasks.add(task)
             task.add_done_callback(self._home_tasks.discard)
+
+    async def _on_room_activity(self, ws, m):
+        if ws not in self.ha_boards or not (self.ha_bridge and self.ha_bridge.room_sensors):
+            return
+        delta = {}
+        if "speech" in m and isinstance(m["speech"], bool):
+            self.board_status["speech"] = m["speech"]
+            delta["speech"] = m["speech"]
+        if "az" in m:
+            az_raw = m["az"]
+            if az_raw is None:
+                self.board_status["az"] = None
+                delta["az"] = None
+            elif not isinstance(az_raw, bool) and isinstance(az_raw, (int, float)) and math.isfinite(az_raw):
+                az_val = int(az_raw)
+                if 0 <= az_val <= 359:
+                    self.board_status["az"] = az_val
+                    delta["az"] = az_val
+        if delta:
+            await self.broadcast_ha({"type": "state", **delta})
+
+    async def _on_play_result(self, ws, m):
+        rid = m.get("id")
+        entry = self._ha_plays.get(rid)
+        if entry is None or entry["ws"] is not ws:
+            return
+        outcome = str(m.get("outcome") or "failed")
+        if outcome not in ("playing", "played", "stopped", "busy", "no_speaker", "failed"):
+            outcome = "failed"
+        reply = {"type": "play_state", "id": rid, "outcome": outcome}
+        if m.get("error"):
+            reply["error"] = str(m["error"])
+        if outcome == "playing":
+            self.board_status["state"] = "playing"
+            await self.broadcast_ha({"type": "state", "state": "playing"})
+        else:
+            self._ha_plays.pop(rid, None)
+            if self.board_status["board_online"] and self.board_status["state"] == "playing":
+                self.board_status["state"] = "idle"
+                await self.broadcast_ha({"type": "state", "state": "idle"})
+        await self.broadcast_ha(reply)
+
+    async def on_ha_message(self, ws, m):
+        kind = m.get("type")
+        if kind == "ha_play":
+            await self._start_ha_play(ws, m)
+        elif kind == "ha_stop":
+            await self._handle_ha_stop(ws, m)
+        elif kind == "ha_start":
+            self._spawn_ha(self._handle_ha_start(ws, m))
+        elif kind == "ha_set":
+            self._spawn_ha(self._handle_ha_set(ws, m))
+
+    async def _handle_ha_start(self, ha_ws, m):
+        rid = str(m.get("id") or "")
+        if self.ha_bridge and self.ha_bridge.quiet is not None:
+            if StartLimits(quiet=self.ha_bridge.quiet).quiet_end(self.now_fn()) is not None:
+                return await self._send_ws(ha_ws, {
+                    "type": "start_state", "id": rid, "outcome": "not_now", "error": "Quiet hours are active.",
+                })
+        clean_text = " ".join(str(m.get("text") or "").split())
+        if not clean_text or len(clean_text) > 600 or not clean_text.isprintable():
+            return await self._send_ws(ha_ws, {
+                "type": "start_state", "id": rid, "outcome": "failed", "error": "Start text must be 1 to 600 characters.",
+            })
+        clean_prompt = " ".join(str(m.get("prompt") or "").split())[:600]
+        raw_exp = m.get("expires_in", 30)
+        expires_in = 30 if isinstance(raw_exp, bool) or not isinstance(raw_exp, (int, float)) or not math.isfinite(raw_exp) else max(5, min(120, int(raw_exp)))
+        target_ws = self.ha_speaker(require_play=False)
+        if target_ws is None:
+            return await self._send_ws(ha_ws, {
+                "type": "start_state", "id": rid, "outcome": "no_speaker", "error": "ReSpeaker board is offline.",
+            })
+        if self.board_status["mute"] or self._ha_plays or self.board_status["state"] in ("listening", "speaking", "playing"):
+            return await self._send_ws(ha_ws, {
+                "type": "start_state", "id": rid, "outcome": "busy", "error": "Speaker is busy.",
+            })
+        fut = asyncio.get_running_loop().create_future()
+        self._ha_starts[rid] = (target_ws, fut)
+        try:
+            await target_ws.send(json.dumps({
+                "type": "start", "id": rid, "from": "home", "text": clean_text,
+                "prompt": clean_prompt, "listen": bool(m.get("listen", True)), "expires_in": expires_in,
+            }))
+            res = await asyncio.wait_for(fut, expires_in + 2.0)
+        except asyncio.TimeoutError:
+            res = {"outcome": "failed", "error": "Start request timed out."}
+        except Exception:
+            res = {"outcome": "failed", "error": "ReSpeaker board is offline."}
+        finally:
+            self._ha_starts.pop(rid, None)
+        await self._send_ws(ha_ws, {"type": "start_state", "id": rid, **res})
+
+    async def _handle_ha_set(self, ha_ws, m):
+        rid = str(m.get("id") or "")
+        fwd = {"type": "board_set", "id": rid}
+        if "default_model" in m and m["default_model"] is not None:
+            if not isinstance(m["default_model"], str) or not m["default_model"].strip():
+                return await self._send_ws(ha_ws, {"type": "set_ack", "id": rid, "ok": False, "error": "Invalid model."})
+            fwd["default_model"] = m["default_model"].strip()
+        for key in ("mute", "chime"):
+            if key in m and m[key] is not None:
+                if not isinstance(m[key], bool):
+                    return await self._send_ws(ha_ws, {"type": "set_ack", "id": rid, "ok": False, "error": "Invalid %s." % key})
+                fwd[key] = m[key]
+        if "gain" in m and m["gain"] is not None:
+            g = m["gain"]
+            if isinstance(g, bool) or not isinstance(g, (int, float)) or not math.isfinite(g):
+                return await self._send_ws(ha_ws, {"type": "set_ack", "id": rid, "ok": False, "error": "Invalid gain."})
+            fwd["gain"] = min(HA_MAX_GAIN, max(0.0, float(g)))
+        target_ws = self.ha_speaker(require_play=False)
+        if target_ws is None:
+            return await self._send_ws(ha_ws, {"type": "set_ack", "id": rid, "ok": False, "error": "ReSpeaker board is offline."})
+        if len(fwd) == 2:
+            return await self._send_ws(ha_ws, {"type": "set_ack", "id": rid, "ok": False, "error": "No settings specified."})
+        fut = asyncio.get_running_loop().create_future()
+        self._ha_sets[rid] = (target_ws, fut)
+        try:
+            await target_ws.send(json.dumps(fwd))
+            res = await asyncio.wait_for(fut, 10.0)
+        except asyncio.TimeoutError:
+            res = {"ok": False, "error": "Board setting update timed out."}
+        except Exception:
+            res = {"ok": False, "error": "ReSpeaker board is offline."}
+        finally:
+            self._ha_sets.pop(rid, None)
+        if res.get("ok"):
+            delta = self._apply_board_fields(fwd, board_online=True)
+            await self.broadcast_ha({"type": "state", **delta})
+        await self._send_ws(ha_ws, {"type": "set_ack", "id": rid, **res})
+
+    async def _start_ha_play(self, ha_ws, m):
+        rid = str(m.get("id") or "")
+        url = m.get("url")
+        if not self.is_allowed_media_url(url):
+            return await self.broadcast_ha({
+                "type": "play_state", "id": rid, "outcome": "failed", "error": "Media URL origin is not allowed.",
+            })
+        target_ws = self.ha_speaker(require_play=True)
+        if target_ws is None:
+            return await self.broadcast_ha({
+                "type": "play_state", "id": rid, "outcome": "no_speaker", "error": "ReSpeaker board is offline.",
+            })
+        if self._ha_plays or self.board_status["mute"] or self.board_status["state"] in ("listening", "speaking", "playing"):
+            return await self.broadcast_ha({
+                "type": "play_state", "id": rid, "outcome": "busy", "error": "Speaker is busy.",
+            })
+        default_chime = bool(self.board_status["chime"])
+        entry = {
+            "ws": target_ws, "ha_ws": ha_ws, "sent_start": False,
+            "stopped": False, "stop_ev": threading.Event(), "task": None,
+        }
+        self._ha_plays[rid] = entry
+        entry["task"] = self._spawn_ha(self._stream_ha_media(
+            entry, target_ws, rid, url, bool(m.get("announce", True)),
+            default_chime if m.get("chime") is None else bool(m.get("chime")),
+        ))
+
+    async def _handle_ha_stop(self, ha_ws, m):
+        for rid, entry in list(self._ha_plays.items()):
+            entry["stopped"] = True
+            entry["stop_ev"].set()
+            task = entry.get("task")
+            if task is not None and not task.done():
+                task.cancel()
+            if entry["sent_start"]:
+                await self._send_ws(entry["ws"], {"type": "play_stop", "id": rid})
+
+    @staticmethod
+    def _pump_media_http(url, stop_ev, loop, queue):
+        def _put(item):
+            if not loop.is_closed():
+                asyncio.run_coroutine_threadsafe(queue.put(item), loop).result()
+
+        try:
+            opener = urllib.request.build_opener(_NoRedirectHandler())
+            req = urllib.request.Request(url, method="GET")
+            with opener.open(req, timeout=HA_MEDIA_TIMEOUT) as resp:
+                if getattr(resp, "status", 200) >= 400:
+                    _put(("Media HTTP %d." % resp.status,))
+                    return
+                total = 0
+                while not stop_ev.is_set():
+                    data = resp.read(32768)
+                    if not data:
+                        break
+                    total += len(data)
+                    if total > HA_MEDIA_MAX_BYTES:
+                        _put(("Media exceeds 32 MB limit.",))
+                        return
+                    _put(data)
+            if not stop_ev.is_set():
+                _put(None)
+        except Exception as e:
+            if not stop_ev.is_set():
+                with contextlib.suppress(Exception):
+                    _put(("Media fetch failed (%s)." % type(e).__name__,))
+
+    async def _stream_ha_media(self, entry, target_ws, rid, url, announce, chime):
+        loop = asyncio.get_running_loop()
+        queue, err_box = asyncio.Queue(maxsize=16), [None]
+        stop_ev = entry["stop_ev"]
+        proc = pump_fut = feed_task = stderr_task = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *self.ffmpeg_cmd, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            pump_fut = loop.run_in_executor(None, self._pump_media_http, url, stop_ev, loop, queue)
+
+            async def _feed():
+                try:
+                    while True:
+                        item = await queue.get()
+                        if item is None:
+                            break
+                        if isinstance(item, tuple):
+                            err_box[0] = item[0]
+                            break
+                        if proc.stdin is not None:
+                            proc.stdin.write(item)
+                            await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    if proc.stdin is not None:
+                        with contextlib.suppress(Exception):
+                            proc.stdin.close()
+
+            feed_task = asyncio.create_task(_feed())
+            stderr_task = asyncio.create_task(proc.stderr.read())
+            carry = b""
+            while not entry["stopped"]:
+                chunk = await proc.stdout.read(HA_PCM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                buf = carry + chunk
+                even_len = len(buf) & ~1
+                carry = buf[even_len:]
+                if even_len == 0:
+                    continue
+                if not entry["sent_start"]:
+                    entry["sent_start"] = True
+                    await target_ws.send(json.dumps({
+                        "type": "play_start", "id": rid, "chime": bool(chime), "announce": bool(announce),
+                    }))
+                await target_ws.send(json.dumps({
+                    "type": "play_chunk", "id": rid, "pcm_b64": base64.b64encode(buf[:even_len]).decode(),
+                }))
+            await asyncio.gather(pump_fut, feed_task, return_exceptions=True)
+            stderr_bytes = await stderr_task
+            rc = await proc.wait()
+            if entry["stopped"]:
+                if not entry["sent_start"]:
+                    self._ha_plays.pop(rid, None)
+                    await self.broadcast_ha({"type": "play_state", "id": rid, "outcome": "stopped"})
+            elif err_box[0] or rc != 0 or not entry["sent_start"]:
+                detail = stderr_bytes.decode("utf-8", "replace").strip()[:200] if stderr_bytes else ""
+                err = err_box[0] or detail or "Media playback failed."
+                if entry["sent_start"]:
+                    await self._send_ws(target_ws, {"type": "play_stop", "id": rid})
+                self._ha_plays.pop(rid, None)
+                if self.board_status["board_online"] and self.board_status["state"] == "playing":
+                    self.board_status["state"] = "idle"
+                    await self.broadcast_ha({"type": "state", "state": "idle"})
+                await self.broadcast_ha({"type": "play_state", "id": rid, "outcome": "failed", "error": err})
+            else:
+                await target_ws.send(json.dumps({"type": "play_end", "id": rid}))
+        except asyncio.CancelledError:
+            if entry["stopped"] and not entry["sent_start"]:
+                self._ha_plays.pop(rid, None)
+                await self.broadcast_ha({"type": "play_state", "id": rid, "outcome": "stopped"})
+        except Exception as e:
+            self._ha_plays.pop(rid, None)
+            await self.broadcast_ha({
+                "type": "play_state", "id": rid, "outcome": "failed",
+                "error": "Media failed (%s)." % type(e).__name__,
+            })
+        finally:
+            stop_ev.set()
+            while not queue.empty():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+            for t in (feed_task, stderr_task):
+                if t is not None and not t.done():
+                    t.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await t
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+            if pump_fut is not None and not pump_fut.done():
+                with contextlib.suppress(Exception):
+                    await pump_fut
 
     async def handle_home(self, ws, m):
         t0 = time.monotonic()
@@ -2249,8 +2764,18 @@ class Hub:
     async def serve_client(self, ws):
         try:
             hello = json.loads(await asyncio.wait_for(ws.recv(), 10))
+            if not isinstance(hello, dict) or hello.get("type") != "hello":
+                await ws.close(1008, "bad token")
+                return
+            if hello.get("client") == HA_CLIENT_NAME:
+                ha_tok = self.ha_bridge.token if self.ha_bridge is not None else ""
+                if not ha_tok or not hmac.compare_digest(str(hello.get("token", "")), ha_tok):
+                    await ws.close(1008, "bad token")
+                    return
+                await self._serve_ha_client(ws)
+                return
             token = Path(TOKEN_FILE).read_text().strip()
-            if hello.get("type") != "hello" or not hmac.compare_digest(str(hello.get("token", "")), token):
+            if not hmac.compare_digest(str(hello.get("token", "")), token):
                 await ws.close(1008, "bad token")
                 return
         except Exception:
@@ -2267,15 +2792,66 @@ class Hub:
         finally:
             self.disconnected(ws)
 
+    async def _serve_ha_client(self, ws):
+        self.ha_clients.add(ws)
+        try:
+            await ws.send(json.dumps(self.ha_snapshot()))
+            async for raw in ws:
+                msg = json.loads(raw)
+                if isinstance(msg, dict):
+                    await self.on_ha_message(ws, msg)
+        except Exception as e:
+            log("ha client: %r" % e)
+        finally:
+            self.ha_clients.discard(ws)
+
     def connected(self, ws, hello):
         self.clients.add(ws)
         if hello.get("starts") is True:
             self.speakers[ws] = True
+        is_speaker = hello.get("home_play") is True or hello.get("starts") is True
+        if is_speaker:
+            self.ha_boards[ws] = {
+                "home_play": hello.get("home_play") is True,
+                "starts": hello.get("starts") is True,
+            }
+            delta = self._apply_board_fields(hello, board_online=True, default_idle=True)
+            if self.ha_clients:
+                self._spawn_ha(self.broadcast_ha({"type": "state", **delta}))
         log("client %s connected%s" % (hello.get("client") or "?", ", takes starts" if ws in self.speakers else ""))
 
     def disconnected(self, ws):
         self.clients.discard(ws)
         self.speakers.pop(ws, None)
+        was_ha_board = self.ha_boards.pop(ws, None) is not None
+        for rid, pending in list(self._ha_starts.items()):
+            if pending[0] is ws and not pending[1].done():
+                pending[1].set_result({"outcome": "failed", "error": "ReSpeaker board is offline."})
+        for rid, pending in list(self._ha_sets.items()):
+            if pending[0] is ws and not pending[1].done():
+                pending[1].set_result({"ok": False, "error": "ReSpeaker board is offline."})
+        for rid, entry in list(self._ha_plays.items()):
+            if entry["ws"] is ws:
+                self._ha_plays.pop(rid, None)
+                entry["stop_ev"].set()
+                task = entry.get("task")
+                if task is not None and not task.done():
+                    task.cancel()
+                if self.ha_clients:
+                    self._spawn_ha(self.broadcast_ha({
+                        "type": "play_state", "id": rid, "outcome": "no_speaker", "error": "ReSpeaker board is offline.",
+                    }))
+        if was_ha_board and not self.ha_boards:
+            self.board_status["board_online"] = False
+            self.board_status["state"] = "offline"
+            had_sensor = bool(self.board_status["speech"] or self.board_status["az"] is not None)
+            self.board_status["speech"] = False
+            self.board_status["az"] = None
+            if self.ha_clients:
+                off = {"type": "state", "board_online": False, "state": "offline"}
+                if had_sensor:
+                    off.update({"speech": False, "az": None})
+                self._spawn_ha(self.broadcast_ha(off))
         if self.starts is not None:
             self.starts.on_disconnect(ws)
         self.end_session(ws)
@@ -2292,7 +2868,9 @@ async def serve():
     elif unread:
         unread += " cannot be read"
     home_cfg, home_unread = configured_home()
-    hub = Hub(HomeAssistant(HA_URL_FILE), dot=dot, wake=configured_wake(dot), bridge=bridge, starts=limits, home=home_cfg)
+    ha_bridge_cfg, ha_bridge_unread = configured_ha_bridge()
+    hub = Hub(HomeAssistant(HA_URL_FILE), dot=dot, wake=configured_wake(dot), bridge=bridge, starts=limits,
+              home=home_cfg, ha_bridge=ha_bridge_cfg)
     host, port = LISTEN.rsplit(":", 1)
     async with websockets.serve(hub.serve_client, host, int(port), max_size=2**20):
         watch = attend = None
@@ -2303,16 +2881,19 @@ async def serve():
                 log("Frank starts: %s; starts off" % unread)
             if home_unread:
                 log("Home: %s cannot be read; home off" % home_unread)
-            log("rsp-hub: listening on %s; agents %s; calendars %d; home %s; Dot %s; wake %s; Frank bridge %s; Frank starts %s" % (
+            if ha_bridge_unread:
+                log("HA bridge: %s cannot be read; HA bridge off" % ha_bridge_unread)
+            log("rsp-hub: listening on %s; agents %s; calendars %d; home %s; ha_bridge %s; Dot %s; wake %s; Frank bridge %s; Frank starts %s" % (
                 LISTEN, " ".join(a.name for a in hub.agents), len(CALENDARS), "on" if hub.home_on() else "off",
-                "on" if hub.dot else "off", wake,
+                "on" if hub.ha_bridge else "off", "on" if hub.dot else "off", wake,
                 ("on, Cairn fallback %s" % ("on" if FRANK_FALLBACK and dot else "off")) if bridge else "off",
                 "on" if hub.starts else "off"))
             attend = asyncio.create_task(hub.starts.attend()) if hub.starts else None
             await hub.keep_gathering()
         finally:
             await hub.stop_wake()
-            for task in [watch, attend, *hub._home_tasks]:
+            await hub.close()
+            for task in [watch, attend]:
                 if task is not None:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)

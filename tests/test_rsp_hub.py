@@ -3328,3 +3328,402 @@ def test_home_live_schema_floors_unassigned_orphaned_and_group_sweep(monkeypatch
     ha.calls.clear()
     res, verdict, count = ctrl.execute(ha, {"mode": "act", "domain": "light", "action": "turn_off", "area": "upper loft"})
     assert verdict == "ok" and count == 1 and ha.calls[-1][1]["entity_id"] == "light.loft_sconce"
+
+
+
+# ---- Home Assistant integration bridge (RESPEAKER-65) -----------------------------------
+def test_ha_bridge_settings_fail_closed_and_serve_log(monkeypatch, tmp_path, capsys):
+    pytest.importorskip("websockets")
+    H = load_hub(monkeypatch, tmp_path, HUB_LISTEN="127.0.0.1:0")
+    env_text = (HUB.parent / "rsp-hub.env").read_text().splitlines()
+    documented = {l.split("=", 1)[0] for l in env_text if l.startswith("HUB_HA_") and "=" in l}
+    assert documented == {"HUB_HA_URL_FILE", "HUB_HA_CLIENT_TOKEN_FILE", "HUB_HA_ROOM_SENSORS",
+                          "HUB_HA_START_QUIET", "HUB_HA_MEDIA_ORIGIN"}
+
+    assert H.configured_ha_bridge(environ={}) == (None, None)
+    empty_tok = tmp_path / "empty-ha-token"
+    empty_tok.write_text(" \n")
+    assert H.configured_ha_bridge(environ={"HUB_HA_CLIENT_TOKEN_FILE": str(tmp_path / "missing")}) == (None, "HUB_HA_CLIENT_TOKEN_FILE")
+    assert H.configured_ha_bridge(environ={"HUB_HA_CLIENT_TOKEN_FILE": str(empty_tok)}) == (None, "HUB_HA_CLIENT_TOKEN_FILE")
+
+    ha_tok = tmp_path / "ha-token"
+    ha_tok.write_text("ha-secret\n")
+    for k, bad in (
+        ("HUB_HA_ROOM_SENSORS", "2"),
+        ("HUB_HA_START_QUIET", "22:00-22:00"),
+        ("HUB_HA_START_QUIET", "25:00-07:00"),
+        ("HUB_HA_MEDIA_ORIGIN", "ftp://127.0.0.1:8123"),
+        ("HUB_HA_MEDIA_ORIGIN", "http://user:pw@127.0.0.1:8123"),
+        ("HUB_HA_MEDIA_ORIGIN", "http://127.0.0.1:8123/path"),
+    ):
+        assert H.configured_ha_bridge(environ={"HUB_HA_CLIENT_TOKEN_FILE": str(ha_tok), k: bad}) == (None, k)
+
+    cfg, err_name = H.configured_ha_bridge(environ={
+        "HUB_HA_CLIENT_TOKEN_FILE": str(ha_tok),
+        "HUB_HA_ROOM_SENSORS": "1",
+        "HUB_HA_START_QUIET": "13:00-15:00",
+        "HUB_HA_MEDIA_ORIGIN": "https://127.0.0.1:8123/",
+    })
+    assert err_name is None and cfg.token == "ha-secret" and cfg.room_sensors is True
+    assert cfg.quiet == (13 * 60, 15 * 60) and cfg.media_origin == ("https", "127.0.0.1", 8123)
+    cfg_no_q, _ = H.configured_ha_bridge(environ={"HUB_HA_CLIENT_TOKEN_FILE": str(ha_tok), "HUB_HA_START_QUIET": ""})
+    assert cfg_no_q.quiet is None
+
+    for extra, state, warn in (
+        ({}, "off", []),
+        ({"HUB_HA_CLIENT_TOKEN_FILE": str(ha_tok)}, "on", []),
+        ({"HUB_HA_CLIENT_TOKEN_FILE": str(tmp_path / "missing")}, "off",
+         ["HA bridge: HUB_HA_CLIENT_TOKEN_FILE cannot be read; HA bridge off"]),
+    ):
+        H2 = load_hub(monkeypatch, tmp_path, HUB_LISTEN="127.0.0.1:0", **extra)
+        monkeypatch.setattr(H2, "HomeAssistant", lambda url_file: object())
+        monkeypatch.setattr(H2.Hub, "keep_gathering", lambda hub: asyncio.sleep(0))
+        asyncio.run(asyncio.wait_for(H2.serve(), 10))
+        lines = capsys.readouterr().err.splitlines()
+        start, = [l for l in lines if l.startswith("rsp-hub: listening on")]
+        assert ("; ha_bridge %s;" % state) in start
+        assert [l for l in lines if l.startswith("HA bridge:")] == warn
+
+
+def test_ha_bridge_token_separation_snapshot_and_state_deltas(monkeypatch, tmp_path):
+    websockets = pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+    H = load_hub(monkeypatch, tmp_path)
+    ha_tok = tmp_path / "ha-token"
+    ha_tok.write_text("ha-secret\n")
+    cfg, err = H.configured_ha_bridge(environ={"HUB_HA_CLIENT_TOKEN_FILE": str(ha_tok)})
+    assert err is None
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [], ha_bridge=cfg)
+    off_hub = H.Hub(ha=None, agents=[], tips=lambda f: [], ha_bridge=None)
+
+    async def main():
+        try:
+            async with serve(hub.serve_client, "127.0.0.1", 0) as s1, serve(off_hub.serve_client, "127.0.0.1", 0) as s2:
+                u1 = "ws://127.0.0.1:%d" % s1.sockets[0].getsockname()[1]
+                u2 = "ws://127.0.0.1:%d" % s2.sockets[0].getsockname()[1]
+                for url, hello in (
+                    (u1, {"type": "hello", "token": "sesame", "client": "ha-rsp-voice"}),
+                    (u1, {"type": "hello", "token": "ha-secret", "client": "board"}),
+                    (u2, {"type": "hello", "token": "ha-secret", "client": "ha-rsp-voice"}),
+                ):
+                    async with websockets.connect(url) as bad:
+                        await bad.send(json.dumps(hello))
+                        with pytest.raises(websockets.exceptions.ConnectionClosed) as exc:
+                            await asyncio.wait_for(bad.recv(), 5)
+                        assert exc.value.rcvd is not None and exc.value.rcvd.code == 1008
+
+                async with websockets.connect(u1) as ha_ws:
+                    await ha_ws.send(json.dumps({"type": "hello", "token": "ha-secret", "client": "ha-rsp-voice"}))
+                    snap = json.loads(await asyncio.wait_for(ha_ws.recv(), 5))
+                    assert snap == {
+                        "type": "snapshot", "board_online": False, "state": "offline",
+                        "models": [], "default_model": None, "mute": False, "chime": True,
+                        "gain": 0.6, "room_sensors": False, "speech": False, "az": None,
+                    }
+                    async with websockets.connect(u1) as brd:
+                        await brd.send(json.dumps({
+                            "type": "hello", "token": "sesame", "client": "board", "home_play": True, "starts": True,
+                            "models": ["m1", "m2"], "default_model": "m1", "mute": False, "chime": False, "gain": 0.9,
+                        }))
+                        assert json.loads(await asyncio.wait_for(brd.recv(), 5))["type"] == "prefetch"
+                        assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5)) == {
+                            "type": "state", "board_online": True, "state": "idle",
+                            "models": ["m1", "m2"], "default_model": "m1", "mute": False, "chime": False, "gain": 0.65,
+                        }
+                        await hub.broadcast({"type": "nudge", "text": "only board"})
+                        assert json.loads(await asyncio.wait_for(brd.recv(), 5))["type"] == "nudge"
+                        await brd.send(json.dumps({"type": "board_state", "state": "listening", "mute": True}))
+                        assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5)) == {
+                            "type": "state", "board_online": True, "state": "listening", "mute": True,
+                        }
+                    assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5)) == {
+                        "type": "state", "board_online": False, "state": "offline",
+                    }
+                    async with websockets.connect(u1) as brd2:
+                        await brd2.send(json.dumps({"type": "hello", "token": "sesame", "client": "board", "home_play": True}))
+                        await asyncio.wait_for(brd2.recv(), 5)
+                        assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5)) == {
+                            "type": "state", "board_online": True, "state": "idle",
+                        }
+        finally:
+            await hub.close()
+            await off_hub.close()
+
+    asyncio.run(main())
+
+
+def _wav_bytes(samples=3200, rate=16000):
+    import io
+    import wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"\x01\x02" * samples)
+    return buf.getvalue()
+
+
+def test_ha_bridge_media_ssrf_allowlist_and_streaming(monkeypatch, tmp_path):
+    import http.server
+    import socketserver
+    websockets = pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+    H = load_hub(monkeypatch, tmp_path)
+    ha_tok = tmp_path / "ha-token"
+    ha_tok.write_text("ha-secret\n")
+    ha_url = tmp_path / "ha-url"
+    ha_url.write_text("http://127.0.0.1:9583/mcp\n")
+
+    cfg_url, err = H.configured_ha_bridge(ha_url_file=ha_url, environ={"HUB_HA_CLIENT_TOKEN_FILE": str(ha_tok)})
+    assert err is None
+    hub_url = H.Hub(ha=H.HomeAssistant(ha_url), agents=[], tips=lambda f: [], ha_bridge=cfg_url)
+    assert hub_url.is_allowed_media_url("http://127.0.0.1:8123/api/tts_proxy/t.wav") is True
+    assert hub_url.is_allowed_media_url("http://127.0.0.1:9583/media/x.wav") is True
+    for bad in (
+        "http://192.0.2.50:8123/a.wav", "http://example.com:8123/a.wav",
+        "https://127.0.0.1:8123/a.wav", "http://127.0.0.1:8124/a.wav",
+        "file:///etc/passwd", "http://user:pw@127.0.0.1:8123/a.wav", "not-a-url",
+    ):
+        assert hub_url.is_allowed_media_url(bad) is False
+
+    routes = {"/ok.wav": (200, _wav_bytes(samples=2000, rate=22050)), "/empty.wav": (200, b""), "/missing.wav": (404, b"no")}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/redir.wav":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:8123/ok.wav")
+                self.end_headers()
+                return
+            code, body = routes.get(self.path, (404, b""))
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    srv = Server(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = "http://127.0.0.1:%d" % srv.server_port
+        cfg, _ = H.configured_ha_bridge(environ={"HUB_HA_CLIENT_TOKEN_FILE": str(ha_tok), "HUB_HA_MEDIA_ORIGIN": base})
+        ff_cmd = None if shutil.which("ffmpeg") else (sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()[44:])")
+        hub = H.Hub(ha=None, agents=[], tips=lambda f: [], ha_bridge=cfg, ffmpeg_cmd=ff_cmd)
+        async def main():
+            try:
+                async with serve(hub.serve_client, "127.0.0.1", 0) as s:
+                    u = "ws://127.0.0.1:%d" % s.sockets[0].getsockname()[1]
+                    async with websockets.connect(u) as ha_ws:
+                        await ha_ws.send(json.dumps({"type": "hello", "token": "ha-secret", "client": "ha-rsp-voice"}))
+                        assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5))["type"] == "snapshot"
+                        async with websockets.connect(u) as s_only:
+                            await s_only.send(json.dumps({"type": "hello", "token": "sesame", "client": "b", "starts": True}))
+                            await asyncio.wait_for(s_only.recv(), 5)
+                            assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5))["board_online"] is True
+                            await ha_ws.send(json.dumps({"type": "ha_play", "id": "p0", "url": base + "/ok.wav"}))
+                            assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5))["outcome"] == "no_speaker"
+                        assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5))["board_online"] is False
+
+                        async with websockets.connect(u) as brd:
+                            await brd.send(json.dumps({"type": "hello", "token": "sesame", "client": "board", "home_play": True}))
+                            assert json.loads(await asyncio.wait_for(brd.recv(), 5))["type"] == "prefetch"
+                            assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5))["board_online"] is True
+
+                            for pid, url in (("bad1", "http://192.0.2.50:8123/a.wav"), ("bad2", base + "/redir.wav"),
+                                             ("bad3", base + "/missing.wav"), ("bad4", base + "/empty.wav")):
+                                await ha_ws.send(json.dumps({"type": "ha_play", "id": pid, "url": url}))
+                                msg = json.loads(await asyncio.wait_for(ha_ws.recv(), 5))
+                                assert msg["type"] == "play_state" and msg["id"] == pid and msg["outcome"] == "failed"
+
+                            await ha_ws.send(json.dumps({"type": "ha_play", "id": "p1", "url": base + "/ok.wav", "announce": True, "chime": False}))
+                            assert json.loads(await asyncio.wait_for(brd.recv(), 5)) == {"type": "play_start", "id": "p1", "chime": False, "announce": True}
+                            chunks = []
+                            while True:
+                                fm = json.loads(await asyncio.wait_for(brd.recv(), 5))
+                                if fm["type"] == "play_chunk":
+                                    raw = base64.b64decode(fm["pcm_b64"])
+                                    assert len(raw) % 2 == 0 and len(raw) > 0
+                                    chunks.append(raw)
+                                else:
+                                    assert fm == {"type": "play_end", "id": "p1"}
+                                    break
+                            assert sum(map(len, chunks)) > 0
+                            await brd.send(json.dumps({"type": "play_result", "id": "p1", "outcome": "playing"}))
+                            got = [json.loads(await asyncio.wait_for(ha_ws.recv(), 5)) for _ in range(2)]
+                            assert {"type": "state", "state": "playing"} in got
+                            assert {"type": "play_state", "id": "p1", "outcome": "playing"} in got
+                            await ha_ws.send(json.dumps({"type": "ha_play", "id": "p2", "url": base + "/ok.wav"}))
+                            assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5))["outcome"] == "busy"
+                            await ha_ws.send(json.dumps({"type": "ha_stop", "id": "st1"}))
+                            assert json.loads(await asyncio.wait_for(brd.recv(), 5)) == {"type": "play_stop", "id": "p1"}
+                            await brd.send(json.dumps({"type": "play_result", "id": "p1", "outcome": "stopped"}))
+                            done = [json.loads(await asyncio.wait_for(ha_ws.recv(), 5)) for _ in range(2)]
+                            assert {"type": "state", "state": "idle"} in done
+                            assert {"type": "play_state", "id": "p1", "outcome": "stopped"} in done
+
+                            await ha_ws.send(json.dumps({"type": "ha_play", "id": "p3", "url": base + "/ok.wav"}))
+                            assert json.loads(await asyncio.wait_for(brd.recv(), 5))["type"] == "play_start"
+                            while json.loads(await asyncio.wait_for(brd.recv(), 5))["type"] == "play_chunk":
+                                pass
+                            await brd.send(json.dumps({"type": "play_result", "id": "p3", "outcome": "played"}))
+                            assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5)) == {"type": "play_state", "id": "p3", "outcome": "played"}
+            finally:
+                await hub.close()
+
+        asyncio.run(main())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_ha_bridge_start_quiet_isolation_set_clamp_and_room_sensors(monkeypatch, tmp_path):
+    websockets = pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+    H = load_hub(monkeypatch, tmp_path)
+    ha_tok = tmp_path / "ha-token"
+    ha_tok.write_text("ha-secret\n")
+    sock = tmp_path / "bridge.sock"
+    clock = [datetime.datetime(2026, 12, 4, 23, 15).astimezone()]
+
+    cfg_off, _ = H.configured_ha_bridge(environ={"HUB_HA_CLIENT_TOKEN_FILE": str(ha_tok), "HUB_HA_START_QUIET": "22:00-07:00"})
+    hub_q = H.Hub(ha=None, agents=[], tips=lambda f: [], bridge=H.FrankBridge(str(sock)),
+                  starts=H.StartLimits(per_day=1), ha_bridge=cfg_off, now_fn=lambda: clock[0])
+
+    async def main_q():
+        try:
+            async with serve(hub_q.serve_client, "127.0.0.1", 0) as s:
+                u = "ws://127.0.0.1:%d" % s.sockets[0].getsockname()[1]
+                async with websockets.connect(u) as ha_ws, websockets.connect(u) as brd:
+                    await ha_ws.send(json.dumps({"type": "hello", "token": "ha-secret", "client": "ha-rsp-voice"}))
+                    assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5))["room_sensors"] is False
+                    await brd.send(json.dumps({"type": "hello", "token": "sesame", "client": "board", "home_play": True, "starts": True}))
+                    await asyncio.wait_for(brd.recv(), 5)
+                    assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5))["board_online"] is True
+
+                    # Quiet hours block at 23:15 and 06:30 without touching board
+                    for hh, mm in ((23, 15), (6, 30)):
+                        clock[0] = datetime.datetime(2026, 12, 5, hh, mm).astimezone()
+                        await ha_ws.send(json.dumps({"type": "ha_start", "id": "q%d" % hh, "text": "Hello"}))
+                        assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5))["outcome"] == "not_now"
+
+                    # Daytime 14:00 succeeds and is isolated from Frank's re/counters
+                    clock[0] = datetime.datetime(2026, 12, 5, 14, 0).astimezone()
+                    await ha_ws.send(json.dumps({"type": "ha_start", "id": "hs1", "text": "Dinner ready", "prompt": "Short", "listen": False, "expires_in": 20}))
+                    b_start = json.loads(await asyncio.wait_for(brd.recv(), 5))
+                    assert b_start == {"type": "start", "id": "hs1", "from": "home", "text": "Dinner ready",
+                                       "prompt": "Short", "listen": False, "expires_in": 20}
+                    await brd.send(json.dumps({"type": "start_result", "id": "hs1", "outcome": "speaking"}))
+                    assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5)) == {"type": "start_state", "id": "hs1", "outcome": "speaking"}
+                    await brd.send(json.dumps({"type": "session", "state": "open", "start": "hs1"}))
+                    assert hub_q.starts.counted == [] and hub_q.starts.spoken == {}
+
+                    # ha_set clamps 0.9 -> 0.65 and rejects invalid gain; room_activity dropped when ROOM_SENSORS=0
+                    await ha_ws.send(json.dumps({"type": "ha_set", "id": "badg", "gain": True}))
+                    assert json.loads(await asyncio.wait_for(ha_ws.recv(), 5)) == {"type": "set_ack", "id": "badg", "ok": False, "error": "Invalid gain."}
+                    await ha_ws.send(json.dumps({"type": "ha_set", "id": "g1", "gain": 0.9, "mute": True}))
+                    assert json.loads(await asyncio.wait_for(brd.recv(), 5)) == {"type": "board_set", "id": "g1", "mute": True, "gain": 0.65}
+                    await brd.send(json.dumps({"type": "board_set_ack", "id": "g1", "ok": True}))
+                    got = [json.loads(await asyncio.wait_for(ha_ws.recv(), 5)) for _ in range(2)]
+                    assert {"type": "set_ack", "id": "g1", "ok": True} in got
+                    assert {"type": "state", "board_online": True, "mute": True, "gain": 0.65} in got
+
+                    await brd.send(json.dumps({"type": "room_activity", "speech": True, "az": 120, "text": "secret"}))
+                    await ha_ws.send(json.dumps({"type": "ha_set", "id": "g2", "chime": False}))
+                    assert json.loads(await asyncio.wait_for(brd.recv(), 5)) == {"type": "board_set", "id": "g2", "chime": False}
+                    await brd.send(json.dumps({"type": "board_set_ack", "id": "g2", "ok": True}))
+                    assert [json.loads(await asyncio.wait_for(ha_ws.recv(), 5)) for _ in range(2)]  # no speech/az arrived
+                    assert hub_q.board_status["speech"] is False and hub_q.board_status["az"] is None
+        finally:
+            await hub_q.close()
+
+    asyncio.run(main_q())
+
+
+def test_ha_bridge_room_sensors_enabled_and_rsp_voice_client_wire(monkeypatch, tmp_path):
+    websockets = pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+    client_path = Path(__file__).resolve().parents[1] / "ha" / "custom_components" / "rsp_voice" / "client.py"
+    spec = importlib.util.spec_from_file_location("rsp_voice_client_test", str(client_path))
+    cmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cmod)
+
+    H = load_hub(monkeypatch, tmp_path)
+    ha_tok = tmp_path / "ha-token"
+    ha_tok.write_text("ha-secret\n")
+    cfg, err = H.configured_ha_bridge(environ={"HUB_HA_CLIENT_TOKEN_FILE": str(ha_tok), "HUB_HA_ROOM_SENSORS": "1"})
+    assert err is None
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [], ha_bridge=cfg,
+                now_fn=lambda: datetime.datetime(2026, 12, 5, 14, 0).astimezone())
+
+    class WsAdapter:
+        def __init__(self, ws):
+            self._ws = ws
+
+        async def send_json(self, payload):
+            await self._ws.send(json.dumps(payload))
+
+        async def recv_json(self):
+            try:
+                return json.loads(await self._ws.recv())
+            except websockets.exceptions.ConnectionClosed as e:
+                if e.rcvd is not None and e.rcvd.code == 1008:
+                    raise cmod.RspVoiceAuthError("bad token") from e
+                raise cmod.RspVoiceConnectionError(str(e)) from e
+
+        async def close(self):
+            await self._ws.close()
+
+    async def ws_connect(url):
+        return WsAdapter(await websockets.connect(url))
+
+    async def main():
+        try:
+            async with serve(hub.serve_client, "127.0.0.1", 0) as s:
+                u = "ws://127.0.0.1:%d" % s.sockets[0].getsockname()[1]
+                client = cmod.RspVoiceClient(u, "ha-secret", ws_connect=ws_connect, command_timeout=5.0, start_timeout=5.0)
+                await client.async_connect()
+                try:
+                    assert client.hub_connected is True and client.board_online is False and client.room_sensors is True
+                    async with websockets.connect(u) as brd:
+                        await brd.send(json.dumps({"type": "hello", "token": "sesame", "client": "board",
+                                                   "home_play": True, "starts": True, "models": ["m1"]}))
+                        await asyncio.wait_for(brd.recv(), 5)
+                        for _ in range(40):
+                            if client.entity_available:
+                                break
+                            await asyncio.sleep(0.02)
+                        assert client.entity_available and client.models == ["m1"]
+
+                        await brd.send(json.dumps({"type": "room_activity", "speech": True, "az": 270, "text": "private"}))
+                        for _ in range(40):
+                            if client.speech is True and client.az == 270:
+                                break
+                            await asyncio.sleep(0.02)
+                        assert client.speech is True and client.az == 270
+
+                        async def board_echo():
+                            m1 = json.loads(await asyncio.wait_for(brd.recv(), 5))
+                            assert m1["type"] == "board_set" and m1["gain"] == 0.65 and m1["chime"] is False
+                            await brd.send(json.dumps({"type": "board_set_ack", "id": m1["id"], "ok": True}))
+                            m2 = json.loads(await asyncio.wait_for(brd.recv(), 5))
+                            assert m2["type"] == "start" and m2["from"] == "home" and m2["text"] == "Check stove"
+                            await brd.send(json.dumps({"type": "start_result", "id": m2["id"], "outcome": "speaking"}))
+
+                        bt = asyncio.create_task(board_echo())
+                        assert (await client.async_set(gain=0.9, chime=False))["ok"] is True
+                        assert client.gain == 0.65 and client.chime is False
+                        assert (await client.async_start("Check stove", listen=True))["outcome"] == "speaking"
+                        await bt
+                finally:
+                    await client.async_stop_client()
+        finally:
+            await hub.close()
+
+    asyncio.run(main())
