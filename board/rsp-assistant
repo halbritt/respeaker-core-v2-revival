@@ -603,7 +603,7 @@ class HubLink:
             raise RuntimeError("Home Assistant is not reachable right now.")
         args = args or {}
         mode = "act" if args.get("mode") == "act" else "query"
-        norm = lambda k: " ".join(str(args.get(k) or "").split())[:200]
+        norm = lambda k: " ".join(("" if args.get(k) is None or isinstance(args.get(k), bool) else str(args.get(k))).split())[:200]
         domain, action, target, area, value = (
             norm("domain"), norm("action"), norm("target"), norm("area"), norm("value"))
         if not domain:

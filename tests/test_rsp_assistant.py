@@ -751,6 +751,7 @@ def converse_with_frank(monkeypatch, tmp_path, on_text, on_response, hub_delay, 
             task.cancel()
             for t in reactions + hub.tasks:
                 t.cancel()
+            await asyncio.gather(task, *reactions, *hub.tasks, return_exceptions=True)
 
     monkeypatch.setenv("PATH", f"{fake_aplay(tmp_path)}{os.pathsep}{os.environ['PATH']}")
     A = load(monkeypatch, tmp_path, ASSIST_TAP=tap.addr, ASSIST_WARM_S="0", ASSIST_SEARCH="0", **env)
@@ -1834,6 +1835,19 @@ def test_home_tool_fake_ws_query_act_and_errors(monkeypatch, tmp_path):
         assert ws.sent[-1]["toolResponse"]["functionResponses"][0]["response"] == {
             "error": "No matching lights.", "scheduling": "WHEN_IDLE"}
 
+        # numeric 0 is preserved in normalization while booleans/None collapse to ""
+        task = asyncio.create_task(s.tool(ws, {"id": "7", "name": "home", "args": {
+            "mode": "act", "domain": "light", "action": "brightness", "target": "desk", "area": False, "value": 0}}))
+        for _ in range(50):
+            if hub.ws.sent:
+                break
+            await asyncio.sleep(0.01)
+        sent_msg = hub.ws.sent.pop(0)
+        assert sent_msg["value"] == "0" and sent_msg["area"] == ""
+        rid = sent_msg["id"]
+        hub.home_waiting.pop(rid).set_result({"type": "home_reply", "id": rid, "text": "Desk light off."})
+        await task
+
     asyncio.run(exercise())
 
 
@@ -1912,6 +1926,7 @@ def converse_with_home(monkeypatch, tmp_path, on_text, on_response, hub, **env):
             task.cancel()
             for t in reactions + hub.tasks:
                 t.cancel()
+            await asyncio.gather(task, *reactions, *hub.tasks, return_exceptions=True)
 
     monkeypatch.setenv("PATH", f"{fake_aplay(tmp_path)}{os.pathsep}{os.environ['PATH']}")
     A = load(monkeypatch, tmp_path, ASSIST_TAP=tap.addr, ASSIST_WARM_S="0", ASSIST_SEARCH="0", **env)
@@ -2018,6 +2033,7 @@ def test_home_disconnect_and_prefetch_reset(monkeypatch, tmp_path):
             assert not link.ha_ready
             assert link.home_waiting == {} and link.waiting == {}
             task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(main())
 
