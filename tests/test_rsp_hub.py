@@ -3900,3 +3900,223 @@ def test_ha_bridge_corrupt_large_media_no_queue_deadlock(monkeypatch, tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_home_climate_and_room_domains_across_rooms_and_unaread(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    ha = HomeFakeHA()
+    ha.floors = [{"floor_id": "main", "name": "Main", "areas": [
+        {"area_id": "study", "name": "Study", "aliases": [], "floor_id": "main"},
+        {"area_id": "north_hall", "name": "North Hall", "aliases": [], "floor_id": "main"},
+        {"area_id": "east_parlor", "name": "East Parlor", "aliases": [], "floor_id": "main"},
+    ]}]
+    ha.unassigned_areas = []
+    ha.entities = [
+        {"entity_id": "light.study_lamp", "friendly_name": "Study Lamp", "state": "off", "area": "Study", "aliases": []},
+        {"entity_id": "climate.crest_north", "friendly_name": "Crest Thermostat", "state": "heat", "area": "North Hall", "aliases": []},
+        {"entity_id": "climate.crest_east", "friendly_name": "Crest Thermostat", "state": "cool", "area": "East Parlor", "aliases": []},
+        {"entity_id": "climate.breeze", "friendly_name": "Breeze Unit", "state": "heat_cool", "area": None, "aliases": []},
+        {"entity_id": "fan.hall_fan", "friendly_name": "Hall Fan", "state": "off", "area": None, "aliases": []},
+        {"entity_id": "humidifier.east_mist", "friendly_name": "Mist Unit", "state": "on", "area": "East Parlor", "aliases": []},
+        {"entity_id": "person.alex", "friendly_name": "Alex", "state": "home", "area": None, "aliases": []},
+        {"entity_id": "person.sam", "friendly_name": "Sam", "state": "not_home", "area": None, "aliases": []},
+        {"entity_id": "weather.forecast_home", "friendly_name": "Forecast", "state": "sunny", "area": None, "aliases": []},
+        {"entity_id": "weather.forecast_dup", "friendly_name": "Forecast", "state": "sunny", "area": None, "aliases": []},
+    ]
+    ha.exposed = {e["entity_id"]: {"conversation": True} for e in ha.entities}
+    ha.states = {
+        "climate.crest_north": {"state": "heat", "attributes": {"current_temperature": 68, "temperature": 70}},
+        "climate.crest_east": {"state": "cool", "attributes": {"current_temperature": 74, "temperature": 72}},
+        "climate.breeze": {"state": "heat_cool", "attributes": {"current_temperature": 71, "temperature": 71}},
+        "humidifier.east_mist": {"state": "on", "attributes": {}},
+        "person.alex": {"state": "home", "attributes": {}},
+        "person.sam": {"state": "not_home", "attributes": {}},
+        "weather.forecast_home": {"state": "sunny", "attributes": {"temperature": 62}},
+        "weather.forecast_dup": {"state": "sunny", "attributes": {"temperature": 62}},
+    }
+    policy, err = H.configured_home({"HUB_HOME": "1", "HUB_HOME_AREA": "Study"})
+    assert err is None
+    ctrl = H.HomeControl(policy)
+    ctrl.refresh(ha)
+    ha.calls.clear()
+
+    # Multi-climate across rooms + un-area'd listed with (Room) & temps for empty/generic targets
+    for target in ("", "thermostats", "climate devices"):
+        res, verdict, count = ctrl.execute(ha, {"mode": "query", "domain": "climate", "target": target})
+        assert verdict == "ok" and count == 3
+        txt = res["text"]
+        assert "Crest Thermostat (North Hall) is heat, currently 68, set to 70" in txt
+        assert "Crest Thermostat (East Parlor) is cool, currently 74, set to 72" in txt
+        assert "Breeze Unit is heat cool, currently 71, set to 71" in txt
+
+    # Roomless act across multiple climate entities clarifies with (Room) and does 0 service calls
+    ha.calls.clear()
+    res, verdict, _ = ctrl.execute(ha, {"mode": "act", "domain": "climate", "action": "set_temperature", "value": 70})
+    assert verdict == "clarify_target" and "Crest Thermostat (North Hall)" in res["text"]
+    assert "Crest Thermostat (East Parlor)" in res["text"] and ha.calls == []
+
+    # Targeted room + generic domain word actuates only that room's thermostat
+    res, verdict, _ = ctrl.execute(ha, {"mode": "act", "domain": "climate", "action": "set_temperature",
+                                            "target": "north hall thermostat", "value": 69})
+    assert verdict == "ok" and ha.calls[-1][1]["entity_id"] == "climate.crest_north"
+
+    # Single climate outside default room: query lists it with (Room), roomless act asks Which room?
+    ha_one = HomeFakeHA()
+    ha_one.floors, ha_one.unassigned_areas, ha_one.states = ha.floors, [], ha.states
+    ha_one.entities = [e for e in ha.entities if e["entity_id"] in ("light.study_lamp", "climate.crest_north")]
+    ha_one.exposed = {e["entity_id"]: {"conversation": True} for e in ha_one.entities}
+    ctrl1 = H.HomeControl(policy)
+    ctrl1.refresh(ha_one)
+    ha_one.calls.clear()
+    res1, v1, _ = ctrl1.execute(ha_one, {"mode": "query", "domain": "climate"})
+    assert v1 == "ok" and "Crest Thermostat (North Hall)" in res1["text"]
+    ha_one.calls.clear()
+    res_act, v_act, _ = ctrl1.execute(ha_one, {"mode": "act", "domain": "climate", "action": "set_temperature", "value": 70})
+    assert v_act == "clarify_area" and res_act == {"text": "Which room?"} and ha_one.calls == []
+
+    # Fan un-area'd, humidifier in another room, person generic nouns, duplicate weather
+    res_f, vf, _ = ctrl.execute(ha, {"mode": "query", "domain": "fan"})
+    assert vf == "ok" and "Hall Fan" in res_f["text"]
+    ha.calls.clear()
+    res_fa, vfa, _ = ctrl.execute(ha, {"mode": "act", "domain": "fan", "action": "turn_on"})
+    assert vfa == "ok" and ha.calls[-1][1]["entity_id"] == "fan.hall_fan"
+    res_h, vh, _ = ctrl.execute(ha, {"mode": "query", "domain": "humidifier"})
+    assert vh == "ok" and "Mist Unit (East Parlor)" in res_h["text"]
+    for pt in ("everyone", "who is home"):
+        res_p, vp, _ = ctrl.execute(ha, {"mode": "query", "domain": "person", "target": pt})
+        assert vp == "ok" and "Alex is home" in res_p["text"] and "Sam is not home" in res_p["text"]
+    res_w, vw, _ = ctrl.execute(ha, {"mode": "query", "domain": "weather"})
+    assert vw == "ok" and res_w["text"] == "Forecast is sunny, 62 degrees."
+
+
+def test_home_lock_queries_and_unmatched_suggestions(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    ha = HomeFakeHA()
+    ha.floors = [{"floor_id": "main", "name": "Main", "areas": [
+        {"area_id": "study", "name": "Study", "aliases": [], "floor_id": "main"},
+        {"area_id": "front_entry", "name": "Front Entry", "aliases": [], "floor_id": "main"},
+        {"area_id": "east_parlor", "name": "East Parlor", "aliases": [], "floor_id": "main"},
+        {"area_id": "porch", "name": "Porch", "aliases": [], "floor_id": "main"},
+    ]}]
+    ha.unassigned_areas = []
+    ha.entities = [
+        {"entity_id": "lock.acme_bolt_x1", "friendly_name": "Acme Bolt X1", "state": "locked", "area": "East Parlor", "aliases": []},
+        {"entity_id": "lock.porch_bolt", "friendly_name": "Porch Bolt", "state": "unlocked", "area": None, "aliases": []},
+        {"entity_id": "light.garden_light", "friendly_name": "Garden Light", "state": "on", "area": "Study", "aliases": []},
+        {"entity_id": "media_player.porch_speaker", "friendly_name": "Porch Speaker", "state": "playing", "area": None, "aliases": []},
+    ]
+    ha.exposed = {
+        "lock.acme_bolt_x1": {"conversation": False},
+        "lock.porch_bolt": {"conversation": False},
+        "light.garden_light": {"conversation": True},
+        "media_player.porch_speaker": {"conversation": True},
+    }
+    ha.states = {
+        "lock.acme_bolt_x1": {"state": "locked", "attributes": {}},
+        "lock.porch_bolt": {"state": "unlocked", "attributes": {}},
+    }
+    policy, err = H.configured_home({"HUB_HOME": "1", "HUB_HOME_AREA": "Study"})
+    assert err is None
+    ctrl = H.HomeControl(policy)
+    ctrl.refresh(ha)
+
+    for q in ({"mode": "query", "domain": "lock"}, {"mode": "query", "domain": "lock", "target": "locks"}):
+        res, v, c = ctrl.execute(ha, q)
+        assert v == "ok" and c == 2
+        assert "Acme Bolt X1 (East Parlor) is locked" in res["text"]
+        assert "Porch Bolt is unlocked" in res["text"]
+
+    for target in ("the acme bolt", "east parlor lock"):
+        res, v, c = ctrl.execute(ha, {"mode": "query", "domain": "lock", "target": target})
+        assert v == "ok" and c == 1 and res["text"] == "Acme Bolt X1 (East Parlor) is locked."
+
+    for q, label in (
+        ({"mode": "query", "domain": "lock", "area": "front entry"}, "front entry"),
+        ({"mode": "query", "domain": "lock", "target": "front entry lock"}, "front entry lock"),
+        ({"mode": "query", "domain": "lock", "area": "front entry", "target": "front entry lock"}, "front entry lock"),
+    ):
+        res, v, _ = ctrl.execute(ha, q)
+        assert v == "ok" and res["text"].startswith("No lock matched %s; in Home Assistant: " % label)
+        assert "Acme Bolt X1 (East Parlor) is locked" in res["text"] and "Porch Bolt is unlocked" in res["text"]
+
+    # Interior substring "den" must NOT match "Garden Light", while un-area'd "Porch Speaker" matches area="porch"
+    ha.calls.clear()
+    res_den, v_den, _ = ctrl.execute(ha, {"mode": "act", "domain": "light", "action": "turn_off", "target": "den light"})
+    assert v_den == "not_found" and ha.calls == []
+    res_sp, v_sp, _ = ctrl.execute(ha, {"mode": "act", "domain": "media_player", "action": "pause", "area": "porch"})
+    assert v_sp == "ok" and ha.calls[-1][1]["entity_id"] == "media_player.porch_speaker"
+
+    ha.calls.clear()
+    for bad in (
+        {"mode": "act", "domain": "lock", "action": "unlock", "target": "the acme bolt"},
+        {"mode": "act", "domain": "lock", "action": "lock", "target": "porch bolt"},
+        {"mode": "act", "domain": "", "action": "open", "target": "lock.acme_bolt_x1"},
+    ):
+        res, v, _ = ctrl.execute(ha, bad)
+        assert v == "denied_lock"
+    assert ha.calls == []
+
+
+def test_home_partial_catalog_and_transient_error_resilience(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    ha = HomeFakeHA()
+    ha.floors = [{"floor_id": "main", "name": "Main", "areas": [
+        {"area_id": "study", "name": "Study", "aliases": [], "floor_id": "main"},
+        {"area_id": "east_parlor", "name": "East Parlor", "aliases": [], "floor_id": "main"},
+    ]}]
+    ha.unassigned_areas = []
+    ha.entities = [
+        {"entity_id": "light.study_lamp", "friendly_name": "Study Lamp", "state": "on", "area": "Study", "aliases": []},
+        {"entity_id": "climate.crest_north", "friendly_name": "Crest Thermostat", "state": "heat", "area": "East Parlor", "aliases": []},
+    ]
+    ha.states = {
+        "climate.crest_north": {"state": "heat", "attributes": {"current_temperature": 68, "temperature": 70}},
+        "lock.acme_bolt_x1": {"state": "locked", "attributes": {}},
+    }
+    mode = {"lock_partial": True, "climate_raise": False, "expose_lock": False}
+    orig_call = ha.call
+
+    def wrapped_call(name, args):
+        if name == "ha_search":
+            dom = args.get("domain_filter")
+            if dom == "lock" and mode["lock_partial"]:
+                ha.calls.append((name, args))
+                return {"partial": True, "entities": []}
+            if dom == "lock" and mode["expose_lock"]:
+                return {"entities": [{"entity_id": "lock.acme_bolt_x1", "friendly_name": "Acme Bolt X1",
+                                      "state": "locked", "area": "East Parlor", "aliases": []}]}
+            if dom == "climate" and mode["climate_raise"]:
+                raise RuntimeError("transient climate search error")
+        return orig_call(name, args)
+
+    ha.call = wrapped_call
+    ctrl = H.HomeControl(H.configured_home({"HUB_HOME": "1", "HUB_HOME_AREA": "Study"})[0])
+    ctrl.refresh(ha)
+    assert "lock" in ctrl.catalog.incomplete_domains
+
+    # Subsequent query on incomplete lock domain refreshes on demand and succeeds
+    mode["lock_partial"] = False
+    mode["expose_lock"] = True
+    res, v, _ = ctrl.execute(ha, {"mode": "query", "domain": "lock"})
+    assert v == "ok" and "Acme Bolt X1 (East Parlor) is locked" in res["text"]
+    assert "lock" not in ctrl.catalog.incomplete_domains
+
+    # Transient per-domain exception preserves prior climate entities and marks climate incomplete
+    mode["climate_raise"] = True
+    ctrl.refresh(ha)
+    assert "climate" in ctrl.catalog.incomplete_domains
+    assert any(e.entity_id == "climate.crest_north" for e in ctrl.catalog.entities)
+    mode["climate_raise"] = False
+    res_c, vc, _ = ctrl.execute(ha, {"mode": "query", "domain": "climate"})
+    assert vc == "ok" and "Crest Thermostat (East Parlor)" in res_c["text"]
+    assert "climate" not in ctrl.catalog.incomplete_domains
+
+    # Non-partial empty domain older than 5s also triggers on-demand refresh
+    ctrl2 = H.HomeControl(H.configured_home({"HUB_HOME": "1", "HUB_HOME_AREA": "Study"})[0])
+    mode["expose_lock"] = False
+    ctrl2.refresh(ha)
+    assert not any(e.domain == "lock" for e in ctrl2.catalog.entities)
+    ctrl2.catalog.built_at -= 6.0
+    mode["expose_lock"] = True
+    res2, v2, _ = ctrl2.execute(ha, {"mode": "query", "domain": "lock"})
+    assert v2 == "ok" and "Acme Bolt X1 (East Parlor) is locked" in res2["text"]

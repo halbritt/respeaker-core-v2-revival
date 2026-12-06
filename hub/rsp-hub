@@ -1234,6 +1234,47 @@ def clean_spoken(text, limit=400):
         s = s[:limit - 3].rstrip() + "..."
     return s
 
+HOME_DOMAIN_NOUNS = {
+    "light": frozenset({"light", "lights", "lighting"}),
+    "climate": frozenset({
+        "climate", "climates", "climate device", "climate devices",
+        "thermostat", "thermostats", "hvac", "heater", "heaters",
+        "ac", "air conditioner", "air conditioners", "heating", "cooling",
+    }),
+    "fan": frozenset({"fan", "fans"}),
+    "humidifier": frozenset({"humidifier", "humidifiers"}),
+    "media_player": frozenset({"media player", "media players", "speaker", "speakers", "media"}),
+    "lock": frozenset({"lock", "locks", "door lock", "door locks", "smart lock", "smart locks", "deadbolt", "deadbolts"}),
+    "sensor": frozenset({"sensor", "sensors"}),
+    "binary_sensor": frozenset({"binary sensor", "binary sensors"}),
+    "weather": frozenset({"weather", "forecast"}),
+    "person": frozenset({"person", "persons", "people", "everyone", "anyone", "anybody", "who", "who is home", "home"}),
+    "todo": frozenset({"todo", "todos", "list", "lists", "todo list", "todo lists"}),
+    "scene": frozenset({"scene", "scenes"}),
+    "script": frozenset({"script", "scripts"}),
+}
+HOME_TARGET_STOPWORDS = frozenset({
+    "the", "a", "an", "my", "our", "this", "that", "status", "state",
+    "of", "for", "check", "is", "are", "all", "every", "any",
+})
+HOME_ARTICLES = ("the ", "a ", "an ", "my ", "our ")
+
+def _stem(w):
+    if len(w) >= 5 and w.endswith("es") and w[:-2].endswith(("ch", "sh", "ss", "x", "z")):
+        return w[:-2]
+    if len(w) >= 4 and w.endswith("s") and not w.endswith("ss"):
+        return w[:-1]
+    return w
+
+def _tok_match(tw, cw):
+    return tw == cw or _stem(tw) == _stem(cw) or (len(tw) >= 4 and cw.startswith(tw))
+
+def _strip_article(text):
+    for art in HOME_ARTICLES:
+        if text.startswith(art):
+            return text[len(art):].strip()
+    return text
+
 class HomePolicy:
     """Validated settings for Home Assistant control and queries (HUB_HOME_*)."""
 
@@ -1329,25 +1370,49 @@ class HomeEntity:
         self.exposed = exposed
         self.is_group = is_group
         obj = entity_id.split(".", 1)[1] if "." in entity_id else entity_id
-        self._exact = {entity_id.lower(), obj.lower(), norm_key(friendly_name)} | {norm_key(a) for a in aliases if a}
+        nobj = norm_key(obj)
+        naliases = [norm_key(a) for a in aliases if a]
+        self._exact = {entity_id.lower(), obj.lower(), nobj, norm_key(friendly_name)} | set(naliases)
+        self._name_tokens = set(norm_key(friendly_name).split()) | set(nobj.split())
+        for na in naliases:
+            self._name_tokens.update(na.split())
+        self._area_tokens = set(norm_key(area_name).split()) if area_name else set()
+        self._domain_tokens = set(norm_key(domain).split())
+        for n in HOME_DOMAIN_NOUNS.get(domain, ()):
+            self._domain_tokens.update(n.split())
 
     def match_score(self, target_norm):
-        if target_norm in self._exact:
+        stripped = _strip_article(target_norm)
+        if target_norm in self._exact or (stripped and stripped in self._exact):
+            return 3
+        twords = [w for w in target_norm.split() if w not in HOME_TARGET_STOPWORDS]
+        if not twords:
+            return 0
+        specific = [w for w in twords if not any(_tok_match(w, dw) for dw in self._domain_tokens)]
+        name_dom = self._name_tokens | self._domain_tokens
+        if (all(any(_tok_match(w, cw) for cw in name_dom) for w in twords) and (
+            all(any(_tok_match(w, cw) for cw in self._name_tokens) for w in specific)
+            if specific else any(any(_tok_match(w, cw) for cw in self._name_tokens) for w in twords)
+        )) or (
+            not specific and len(stripped) >= 4 and any(stripped in c.split() for c in self._exact)
+        ):
             return 2
-        twords = target_norm.split()
-        for candidate in self._exact:
-            cwords = candidate.split()
-            if twords and all(any(cw == tw or tw in cw for cw in cwords) for tw in twords):
-                return 1
-            if target_norm in candidate:
+        if self._area_tokens and specific:
+            all_toks = name_dom | self._area_tokens
+            na_toks = self._name_tokens | self._area_tokens
+            if all(any(_tok_match(w, cw) for cw in all_toks) for w in twords) and all(
+                any(_tok_match(w, cw) for cw in na_toks) for w in specific
+            ):
                 return 1
         return 0
 
 class HomeCatalog:
-    def __init__(self, areas, area_labels, entities):
+    def __init__(self, areas, area_labels, entities, incomplete_domains=frozenset(), built_at=0.0):
         self.areas = areas              # normalized slug/name/alias -> canonical area key
         self.area_labels = area_labels  # canonical area key -> display name
         self.entities = entities        # tuple of HomeEntity
+        self.incomplete_domains = frozenset(incomplete_domains)
+        self.built_at = float(built_at)
 
 class HomeControl:
     """Allowlisted Home Assistant state queries and actions over ha-mcp."""
@@ -1392,13 +1457,28 @@ class HomeControl:
              | ({"switch"} if self.policy.switches else set())
              | ({"script"} if self.policy.scripts else set())) - HOME_HARD_DENY_DOMAINS
         )
-        seen_ids, entities = set(), []
+        with self._lock:
+            prev = self.catalog
+        seen_ids, entities, incomplete = set(), [], set()
         for dom in domains:
-            res = ha.call("ha_search", {
-                "domain_filter": dom, "include_hidden": False, "limit": 200,
-                "result_fields": ["entity_id", "friendly_name", "state", "area", "aliases", "is_group"],
-            }) or {}
-            for row in res.get("entities", []):
+            try:
+                res = ha.call("ha_search", {
+                    "domain_filter": dom, "include_hidden": False, "limit": 200,
+                    "result_fields": ["entity_id", "friendly_name", "state", "area", "aliases", "is_group"],
+                })
+                if not isinstance(res, dict) or res.get("success") is False or (
+                    res.get("partial") and not res.get("entities")
+                ):
+                    raise RuntimeError("incomplete domain")
+            except Exception:
+                incomplete.add(dom)
+                if prev is not None:
+                    for pe in prev.entities:
+                        if pe.domain == dom and pe.entity_id not in seen_ids:
+                            seen_ids.add(pe.entity_id)
+                            entities.append(pe)
+                continue
+            for row in res.get("entities") or []:
                 eid = str(row.get("entity_id") or "").strip().lower()
                 if not eid or "." not in eid or eid in seen_ids:
                     continue
@@ -1430,7 +1510,7 @@ class HomeControl:
                 entities.append(HomeEntity(eid, edom, fname, str(row.get("state") or ""), akey, aname,
                                            aliases, exposed, bool(row.get("is_group"))))
         with self._lock:
-            self.catalog = HomeCatalog(areas, area_labels, tuple(entities))
+            self.catalog = HomeCatalog(areas, area_labels, tuple(entities), incomplete, time.monotonic())
 
     def _allowed_domains(self, mode):
         extra = ({"switch"} if self.policy.switches else set()) | ({"script"} if self.policy.scripts else set())
@@ -1471,8 +1551,22 @@ class HomeControl:
         return non_group if non_group else hits
 
     @staticmethod
-    def _clarify_target(hits):
-        names = [e.friendly_name for e in hits[:4]]
+    def _display_name(e, peers=(), default_area_key=None, explicit_area=False):
+        if not e.area_name:
+            return e.friendly_name
+        if set(norm_key(e.area_name).split()).issubset(set(norm_key(e.friendly_name).split())):
+            return e.friendly_name
+        dup_name = sum(1 for x in peers if norm_key(x.friendly_name) == norm_key(e.friendly_name)) > 1
+        multi_area = len({x.area_key for x in peers if x.area_key is not None}) > 1
+        other_room = (not explicit_area and default_area_key is not None
+                      and e.area_key is not None and e.area_key != default_area_key)
+        if dup_name or multi_area or other_room:
+            return "%s (%s)" % (e.friendly_name, e.area_name)
+        return e.friendly_name
+
+    @classmethod
+    def _clarify_target(cls, hits, default_area_key=None, explicit_area=False):
+        names = [cls._display_name(e, hits, default_area_key, explicit_area) for e in hits[:4]]
         if len(names) == 2:
             return clean_spoken("Which one: %s or %s?" % (names[0], names[1]))
         return clean_spoken("Which one: %s, or %s?" % (", ".join(names[:-1]), names[-1]))
@@ -1481,58 +1575,115 @@ class HomeControl:
         pool = [e for e in cat.entities if (not domain or e.domain == domain) and (
             mode == "query" or e.exposed or e.entity_id in self.policy.switches or e.entity_id in self.policy.scripts)]
         pre_area_pool = list(pool)
+        dkey = cat.areas.get(norm_key(self.policy.area)) if self.policy.area else None
+        explicit_area = False
         tnorm, anorm = norm_key(target), norm_key(area)
-        if domain in ("light", "fan") and tnorm in ("all", domain, domain + "s", "all " + domain + "s"):
-            if not any(e.match_score(tnorm) == 2 for e in pool):
+        tclean = " ".join(w for w in tnorm.split() if w not in HOME_TARGET_STOPWORDS)
+        dom_nouns = HOME_DOMAIN_NOUNS.get(domain, set())
+        if tnorm and (not tclean or tclean in ("device", "devices", "entity", "entities")
+                      or tclean in dom_nouns or tnorm in dom_nouns):
+            if not (any(e.match_score(tnorm) == 3 for e in pre_area_pool)
+                    and any(e.match_score(tnorm) != 3 for e in pre_area_pool)):
                 tnorm = ""
         whole = anorm in ("all", "everywhere", "whole home", "whole house", "all rooms")
+        meta = {"unmatched": None, "default_area_key": dkey, "explicit_area": False}
+        def _unmatched_pool(label):
+            fb = [e for e in pre_area_pool if not e.is_group] or pre_area_pool
+            if mode == "query" and domain not in ("switch", "script", "scene", "") and 1 <= len(fb) <= 5:
+                meta["unmatched"] = clean_spoken(label)
+                return fb
+            return None
+
+        def _area_target_label():
+            nt = norm_key(target)
+            if not nt or nt in anorm or not tnorm:
+                return area if not target or nt in anorm else "%s %s" % (area, target)
+            if anorm in nt:
+                return target
+            return "%s %s" % (area, target)
+
         if anorm and not whole:
             akey = cat.areas.get(anorm)
-            if akey is None:
-                return None, ("not_found", "I couldn't find that room in Home Assistant.")
-            pool = [e for e in pool if e.area_key == akey]
+            if akey is not None:
+                area_pool = [e for e in pool if e.area_key == akey]
+                if area_pool:
+                    pool, explicit_area = area_pool, True
+                    meta["explicit_area"] = True
+                else:
+                    combined = " ".join(x for x in (anorm, tnorm) if x)
+                    hits = self._pick_matches(pre_area_pool, combined) if combined else []
+                    if hits and (mode == "query" or all(e.area_key is None for e in hits)):
+                        if (mode == "act" and len(hits) > 1) or len(hits) > 5:
+                            return None, ("clarify_target", self._clarify_target(hits, dkey, False)), None
+                        return hits, None, meta
+                    if (fb := _unmatched_pool(_area_target_label())) is not None:
+                        return fb, None, meta
+                    pool = []
+            else:
+                combined = " ".join(x for x in (anorm, tnorm) if x)
+                hits = self._pick_matches(pre_area_pool, combined) if combined else []
+                if hits and (mode == "query" or all(e.area_key is None for e in hits)):
+                    if (mode == "act" and len(hits) > 1) or len(hits) > 5:
+                        return None, ("clarify_target", self._clarify_target(hits, dkey, False)), None
+                    return hits, None, meta
+                if (fb := _unmatched_pool(_area_target_label())) is not None:
+                    return fb, None, meta
+                return None, ("not_found", "I couldn't find that room in Home Assistant."), None
         elif not anorm and not whole and not tnorm:
             if domain == "todo" and len(pool) == 1:
-                return pool, None
+                return pool, None, meta
             if domain in HOME_ROOM_DOMAINS or (not domain and any(e.domain in HOME_ROOM_DOMAINS for e in pool)):
                 if self.policy.area:
-                    dkey = cat.areas.get(norm_key(self.policy.area))
                     if dkey is None:
-                        return None, ("not_found", "Default home room was not found.")
-                    pool = [e for e in pool if e.area_key == dkey]
-                    if not pool and domain == "climate" and len(pre_area_pool) == 1 and pre_area_pool[0].area_key is None:
-                        return pre_area_pool, None
-                elif len({e.area_key for e in pool if e.area_key is not None}) > 1:
-                    return None, ("clarify_area", "Which room?")
+                        return None, ("not_found", "Default home room was not found."), None
+                    room_pool = [e for e in pool if e.area_key == dkey]
+                    if mode == "query":
+                        if domain in ("climate", "humidifier", "fan") and len(pre_area_pool) <= 6:
+                            pool = pre_area_pool
+                        else:
+                            pool = room_pool if room_pool else pre_area_pool
+                    elif room_pool:
+                        pool = room_pool
+                    elif domain in ("climate", "fan", "humidifier") and len(pre_area_pool) == 1 and pre_area_pool[0].area_key is None:
+                        return pre_area_pool, None, meta
+                    elif pre_area_pool:
+                        cands = [e for e in pre_area_pool if not self._is_sweep_excluded(e)]
+                        non_group = [e for e in cands if not e.is_group]
+                        cands = non_group if non_group else cands
+                        if 2 <= len(cands) <= 4:
+                            return None, ("clarify_target", self._clarify_target(cands, dkey, False)), None
+                        if len(cands) >= 1:
+                            return None, ("clarify_area", "Which room?"), None
+                        pool = []
+                elif mode == "act" and len({e.area_key for e in pool if e.area_key is not None}) > 1:
+                    return None, ("clarify_area", "Which room?"), None
         if mode == "act" and not tnorm and (
             domain in ("scene", "script") or any(e.domain in ("scene", "script") for e in pool)
         ):
             if len(pool) >= 2:
-                return None, ("clarify_target", self._clarify_target(pool))
-            return None, ("clarify_target", "Which %s?" % (domain or "item"))
+                return None, ("clarify_target", self._clarify_target(pool, dkey, explicit_area)), None
+            return None, ("clarify_target", "Which %s?" % (domain or "item")), None
         if tnorm:
             hits = self._pick_matches(pool, tnorm)
-            if not hits and domain == "climate" and not anorm and not whole and tnorm in (
-                "thermostat", "climate", "hvac", "heater", "ac"
-            ):
-                if len(pool) == 1:
-                    hits = pool
-                elif len(pre_area_pool) == 1 and pre_area_pool[0].area_key is None:
-                    hits = pre_area_pool
+            if not hits and not anorm and not whole and pool is not pre_area_pool:
+                hits = self._pick_matches(pre_area_pool, tnorm)
             if not hits:
-                return None, ("not_found", "I couldn't find a matching device.")
+                if (fb := _unmatched_pool(target)) is not None:
+                    return fb, None, meta
+                return None, ("not_found", "I couldn't find a matching device."), None
             if len(hits) > 1 and not anorm and not whole and self.policy.area:
-                dkey = cat.areas.get(norm_key(self.policy.area))
                 narrowed = [e for e in hits if dkey is not None and e.area_key == dkey]
-                if narrowed:
+                if narrowed and (mode == "act" or len(hits) > 5):
                     hits = narrowed
             if len(hits) > 1:
-                return None, ("clarify_target", self._clarify_target(hits))
-            return hits, None
+                if mode == "query" and len(hits) <= 5:
+                    return hits, None, meta
+                return None, ("clarify_target", self._clarify_target(hits, dkey, explicit_area)), None
+            return hits, None, meta
         swept = [e for e in pool if not self._is_sweep_excluded(e)]
         non_group = [e for e in swept if not e.is_group]
         swept = non_group if non_group else swept
-        return (swept, None) if swept else (None, ("not_found", "I couldn't find any matching devices."))
+        return (swept, None, meta) if swept else (None, ("not_found", "I couldn't find any matching devices."), None)
 
     @staticmethod
     def _light_data(value):
@@ -1723,22 +1874,25 @@ class HomeControl:
         return str(st.get("state") or "unknown"), (st.get("attributes") or {})
 
     @classmethod
-    def _format_one(cls, e, state, attrs):
+    def _format_one(cls, e, state, attrs, label=None):
+        name = label or e.friendly_name
         if e.domain == "climate":
             cur, tgt = attrs.get("current_temperature"), attrs.get("temperature")
-            parts = ["%s is %s" % (e.friendly_name, state.replace("_", " "))]
+            parts = ["%s is %s" % (name, state.replace("_", " "))]
             if cur is not None:
                 parts.append("currently %s" % cur)
             if tgt is not None:
                 parts.append("set to %s" % tgt)
             return ", ".join(parts) + "."
+        if e.domain == "weather" and attrs.get("temperature") is not None:
+            return "%s is %s, %s degrees." % (name, state.replace("_", " "), attrs["temperature"])
         if e.domain == "light" and state == "on" and isinstance(attrs.get("brightness"), (int, float)):
             pct = round(attrs["brightness"] * 100 / 255)
-            return "%s is on at %d percent." % (e.friendly_name, pct)
-        return "%s is %s." % (e.friendly_name, state.replace("_", " "))
+            return "%s is on at %d percent." % (name, pct)
+        return "%s is %s." % (name, state.replace("_", " "))
 
-    def _query(self, ha, entities):
-        if len(entities) == 1 and entities[0].domain == "todo":
+    def _query(self, ha, entities, unmatched=None, default_area_key=None, explicit_area=False):
+        if not unmatched and len(entities) == 1 and entities[0].domain == "todo":
             e = entities[0]
             res = ha.call("ha_get_todo", {"entity_id": e.entity_id}) or {}
             items = [str(it.get("summary") or "").strip() for it in res.get("items", [])
@@ -1746,17 +1900,34 @@ class HomeControl:
             if not items:
                 return clean_spoken("%s is empty." % e.friendly_name)
             return clean_spoken("On %s: %s." % (e.friendly_name, ", ".join(items[:10])))
-        states = []
+        states, seen_weather = [], set()
         for e in entities[:10]:
             raw = ha.call("ha_get_state", {"entity_id": e.entity_id}) or {}
-            states.append((e, *self._state_of(raw, e.entity_id)))
+            st, attrs = self._state_of(raw, e.entity_id)
+            if e.domain == "weather":
+                sig = (norm_key(e.friendly_name), st, attrs.get("temperature"))
+                if sig in seen_weather:
+                    continue
+                seen_weather.add(sig)
+            states.append((e, st, attrs))
+        peers = [e for e, _, _ in states]
+        labels = [self._display_name(e, peers, default_area_key, explicit_area) for e in peers]
+        prefix = ("No %s matched %s; in Home Assistant: " % (
+            entities[0].domain.replace("_", " "), unmatched[:80])) if unmatched else ""
         if len(states) == 1:
-            return clean_spoken(self._format_one(*states[0]))
+            return clean_spoken(prefix + self._format_one(*states[0], label=labels[0]))
+        rich = (any(e.domain in ("climate", "weather", "lock", "person", "humidifier") for e in peers)
+                or len({e.area_key for e in peers if e.area_key is not None}) > 1)
+        if rich:
+            body = "; ".join(self._format_one(e, s, a, label=lbl).rstrip(".")
+                             for (e, s, a), lbl in zip(states, labels)) + "."
+            return clean_spoken(prefix + body)
         vals = {s for _, s, _ in states}
         if len(vals) == 1:
             only = next(iter(vals)).replace("_", " ")
-            return clean_spoken("All %d are %s." % (len(states), only))
-        return clean_spoken("; ".join("%s is %s" % (e.friendly_name, s.replace("_", " ")) for e, s, _ in states))
+            return clean_spoken(prefix + ("All %d are %s." % (len(states), only)))
+        return clean_spoken(prefix + "; ".join("%s is %s" % (lbl, s.replace("_", " "))
+                                              for (_, s, _), lbl in zip(states, labels)))
 
     def _act(self, ha, domain, action, entities, value):
         if len({e.domain for e in entities}) > 1:
@@ -1805,17 +1976,27 @@ class HomeControl:
             return {"error": blocked[1]}, blocked[0], 0
         with self._lock:
             cat = self.catalog
-        if cat is None:
+        need_refresh = (
+            cat is None or (
+                domain and domain not in ("switch", "script") and (
+                    domain in cat.incomplete_domains or (
+                        not any(e.domain == domain for e in cat.entities)
+                        and (time.monotonic() - cat.built_at) >= 5.0
+                    )
+                )
+            )
+        )
+        if need_refresh:
             self.refresh(ha)
             with self._lock:
                 cat = self.catalog
-        entities, issue = self._resolve(cat, mode, domain, target, area)
+        entities, issue, meta = self._resolve(cat, mode, domain, target, area)
         if issue is not None:
             verdict, sentence = issue
             key = "text" if verdict.startswith("clarify_") else "error"
             return {key: sentence}, verdict, 0
         if mode == "query":
-            return {"text": self._query(ha, entities)}, "ok", len(entities)
+            return {"text": self._query(ha, entities, **(meta or {}))}, "ok", len(entities)
         try:
             spoken, err = self._act(ha, domain, action, entities, value)
         except ValueError:

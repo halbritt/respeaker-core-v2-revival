@@ -819,8 +819,9 @@ history; pass their words. Say in a few words that you are checking with Frank, 
 takes some seconds and sometimes about a minute, and when the answer arrives say it in your own
 words. Use home for home devices (lights, climate, fans, humidifier, speakers, scenes,
 scripts, shopping or todo lists) and home state questions (locks, sensors, temperature, who is
-home); omit area when no room was named and pass area="all" only when the person explicitly asked
-for all rooms, everywhere, or the whole home, then speak the result in a few natural words. When
+home); pass target when a specific device or name was spoken, omit area when no room was named, and
+pass area="all" only when the person explicitly asked for all rooms, everywhere, or what devices the
+home has, then speak the result in a few natural words. When
 the person says goodbye or that they are done, say a brief goodbye and call end_conversation."""
 
 # Said through the voice at a quiet moment when Frank has not answered after FRANK_SLOW seconds.
@@ -894,11 +895,11 @@ TOOLS = [{"functionDeclarations": [
                     "description": "Action or query (e.g. turn_on, turn_off, toggle, set, "
                                    "add_item, complete_item, pause, play, set_volume, or state)"},
          "target": {"type": "STRING",
-                    "description": "Specific device, lamp, thermostat, sensor, or list name if "
-                                   "spoken; omit for room-wide"},
+                    "description": "Specific device, lamp, thermostat, lock, sensor, or list name if "
+                                   "spoken; omit when asking about all devices of a kind"},
          "area": {"type": "STRING",
-                  "description": "Spoken room name; pass \"all\" ONLY if the person explicitly "
-                                 "asked for all rooms or everywhere; omit when they mean the "
+                  "description": "Spoken room name; pass \"all\" when the person asks for all rooms, "
+                                 "everywhere, or what devices the home has; omit when they mean the "
                                  "current room"},
          "value": {"type": "STRING",
                    "description": "Optional brightness %, temperature, Kelvin e.g. 2700K, color, "

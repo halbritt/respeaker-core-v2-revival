@@ -64,6 +64,13 @@ class StandInHaMcp:
         self.service_calls: list[dict[str, Any]] = []
         self.todo_calls: list[dict[str, Any]] = []
         self.todo_items: list[dict[str, str]] = [{"summary": "coffee beans", "status": "needs_action"}]
+        self._floors: list[dict[str, Any]] = [
+            {"floor_id": "main", "areas": [
+                {"area_id": "kitchen", "name": "Kitchen", "aliases": ["cooking"]}]},
+        ]
+        self._unassigned_areas: list[dict[str, Any]] = [
+            {"area_id": "study", "name": "Study Zone", "aliases": ["study"]},
+        ]
         self.states: dict[str, tuple[str, dict[str, Any]]] = {
             "light.study_desk": ("off", {}),
             "light.study_lamp": ("off", {}),
@@ -148,9 +155,8 @@ class StandInHaMcp:
         if name == "ha_list_floors_areas":
             return {
                 "success": True,
-                "floors": [{"floor_id": "main", "areas": [
-                    {"area_id": "kitchen", "name": "Kitchen", "aliases": ["cooking"]}]}],
-                "unassigned_areas": [{"area_id": "study", "name": "Study Zone", "aliases": ["study"]}],
+                "floors": self._floors,
+                "unassigned_areas": self._unassigned_areas,
                 "orphaned_areas": [],
             }
         if name == "ha_get_entity":
@@ -322,6 +328,7 @@ def run_e2e_chain(
     gemini: ScriptedGemini,
     *,
     with_frank: bool = False,
+    setup_mcp=None,
     **env: str,
 ) -> E2EChain:
     """Wire real board/rsp-assistant <-> real hub/rsp-hub <-> real rsp_voice integration."""
@@ -329,6 +336,8 @@ def run_e2e_chain(
     from websockets.asyncio.server import serve
 
     mcp = StandInHaMcp()
+    if setup_mcp is not None:
+        setup_mcp(mcp)
     media = StandInMediaServer(make_wav_bytes())
     mcp_url_file = tmp_path / "ha-mcp-url"
     mcp_url_file.write_text(mcp.url + "\n")
@@ -503,7 +512,7 @@ def test_e2e_direction_a_home_control_and_safety_gates(monkeypatch: pytest.Monke
     assert resps[0]["result"] == "Turned on 2 lights."
     assert resps[1]["result"] == "Set Thermostat."
     assert "oats" in resps[2]["result"]
-    assert "Front Door is locked." == resps[3]["result"]
+    assert "Front Door (Kitchen) is locked." == resps[3]["result"]
     assert "lock actions are not allowed" in resps[4]["error"].lower()
     assert "not allowed" in resps[5]["error"].lower() or "error" in resps[5]
 
@@ -696,3 +705,99 @@ def test_e2e_controls_volume_clamp_mute_and_opt_in_room_telemetry(
         assert "private canary words" not in "\n".join(chain.hub_logs)
 
     run_e2e_chain(monkeypatch, tmp_path / "on", script_on, gemini_on, HUB_HA_ROOM_SENSORS="1")
+
+
+def test_e2e_cross_room_climate_and_named_lock_queries(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Scenario 6: default room lacks climate/lock -> cross-room climate query/clarify & named lock queries."""
+    def setup_mcp(mcp: StandInHaMcp) -> None:
+        mcp._floors = [{"floor_id": "main", "areas": [
+            {"area_id": "study", "name": "Study", "aliases": []},
+            {"area_id": "north_hall", "name": "North Hall", "aliases": []},
+            {"area_id": "east_parlor", "name": "East Parlor", "aliases": []},
+            {"area_id": "front_entry", "name": "Front Entry", "aliases": []},
+        ]}]
+        mcp._unassigned_areas = []
+        mcp._entities = [
+            {"entity_id": "light.study_lamp", "friendly_name": "Study Lamp", "state": "off",
+             "area": "Study", "aliases": [], "is_group": False},
+            {"entity_id": "climate.crest_north", "friendly_name": "Crest Thermostat", "state": "heat",
+             "area": "North Hall", "aliases": [], "is_group": False},
+            {"entity_id": "climate.crest_east", "friendly_name": "Crest Thermostat", "state": "cool",
+             "area": "East Parlor", "aliases": [], "is_group": False},
+            {"entity_id": "climate.breeze", "friendly_name": "Breeze Unit", "state": "heat_cool",
+             "area": None, "aliases": [], "is_group": False},
+            {"entity_id": "lock.acme_bolt_x1", "friendly_name": "Acme Bolt X1", "state": "locked",
+             "area": "East Parlor", "aliases": [], "is_group": False},
+        ]
+        mcp.states = {
+            "climate.crest_north": ("heat", {"current_temperature": 68, "temperature": 70}),
+            "climate.crest_east": ("cool", {"current_temperature": 74, "temperature": 72}),
+            "climate.breeze": ("heat_cool", {"current_temperature": 71, "temperature": 71}),
+            "lock.acme_bolt_x1": ("locked", {}),
+        }
+
+    steps = [
+        {"mode": "query", "domain": "climate"},
+        {"mode": "query", "domain": "climate", "target": "thermostats"},
+        {"mode": "query", "domain": "lock", "target": "the acme bolt"},
+        {"mode": "query", "domain": "lock", "target": "east parlor lock"},
+        {"mode": "query", "domain": "lock", "area": "front entry"},
+        {"mode": "act", "domain": "climate", "action": "set_temperature", "value": "70"},
+        {"mode": "act", "domain": "lock", "action": "unlock", "target": "the acme bolt"},
+    ]
+
+    async def on_text(gem: ScriptedGemini, ws, c: dict[str, Any], text: str) -> None:
+        c["idx"] = 0
+        await gem.call_home(ws, "e2e-0", steps[0])
+
+    async def handler(ws) -> None:
+        import websockets
+        c: dict[str, Any] = {"opened": time.time(), "context": [], "texts": [], "mic": [],
+                             "responses": [], "closed_at": None, "idx": 0}
+        gemini.conns.append(c)
+        json.loads(await ws.recv())
+        await ws.send(json.dumps({"setupComplete": {}}))
+        try:
+            async for raw in ws:
+                m, now = json.loads(raw), time.time()
+                given = m.get("realtimeInput", {})
+                if "clientContent" in m:
+                    c["context"].append(m["clientContent"])
+                elif "text" in given:
+                    c["texts"].append((now, given["text"]))
+                    await on_text(gemini, ws, c, given["text"])
+                elif "toolResponse" in m:
+                    (r,) = m["toolResponse"]["functionResponses"]
+                    if r["name"] != "home":
+                        continue
+                    c["responses"].append((now, r))
+                    c["idx"] += 1
+                    if c["idx"] < len(steps):
+                        await gemini.call_home(ws, f"e2e-{c['idx']}", steps[c["idx"]])
+                    else:
+                        await gemini.say(ws, c, "Checked climate and locks.", seconds=0.15, bye=True)
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            c["closed_at"] = time.time()
+
+    gemini = ScriptedGemini()
+    gemini.handler = handler  # type: ignore[method-assign]
+
+    async def script(chain: E2EChain) -> None:
+        chain.sse.push("utterance", {"text": "computer, check thermostats and locks", "end_at": time.time()})
+        await until(lambda: len(gemini.conns) == 1 and gemini.conns[0]["closed_at"] is not None, timeout=8.0)
+
+    chain = run_e2e_chain(monkeypatch, tmp_path, script, gemini, setup_mcp=setup_mcp, HUB_HOME_AREA="Study")
+    resps = [r["response"] for _, r in gemini.conns[0]["responses"]]
+    for idx in (0, 1):
+        txt = resps[idx]["result"]
+        assert "Crest Thermostat (North Hall) is heat, currently 68, set to 70" in txt
+        assert "Crest Thermostat (East Parlor) is cool, currently 74, set to 72" in txt
+        assert "Breeze Unit is heat cool, currently 71, set to 71" in txt
+    assert resps[2]["result"] == "Acme Bolt X1 (East Parlor) is locked."
+    assert resps[3]["result"] == "Acme Bolt X1 (East Parlor) is locked."
+    assert resps[4]["result"] == "No lock matched front entry; in Home Assistant: Acme Bolt X1 (East Parlor) is locked."
+    assert "Crest Thermostat (North Hall)" in resps[5]["result"] and "Which one:" in resps[5]["result"]
+    assert "lock actions are not allowed" in resps[6]["error"].lower()
+    assert chain.mcp.service_calls == []
