@@ -102,6 +102,9 @@ client dials out; there is no inbound or public endpoint.
     both signatures.
   - **Lifetime.** With `ttlMs` absent or null, or larger than the default, the subscription
     gets `FRANK_BRIDGE_TTL_H`. A smaller `ttlMs` is granted as asked.
+  - **Renewal.** ChatGPT refreshed the subscription by itself, with no owner action, before both
+    expiries observed (2026-12-05 and 2026-12-06); a round trip to Frank after a refresh is not
+    yet observed, and the README ("Ask Frank") gives the owner's step for a lapsed subscription.
   - **Result.** `{"id", "refreshBefore", "cursor": null, "truncated": false}`. A cursor on a
     refresh is ignored, because this event has no replay.
   - **Limit.** At most 4 subscriptions.
@@ -343,7 +346,6 @@ Not known before the live run, and not promised here:
   plugin tools
 - whether the message of step 4 governs Frank's runs outside the chat it was sent in
 - how Gemini words Frank's message on the speaker
-- whether ChatGPT renews the subscription before it expires (RESPEAKER-39)
 
 ## Tests
 
