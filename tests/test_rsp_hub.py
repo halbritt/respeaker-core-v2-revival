@@ -4120,3 +4120,192 @@ def test_home_partial_catalog_and_transient_error_resilience(monkeypatch, tmp_pa
     mode["expose_lock"] = True
     res2, v2, _ = ctrl2.execute(ha, {"mode": "query", "domain": "lock"})
     assert v2 == "ok" and "Acme Bolt X1 (East Parlor) is locked" in res2["text"]
+
+
+def test_home_size_limits_and_two_sided_boundaries(monkeypatch, tmp_path):
+    H = load_hub(monkeypatch, tmp_path)
+    expected = {
+        "HOME_QUERY_LIST_MAX": 5, "HOME_CLARIFY_MAX": 4, "HOME_CLARIFY_MIN": 2,
+        "HOME_QUERY_STATE_MAX": 10, "HOME_UNMATCHED_LABEL_MAX": 80,
+        "HOME_SEARCH_LIMIT": 200, "HOME_EMPTY_DOMAIN_RECHECK_S": 5.0,
+    }
+    for name, val in expected.items():
+        assert getattr(H, name) == val
+
+    def make_ctrl(entities, areas=None, states=None):
+        ha = HomeFakeHA()
+        ha.floors = [{"floor_id": "main", "name": "Main", "areas": areas or [
+            {"area_id": "study", "name": "Study", "aliases": []},
+            {"area_id": "north_hall", "name": "North Hall", "aliases": []},
+            {"area_id": "east_parlor", "name": "East Parlor", "aliases": []},
+        ]}]
+        ha.unassigned_areas = []
+        ha.entities = entities
+        ha.exposed = {e["entity_id"]: {"conversation": True} for e in entities}
+        ha.states = (
+            states if states is not None
+            else {e["entity_id"]: {"state": e.get("state", "unknown"), "attributes": {}} for e in entities}
+        )
+        ctrl = H.HomeControl(H.configured_home({"HUB_HOME": "1", "HUB_HOME_AREA": "Study"})[0])
+        ctrl.refresh(ha)
+        ha.calls.clear()
+        return ha, ctrl
+
+    def lock_row(i, area="East Parlor", name_prefix="Bolt"):
+        return {"entity_id": "lock.%s_%d" % (name_prefix.lower(), i),
+                "friendly_name": "%s %d" % (name_prefix, i), "state": "locked", "area": area, "aliases": []}
+
+    # 1) HOME_QUERY_LIST_MAX (5 vs 6): unmatched query fallback (5 -> ok list, 6 -> not_found)
+    ha5, c5 = make_ctrl([lock_row(i) for i in range(5)])
+    ha6, c6 = make_ctrl([lock_row(i) for i in range(6)])
+    assert c5.execute(ha5, {"mode": "query", "domain": "lock", "target": "ghost lock"})[1] == "ok"
+    assert c6.execute(ha6, {"mode": "query", "domain": "lock", "target": "ghost lock"})[1] == "not_found"
+
+    # 2) HOME_QUERY_LIST_MAX (5 vs 6): roomless climate query (1 in Study + N-1 outside -> 5 all, 6 Study only)
+    def clim(i, area="East Parlor"):
+        return {"entity_id": "climate.c_%d" % i, "friendly_name": "Crest %d" % i,
+                "state": "heat", "area": area, "aliases": []}
+    ha_c5, cc5 = make_ctrl([clim(0, "Study")] + [clim(i, "East Parlor") for i in range(1, 5)])
+    ha_c6, cc6 = make_ctrl([clim(0, "Study")] + [clim(i, "East Parlor") for i in range(1, 6)])
+    assert cc5.execute(ha_c5, {"mode": "query", "domain": "climate"})[1:] == ("ok", 5)
+    res_c6, v_c6, cnt_c6 = cc6.execute(ha_c6, {"mode": "query", "domain": "climate"})
+    assert (v_c6, cnt_c6) == ("ok", 1) and "Crest 0" in res_c6["text"]
+
+    # 3) HOME_QUERY_LIST_MAX (5 vs 6): multi-hit tnorm query with default-room hit
+    assert cc5.execute(ha_c5, {"mode": "query", "domain": "climate", "target": "crest"})[1:] == ("ok", 5)
+    res_m6, v_m6, cnt_m6 = cc6.execute(ha_c6, {"mode": "query", "domain": "climate", "target": "crest"})
+    assert (v_m6, cnt_m6) == ("ok", 1) and "Crest 0" in res_m6["text"]
+
+    # 4) HOME_QUERY_LIST_MAX (5 vs 6): multi-hit query outside default room & empty-area cross-match
+    assert c5.execute(ha5, {"mode": "query", "domain": "lock", "target": "bolt"})[1:] == ("ok", 5)
+    res_l6, v_l6, _ = c6.execute(ha6, {"mode": "query", "domain": "lock", "target": "bolt"})
+    assert v_l6 == "clarify_target" and "Bolt 3" in res_l6["text"] and "Bolt 4" not in res_l6["text"]
+    assert c5.execute(ha5, {"mode": "query", "domain": "lock", "area": "bolt"})[1:] == ("ok", 5)
+    assert c6.execute(ha6, {"mode": "query", "domain": "lock", "area": "bolt"})[1] == "clarify_target"
+    # 5) HOME_CLARIFY_MIN (1 vs 2) & HOME_CLARIFY_MAX (4 vs 5): roomless act when Study has 0 devices
+    def light_row(i, area="North Hall"):
+        return {"entity_id": "light.n_%d" % i, "friendly_name": "Lamp %d" % i,
+                "state": "off", "area": area, "aliases": []}
+    for n, expect_v in ((1, "clarify_area"), (2, "clarify_target"), (4, "clarify_target"), (5, "clarify_area")):
+        ha_n, cn = make_ctrl([light_row(i) for i in range(n)])
+        res_a, va, _ = cn.execute(ha_n, {"mode": "act", "domain": "light", "action": "turn_on"})
+        assert va == expect_v
+        if n == 4:
+            for i in range(4):
+                assert "Lamp %d" % i in res_a["text"]
+
+    # 6) _clarify_target truncation on act with tnorm (4 vs 5) + scene/script (1 vs 2)
+    ha_4, cl4 = make_ctrl([light_row(i, "Study") for i in range(4)])
+    ha_5, cl5 = make_ctrl([light_row(i, "Study") for i in range(5)])
+    assert "Lamp 3" in cl4.execute(ha_4, {"mode": "act", "domain": "light", "action": "turn_on", "target": "lamp"})[0]["text"]
+    r5 = cl5.execute(ha_5, {"mode": "act", "domain": "light", "action": "turn_on", "target": "lamp"})[0]["text"]
+    assert "Lamp 3" in r5 and "Lamp 4" not in r5
+
+    sc1 = {"entity_id": "scene.s1", "friendly_name": "Quiet", "state": "scening", "area": None, "aliases": []}
+    sc2 = {"entity_id": "scene.s2", "friendly_name": "Read", "state": "scening", "area": None, "aliases": []}
+    _, cs1 = make_ctrl([sc1])
+    _, cs2 = make_ctrl([sc1, sc2])
+    assert cs1.execute(ha_4, {"mode": "act", "domain": "scene", "action": "turn_on"})[0] == {"text": "Which scene?"}
+    assert cs2.execute(ha_4, {"mode": "act", "domain": "scene", "action": "turn_on"})[0] == {"text": "Which one: Quiet or Read?"}
+
+    # 7) HOME_QUERY_STATE_MAX (10 vs 11): explicit area lights & todo items
+    ha_10, cl10 = make_ctrl([light_row(i, "North Hall") for i in range(10)])
+    assert cl10.execute(ha_10, {"mode": "query", "domain": "light", "area": "North Hall"})[:2] == ({"text": "All 10 are off."}, "ok")
+    assert len([c for c in ha_10.calls if c[0] == "ha_get_state"]) == 10
+    ha_11, cl11 = make_ctrl([light_row(i, "North Hall") for i in range(11)])
+    res_q11, v_q11, cnt_q11 = cl11.execute(ha_11, {"mode": "query", "domain": "light", "area": "North Hall"})
+    assert (v_q11, cnt_q11) == ("ok", 11) and res_q11["text"] == "All 10 are off."
+    assert len([c for c in ha_11.calls if c[0] == "ha_get_state"]) == 10
+
+    todo_e = {"entity_id": "todo.tasks", "friendly_name": "Tasks", "state": "11", "area": None, "aliases": []}
+    ha_td, ctd = make_ctrl([todo_e])
+    ha_td.todo_items = [{"summary": "item-%d" % i, "status": "needs_action"} for i in range(10)]
+    res_td10, v_td10, _ = ctd.execute(ha_td, {"mode": "query", "domain": "todo"})
+    assert v_td10 == "ok" and "item-9" in res_td10["text"]
+    ha_td.todo_items = [{"summary": "item-%d" % i, "status": "needs_action"} for i in range(11)]
+    res_td, v_td, _ = ctd.execute(ha_td, {"mode": "query", "domain": "todo"})
+    assert v_td == "ok" and "item-9" in res_td["text"] and "item-10" not in res_td["text"]
+
+    # 8) HOME_UNMATCHED_LABEL_MAX (80 vs 85 chars)
+    lbl80, lbl85 = "x" * 80, "y" * 85
+    assert "No lock matched %s; in Home Assistant:" % lbl80 in c5.execute(ha5, {"mode": "query", "domain": "lock", "target": lbl80})[0]["text"]
+    txt85 = c5.execute(ha5, {"mode": "query", "domain": "lock", "target": lbl85})[0]["text"]
+    assert "No lock matched %s; in Home Assistant:" % ("y" * 80) in txt85 and lbl85 not in txt85
+
+    # 9) HOME_EMPTY_DOMAIN_RECHECK_S (4.9s vs 5.1s)
+    now_box = [100.0]
+    monkeypatch.setattr(H.time, "monotonic", lambda: now_box[0])
+    ha_empty = HomeFakeHA()
+    ha_empty.floors = [{"floor_id": "main", "name": "Main", "areas": [{"area_id": "study", "name": "Study", "aliases": []}]}]
+    ha_empty.unassigned_areas = []
+    ha_empty.entities = [light_row(0, "Study")]
+    ha_empty.exposed = {"light.n_0": {"conversation": True}, "lock.bolt_0": {"conversation": True}}
+    ce = H.HomeControl(H.configured_home({"HUB_HOME": "1", "HUB_HOME_AREA": "Study"})[0])
+    ce.refresh(ha_empty)
+    ha_empty.entities.append(lock_row(0, "Study"))
+    now_box[0] = 104.9
+    assert ce.execute(ha_empty, {"mode": "query", "domain": "lock"})[1] == "not_found"
+    now_box[0] = 105.1
+    assert ce.execute(ha_empty, {"mode": "query", "domain": "lock"})[1] == "ok"
+
+    # 10) HOME_SEARCH_LIMIT (200 included vs 201 truncated when server enforces ha_search limit)
+    class LimitFakeHA(HomeFakeHA):
+        def call(self, name, args):
+            out = super().call(name, args)
+            if name == "ha_search" and args.get("limit") is not None:
+                out = {"entities": list(out["entities"][:int(args["limit"])])}
+            return out
+
+    ha_201 = LimitFakeHA()
+    ha_201.floors = [{"floor_id": "main", "name": "Main", "areas": [{"area_id": "study", "name": "Study", "aliases": []}]}]
+    ha_201.unassigned_areas = []
+    ha_201.entities = [lock_row(i, "Study") for i in range(201)]
+    ha_201.exposed = {e["entity_id"]: {"conversation": True} for e in ha_201.entities}
+    ha_201.states = {e["entity_id"]: {"state": "locked", "attributes": {}} for e in ha_201.entities}
+    c201 = H.HomeControl(H.configured_home({"HUB_HOME": "1", "HUB_HOME_AREA": "Study"})[0])
+    c201.refresh(ha_201)
+    search_calls = [c[1] for c in ha_201.calls if c[0] == "ha_search"]
+    assert search_calls and all(args["limit"] == 200 for args in search_calls)
+    assert c201.execute(ha_201, {"mode": "query", "domain": "lock", "target": "bolt 199"})[1] == "ok"
+    assert c201.execute(ha_201, {"mode": "query", "domain": "lock", "target": "bolt 200"})[1] == "not_found"
+
+
+def test_ha_bridge_connect_disconnect_logs(monkeypatch, tmp_path, capsys):
+    websockets = pytest.importorskip("websockets")
+    from websockets.asyncio.server import serve
+    H = load_hub(monkeypatch, tmp_path)
+    ha_tok = tmp_path / "ha-token"
+    ha_tok.write_text("ha-secret\n")
+    cfg, err = H.configured_ha_bridge(environ={"HUB_HA_CLIENT_TOKEN_FILE": str(ha_tok)})
+    assert err is None
+    hub = H.Hub(ha=None, agents=[], tips=lambda f: [], ha_bridge=cfg)
+
+    async def main():
+        try:
+            async with serve(hub.serve_client, "127.0.0.1", 0) as srv:
+                url = "ws://127.0.0.1:%d" % srv.sockets[0].getsockname()[1]
+                # Rejected wrong token must log neither connected nor disconnected
+                async with websockets.connect(url) as bad:
+                    await bad.send(json.dumps({"type": "hello", "token": "wrong", "client": "ha-rsp-voice"}))
+                    with pytest.raises(websockets.exceptions.ConnectionClosed) as exc:
+                        await asyncio.wait_for(bad.recv(), 5)
+                    assert exc.value.rcvd is not None and exc.value.rcvd.code == 1008
+                # Valid ha-rsp-voice connect and clean disconnect
+                async with websockets.connect(url) as ha_ws:
+                    await ha_ws.send(json.dumps({"type": "hello", "token": "ha-secret", "client": "ha-rsp-voice"}))
+                    snap = json.loads(await asyncio.wait_for(ha_ws.recv(), 5))
+                    assert snap["type"] == "snapshot"
+                for _ in range(25):
+                    if not hub.ha_clients:
+                        break
+                    await asyncio.sleep(0.02)
+        finally:
+            await hub.close()
+
+    asyncio.run(main())
+    err_out = capsys.readouterr().err
+    lines = err_out.splitlines()
+    assert lines.count("client ha-rsp-voice connected") == 1
+    assert lines.count("client ha-rsp-voice disconnected") == 1
+    for secret in ("ha-secret", "sesame", "127.0.0.1", "ws://"):
+        assert secret not in err_out

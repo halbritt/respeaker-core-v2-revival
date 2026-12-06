@@ -1414,6 +1414,21 @@ class HomeCatalog:
         self.incomplete_domains = frozenset(incomplete_domains)
         self.built_at = float(built_at)
 
+# Max devices a query names aloud across rooms or as an unmatched inventory before narrowing or asking.
+HOME_QUERY_LIST_MAX = 5
+# Max device names offered aloud in a "Which one?" prompt before asking "Which room?" or capping choices.
+HOME_CLARIFY_MAX = 4
+# Minimum candidate count needed to ask "Which one?" between specific devices rather than "Which room?".
+HOME_CLARIFY_MIN = 2
+# Max entities or todo items fetched and spoken in one explicit query so replies stay within earshot and timeout.
+HOME_QUERY_STATE_MAX = 10
+# Max characters echoed from an unmatched target or area phrase in a spoken fallback reply.
+HOME_UNMATCHED_LABEL_MAX = 80
+# Per-domain ha_search page limit so catalog discovery stays bounded to one call per domain.
+HOME_SEARCH_LIMIT = 200
+# Seconds before a domain with zero cached entities is re-queried on demand, avoiding back-to-back searches.
+HOME_EMPTY_DOMAIN_RECHECK_S = 5.0
+
 class HomeControl:
     """Allowlisted Home Assistant state queries and actions over ha-mcp."""
 
@@ -1463,7 +1478,7 @@ class HomeControl:
         for dom in domains:
             try:
                 res = ha.call("ha_search", {
-                    "domain_filter": dom, "include_hidden": False, "limit": 200,
+                    "domain_filter": dom, "include_hidden": False, "limit": HOME_SEARCH_LIMIT,
                     "result_fields": ["entity_id", "friendly_name", "state", "area", "aliases", "is_group"],
                 })
                 if not isinstance(res, dict) or res.get("success") is False or (
@@ -1566,7 +1581,7 @@ class HomeControl:
 
     @classmethod
     def _clarify_target(cls, hits, default_area_key=None, explicit_area=False):
-        names = [cls._display_name(e, hits, default_area_key, explicit_area) for e in hits[:4]]
+        names = [cls._display_name(e, hits, default_area_key, explicit_area) for e in hits[:HOME_CLARIFY_MAX]]
         if len(names) == 2:
             return clean_spoken("Which one: %s or %s?" % (names[0], names[1]))
         return clean_spoken("Which one: %s, or %s?" % (", ".join(names[:-1]), names[-1]))
@@ -1589,7 +1604,7 @@ class HomeControl:
         meta = {"unmatched": None, "default_area_key": dkey, "explicit_area": False}
         def _unmatched_pool(label):
             fb = [e for e in pre_area_pool if not e.is_group] or pre_area_pool
-            if mode == "query" and domain not in ("switch", "script", "scene", "") and 1 <= len(fb) <= 5:
+            if mode == "query" and domain not in ("switch", "script", "scene", "") and 1 <= len(fb) <= HOME_QUERY_LIST_MAX:
                 meta["unmatched"] = clean_spoken(label)
                 return fb
             return None
@@ -1613,7 +1628,7 @@ class HomeControl:
                     combined = " ".join(x for x in (anorm, tnorm) if x)
                     hits = self._pick_matches(pre_area_pool, combined) if combined else []
                     if hits and (mode == "query" or all(e.area_key is None for e in hits)):
-                        if (mode == "act" and len(hits) > 1) or len(hits) > 5:
+                        if (mode == "act" and len(hits) > 1) or len(hits) > HOME_QUERY_LIST_MAX:
                             return None, ("clarify_target", self._clarify_target(hits, dkey, False)), None
                         return hits, None, meta
                     if (fb := _unmatched_pool(_area_target_label())) is not None:
@@ -1623,7 +1638,7 @@ class HomeControl:
                 combined = " ".join(x for x in (anorm, tnorm) if x)
                 hits = self._pick_matches(pre_area_pool, combined) if combined else []
                 if hits and (mode == "query" or all(e.area_key is None for e in hits)):
-                    if (mode == "act" and len(hits) > 1) or len(hits) > 5:
+                    if (mode == "act" and len(hits) > 1) or len(hits) > HOME_QUERY_LIST_MAX:
                         return None, ("clarify_target", self._clarify_target(hits, dkey, False)), None
                     return hits, None, meta
                 if (fb := _unmatched_pool(_area_target_label())) is not None:
@@ -1638,7 +1653,7 @@ class HomeControl:
                         return None, ("not_found", "Default home room was not found."), None
                     room_pool = [e for e in pool if e.area_key == dkey]
                     if mode == "query":
-                        if domain in ("climate", "humidifier", "fan") and len(pre_area_pool) <= 6:
+                        if domain in ("climate", "humidifier", "fan") and len(pre_area_pool) <= HOME_QUERY_LIST_MAX:
                             pool = pre_area_pool
                         else:
                             pool = room_pool if room_pool else pre_area_pool
@@ -1650,7 +1665,7 @@ class HomeControl:
                         cands = [e for e in pre_area_pool if not self._is_sweep_excluded(e)]
                         non_group = [e for e in cands if not e.is_group]
                         cands = non_group if non_group else cands
-                        if 2 <= len(cands) <= 4:
+                        if HOME_CLARIFY_MIN <= len(cands) <= HOME_CLARIFY_MAX:
                             return None, ("clarify_target", self._clarify_target(cands, dkey, False)), None
                         if len(cands) >= 1:
                             return None, ("clarify_area", "Which room?"), None
@@ -1660,7 +1675,7 @@ class HomeControl:
         if mode == "act" and not tnorm and (
             domain in ("scene", "script") or any(e.domain in ("scene", "script") for e in pool)
         ):
-            if len(pool) >= 2:
+            if len(pool) >= HOME_CLARIFY_MIN:
                 return None, ("clarify_target", self._clarify_target(pool, dkey, explicit_area)), None
             return None, ("clarify_target", "Which %s?" % (domain or "item")), None
         if tnorm:
@@ -1673,10 +1688,10 @@ class HomeControl:
                 return None, ("not_found", "I couldn't find a matching device."), None
             if len(hits) > 1 and not anorm and not whole and self.policy.area:
                 narrowed = [e for e in hits if dkey is not None and e.area_key == dkey]
-                if narrowed and (mode == "act" or len(hits) > 5):
+                if narrowed and (mode == "act" or len(hits) > HOME_QUERY_LIST_MAX):
                     hits = narrowed
             if len(hits) > 1:
-                if mode == "query" and len(hits) <= 5:
+                if mode == "query" and len(hits) <= HOME_QUERY_LIST_MAX:
                     return hits, None, meta
                 return None, ("clarify_target", self._clarify_target(hits, dkey, explicit_area)), None
             return hits, None, meta
@@ -1899,9 +1914,9 @@ class HomeControl:
                      if isinstance(it, dict) and it.get("status") != "completed" and it.get("summary")]
             if not items:
                 return clean_spoken("%s is empty." % e.friendly_name)
-            return clean_spoken("On %s: %s." % (e.friendly_name, ", ".join(items[:10])))
+            return clean_spoken("On %s: %s." % (e.friendly_name, ", ".join(items[:HOME_QUERY_STATE_MAX])))
         states, seen_weather = [], set()
-        for e in entities[:10]:
+        for e in entities[:HOME_QUERY_STATE_MAX]:
             raw = ha.call("ha_get_state", {"entity_id": e.entity_id}) or {}
             st, attrs = self._state_of(raw, e.entity_id)
             if e.domain == "weather":
@@ -1913,7 +1928,7 @@ class HomeControl:
         peers = [e for e, _, _ in states]
         labels = [self._display_name(e, peers, default_area_key, explicit_area) for e in peers]
         prefix = ("No %s matched %s; in Home Assistant: " % (
-            entities[0].domain.replace("_", " "), unmatched[:80])) if unmatched else ""
+            entities[0].domain.replace("_", " "), unmatched[:HOME_UNMATCHED_LABEL_MAX])) if unmatched else ""
         if len(states) == 1:
             return clean_spoken(prefix + self._format_one(*states[0], label=labels[0]))
         rich = (any(e.domain in ("climate", "weather", "lock", "person", "humidifier") for e in peers)
@@ -1981,7 +1996,7 @@ class HomeControl:
                 domain and domain not in ("switch", "script") and (
                     domain in cat.incomplete_domains or (
                         not any(e.domain == domain for e in cat.entities)
-                        and (time.monotonic() - cat.built_at) >= 5.0
+                        and (time.monotonic() - cat.built_at) >= HOME_EMPTY_DOMAIN_RECHECK_S
                     )
                 )
             )
@@ -3001,6 +3016,7 @@ class Hub:
 
     async def _serve_ha_client(self, ws):
         self.ha_clients.add(ws)
+        log("client %s connected" % HA_CLIENT_NAME)
         try:
             await ws.send(json.dumps(self.ha_snapshot()))
             async for raw in ws:
@@ -3011,6 +3027,7 @@ class Hub:
             log("ha client: %r" % e)
         finally:
             self.ha_clients.discard(ws)
+            log("client %s disconnected" % HA_CLIENT_NAME)
 
     def connected(self, ws, hello):
         self.clients.add(ws)
