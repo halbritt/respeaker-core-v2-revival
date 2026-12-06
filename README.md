@@ -276,9 +276,11 @@ spoken.
   given to local suggestions, and logs every answer, including "nothing to add".
   The Dot is subscribed to `cairn.inbox.requested` with the summary filter `Voice enrichment`,
   the summary of every hub request. Cairn grants a subscription for at most 24 h, drops it when
-  it expires and logs nothing about it. ChatGPT is documented to refresh a subscription before
-  it expires; until that is seen to happen, the owner renews it. Set `HUB_DOT_WAKE_FILE` to the
-  connector's subscription state file (`subscriptions.json` in its MCP Events state directory)
+  it expires and logs nothing about it. ChatGPT refreshes it by itself before it expires
+  (observed once, 2026-12-05: 6 h 55 min before the expiry, at night, with no owner action). The
+  owner renews it with the steps below only when the hub logs
+  `Dot wake: no active subscription`. Set `HUB_DOT_WAKE_FILE` to the connector's subscription
+  state file (`subscriptions.json` in its MCP Events state directory)
   and the hub looks at it every `HUB_DOT_WAKE_CHECK_S` (60 s) for an entry with the summary
   `HUB_DOT_WAKE_SUMMARY` (`Voice enrichment`). It reads only each entry's summary and expiry,
   and logs a line only when that changes: `Dot wake: subscription active until …`,
@@ -330,6 +332,16 @@ spoken.
   bridge's status at start and when it changes (`Frank bridge: subscription active until …`,
   `… no active subscription`, `… not reachable`). Read one round trip with
   `journalctl --user -u rsp-hub | grep 'Frank 3fa9c1d2'`.
+
+  The bridge grants its subscription (`voice.requested`) for at most `FRANK_BRIDGE_TTL_H`
+  (24 h). ChatGPT refreshes it by itself, as the same subscription, with a new 24 h each time
+  (observed 2026-12-05 and 2026-12-06: 6 h 50 min and 5 h 31 min before the expiry, the second
+  at night, with no owner action), and the hub logs a new
+  `Frank bridge: subscription active until …`. A round trip to Frank after a refresh has not yet
+  been observed (as of 2026-12-06). The owner acts only when the hub logs
+  `Frank bridge: no active subscription`: send the Dot the subscribing message again (step 5 of
+  the bridge's [owner setup](hub/rsp-frank-bridge.md#owner-setup)) and check that the hub logs
+  `Frank bridge: subscription active until …`, about 24 h ahead.
 - **A conversation Frank starts.** Frank can also speak first, with the bridge's `speak` tool.
   The bridge passes the text to the hub, the hub checks its limits and asks the board, and the
   board plays a rising chime (with `ASSIST_CHIME`), has Gemini say the text as a message from
