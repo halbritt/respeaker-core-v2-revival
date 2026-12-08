@@ -151,6 +151,20 @@ stream of `speech_start`, `speech_dir` (the talker's direction, once known and w
 utterances. It carries what is said in the room, so it binds to localhost by default; forward
 it with `ssh -L 8911:127.0.0.1:8911 <board>`, or bind it wider and set `STT_HTTP_TOKEN`.
 
+Two taps hand out sound in mic mode, both on the board's loopback. The microphone tap
+(`STT_TAP=127.0.0.1:8912`) is the assistant's: one microphone after the canceller, 16-bit mono
+(see [Voice assistant](#voice-assistant)). The array tap (`STT_ARRAY_TAP=127.0.0.1:8913`) is for
+a program that needs every microphone while `rsp-stt` runs, such as earshot's coach: each TCP
+client gets the blocks ODAS gets, byte for byte, 8 channels S32LE at 16 kHz, interleaved,
+channels 6-7 the playback loopback (512,000 bytes a second, the same stream as
+`arecord | rsp-aec`). A client reads it over SSH with
+`bash -c 'exec 3<>/dev/tcp/127.0.0.1/8913 && exec cat <&3'` and sends nothing. Capture never
+waits for it: what a client has not taken is kept, up to 2 s of sound; a client further behind
+is closed (`array tap: client dropped (behind)`). At most two clients. It only reads the
+canceller's output, after ODAS and the assistant's tap have had each block, so they get the same
+sound as without it. Only an address in 127.0.0.0/8 is taken: any other value logs one error
+line and leaves the array tap off.
+
 `rsp-listen` (standard library only, runs anywhere) consumes the stream and decides which
 speech is meant for the agent:
 

@@ -7,6 +7,7 @@ service uses it: what reaches ODAS, what a recording keeps, and what happens wit
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -21,9 +22,9 @@ BYTES = BLOCK * CH * 4
 N_BLOCKS = 40
 
 
-def _capture() -> bytes:
-    """1.2 s: microphones carry a ramp, the loopback plays during blocks 10-19 only."""
-    a = np.zeros((N_BLOCKS * BLOCK, CH), dtype="<i4")
+def _capture(blocks: int = N_BLOCKS) -> bytes:
+    """1.2 s by default: microphones carry a ramp, the loopback plays during blocks 10-19 only."""
+    a = np.zeros((blocks * BLOCK, CH), dtype="<i4")
     a[:, :6] = (np.arange(len(a))[:, None] * 1000 + np.arange(6) * 7) % 2**30
     play = slice(10 * BLOCK, 20 * BLOCK)
     a[play, 6] = a[play, 7] = (np.sin(np.arange(10 * BLOCK) / 5.0) * 2**27).astype("<i4")
@@ -44,12 +45,14 @@ while True:
 """
 
 
-def _run(tmp_path: Path, env: dict[str, str], record: bool = False) -> tuple[bytes, str, Path]:
-    """Run capture_to on the scripted capture; returns (what ODAS was fed, the log, rec dir)."""
+def _run(tmp_path: Path, env: dict[str, str], record: bool = False, blocks: int = N_BLOCKS,
+         before: str = "") -> tuple[bytes, str, Path]:
+    """Run capture_to on the scripted capture; returns (what ODAS was fed, the log, rec dir).
+    before: code run in the service's process just before the capture starts."""
     run_dir, rec_dir, bin_dir = tmp_path / "run", tmp_path / "rec", tmp_path / "bin"
     for d in (run_dir, rec_dir, bin_dir):
         d.mkdir()
-    (tmp_path / "capture.raw").write_bytes(_capture())
+    (tmp_path / "capture.raw").write_bytes(_capture(blocks))
     arecord = bin_dir / "arecord"
     arecord.write_text(f"#!/bin/sh\ncat {tmp_path / 'capture.raw'}\n", encoding="utf-8")
     arecord.chmod(0o755)
@@ -90,8 +93,11 @@ def _run(tmp_path: Path, env: dict[str, str], record: bool = False) -> tuple[byt
         "            pass\n"
         "    t.join(5)\n"
         "    print('MIC_BYTES=%d' % len(m.MIC.buf), file=sys.stderr, flush=True)\n"
+        "    if m.ARRAY_TAP is not None:\n"
+        "        print('ARRAY_CLIENTS=%d' % len(m.ARRAY_TAP.clients), file=sys.stderr, flush=True)\n"
         "    real_exit(code)\n"
         "m.os._exit = leave\n"
+        + before +
         f"m.capture_to({str(fifo)!r})\n"
     )
     full_env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
@@ -128,6 +134,35 @@ def test_in_mic_mode_odas_is_fed_the_same_sound_and_the_microphone_is_kept_aside
     assert len(got) == len(want) and np.array_equal(got, want)
     kept = int(log.split("MIC_BYTES=")[1].split()[0])
     assert kept == len(want) * 2, "microphone 0 of every block, as 16-bit mono"
+
+
+def test_in_mic_mode_a_stalled_array_tap_client_changes_nothing_for_odas_or_the_microphone(tmp_path: Path) -> None:
+    """The array tap (STT_ARRAY_TAP) is served last: a client that never reads, connected all
+    through 3 s of capture until the tap closes it, neither holds up nor alters ODAS's feed or
+    the microphone kept for the assistant."""
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    stalled = (
+        "import socket, time\n"
+        "stalled = socket.socket()\n"
+        "stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)\n"
+        f"stalled.connect(('127.0.0.1', {port}))\n"
+        "for _ in range(500):\n"
+        "    if m.ARRAY_TAP.clients: break\n"
+        "    time.sleep(0.01)\n"
+        "print('ARRAY_CONNECTED=%d' % len(m.ARRAY_TAP.clients), file=sys.stderr, flush=True)\n"
+    )
+    fed, log, _ = _run(tmp_path, {"STT_AEC_BIN": str(_fake(tmp_path)), "STT_SOURCE": "odas", "STT_ODAS_MODE": "mic",
+                                  "STT_ARRAY_TAP": f"127.0.0.1:{port}"}, blocks=100, before=stalled)
+    want = np.frombuffer(_capture(100), dtype="<i4").reshape(-1, CH).copy()
+    want[:, :6] = -want[:, :6]
+    got = np.frombuffer(fed, dtype="<i4").reshape(-1, CH)
+    assert len(got) == len(want) and np.array_equal(got, want), "ODAS gets every block unchanged"
+    assert int(log.split("MIC_BYTES=")[1].split()[0]) == len(want) * 2, "the microphone of every block"
+    assert "ARRAY_CONNECTED=1" in log
+    assert "array tap: client dropped (behind)" in log and "ARRAY_CLIENTS=0" in log
 
 
 def test_recordings_keep_the_capture_as_the_microphones_heard_it(tmp_path: Path) -> None:

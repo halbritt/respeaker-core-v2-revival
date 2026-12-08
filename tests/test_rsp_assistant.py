@@ -1740,6 +1740,268 @@ def test_rsp_stt_tap_is_off_by_default(rsp_stt_loader):
     assert rsp_stt_loader().TAP is None
 
 
+# ---- the array tap (RESPEAKER-74): every channel after the canceller, for local clients ----
+
+def array_block(M, k):
+    """Block k of a stream as tee_to_odas reads it: 30 ms of every channel, S32LE, with a
+    different value in every channel of every frame (full 32-bit range, sign bit included)."""
+    frames = M.RATE * 30 // 1000
+    i = np.arange(k * frames, (k + 1) * frames, dtype=np.int64)[:, None] * M.CHANNELS + np.arange(M.CHANNELS)
+    return ((i * 2654435761) % 2**32).astype(np.uint32).view("<i4").tobytes()
+
+
+def array_stream(M, n):
+    return b"".join(array_block(M, k) for k in range(n))
+
+
+def settle(cond, timeout=5.0):
+    end = time.monotonic() + timeout
+    while not cond():
+        assert time.monotonic() < end, "timed out"
+        time.sleep(0.001)
+
+
+def array_client(M, port, rcvbuf=None):
+    """A client of the array tap, once the tap has taken it on. rcvbuf small: the kernel holds
+    little for it, so what it does not read waits in rsp-stt."""
+    before = len(M.ARRAY_TAP.clients)
+    c = socket.socket()
+    if rcvbuf:
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+    c.connect(("127.0.0.1", port))
+    settle(lambda: len(M.ARRAY_TAP.clients) == before + 1)
+    return c
+
+
+class Reader(threading.Thread):
+    """Reads a socket to its end in the background."""
+
+    def __init__(self, sock):
+        super().__init__(daemon=True)
+        self.sock, self.got = sock, bytearray()
+        self.start()
+
+    def run(self):
+        while True:
+            try:
+                d = self.sock.recv(1 << 16)
+            except OSError:
+                return
+            if not d:
+                return
+            self.got += d
+
+    def stop(self):
+        self.sock.shutdown(socket.SHUT_RDWR)
+        self.sock.close()
+        self.join(2)
+
+
+def read_to_end(sock, timeout=5.0):
+    sock.settimeout(timeout)
+    got = bytearray()
+    while True:
+        d = sock.recv(1 << 16)
+        if not d:
+            return bytes(got)
+        got += d
+
+
+def test_rsp_stt_array_tap_hands_on_every_channel_byte_for_byte(rsp_stt_loader):
+    port = free_port()
+    M = rsp_stt_loader(env={"STT_ARRAY_TAP": f"127.0.0.1:{port}"})
+    assert M.CHANNELS == 8 and M.ArrayTap.BLOCK == 15360          # 30 ms of 8 channels S32
+    want = array_stream(M, 100)
+    assert len(set(np.frombuffer(want, "<i4").tolist())) == len(want) // 4
+    r = Reader(array_client(M, port))
+    for k in range(100):
+        M.ARRAY_TAP.put(array_block(M, k))
+        settle(lambda: len(r.got) == (k + 1) * M.ArrayTap.BLOCK)
+    assert bytes(r.got) == want
+    r.stop()
+
+
+def test_rsp_stt_array_tap_does_nothing_without_a_client_and_is_off_unless_set(rsp_stt_loader):
+    assert rsp_stt_loader().ARRAY_TAP is None
+    assert rsp_stt_loader(env={"STT_ARRAY_TAP": ""}).ARRAY_TAP is None
+    port = free_port()
+    assert rsp_stt_loader(env={"STT_ARRAY_TAP": f"127.0.0.1:{port}", "STT_OFFLINE": "1"}).ARRAY_TAP is None
+    M = rsp_stt_loader(env={"STT_ARRAY_TAP": f"127.0.0.1:{port}", "STT_OFFLINE": "0"})
+    with M.ARRAY_TAP.lock:                       # nobody connected: no work, not even the lock,
+        t = threading.Thread(target=M.ARRAY_TAP.put, args=(None,), daemon=True)   # and the block
+        t.start()                                                                 # is not looked at
+        t.join(1)
+        assert not t.is_alive(), "put() waited with no client connected"
+    assert M.ARRAY_TAP.clients == []
+    M.ARRAY_TAP.put(array_block(M, 0))
+    c = array_client(M, port)                    # it gets what comes after it, from a block boundary
+    M.ARRAY_TAP.put(array_block(M, 1))
+    got = b""
+    c.settimeout(2)
+    while len(got) < M.ArrayTap.BLOCK:
+        got += c.recv(1 << 16)
+    assert got == array_block(M, 1)
+    c.close()
+
+
+def test_rsp_stt_array_tap_never_waits_and_closes_a_client_only_past_2_s_behind(rsp_stt_loader, capsys):
+    port = free_port()
+    M = rsp_stt_loader(env={"STT_ARRAY_TAP": f"127.0.0.1:{port}"})
+    block, keep = M.ArrayTap.BLOCK, M.ArrayTap.KEEP
+    assert keep == 1_024_000 and M.ArrayTap.SNDBUF == 61_440
+    c = array_client(M, port, rcvbuf=4096)       # it never reads
+    slowest, dropped_at = 0.0, None
+    for k in range(2000):                        # a minute of sound
+        b = array_block(M, k)
+        t = time.monotonic()
+        M.ARRAY_TAP.put(b)
+        slowest = max(slowest, time.monotonic() - t)
+        if dropped_at is None and not M.ARRAY_TAP.clients:
+            dropped_at = k + 1
+    assert slowest < 0.05, slowest
+    assert dropped_at is not None, "the client was never closed"
+    # What the client can still read is what the kernel took before the close; the rest was
+    # waiting in rsp-stt. It was closed on the first block that put more than 2 s there.
+    got = read_to_end(c)
+    sent = dropped_at * block
+    assert got == array_stream(M, dropped_at)[:len(got)]
+    assert sent - len(got) > keep >= sent - len(got) - block
+    assert capsys.readouterr().out.count("array tap: client dropped (behind)") == 1
+    c.close()
+
+
+def test_rsp_stt_array_tap_keeps_everything_for_a_client_that_reads_in_bursts(rsp_stt_loader, capsys):
+    port = free_port()
+    M = rsp_stt_loader(env={"STT_ARRAY_TAP": f"127.0.0.1:{port}"})
+    block = M.ArrayTap.BLOCK
+    c = array_client(M, port, rcvbuf=4096)
+    c.settimeout(0.02)
+    got, k = bytearray(), 0
+    for _ in range(10):
+        for _ in range(34):                      # 1.02 s of sound while it reads nothing
+            M.ARRAY_TAP.put(array_block(M, k))
+            k += 1
+        assert len(M.ARRAY_TAP.clients[0].waiting) > 0, "the backlog is held in rsp-stt"
+        while len(got) < k * block:              # then it reads everything, while capture goes on
+            try:
+                d = c.recv(1 << 20)
+            except socket.timeout:
+                M.ARRAY_TAP.put(array_block(M, k))
+                k += 1
+                assert k < 2000, "the client never caught up"
+                continue
+            assert d, "the tap closed the client"
+            got += d
+    assert len(M.ARRAY_TAP.clients) == 1
+    assert bytes(got) == array_stream(M, k)
+    assert "dropped" not in capsys.readouterr().out
+    c.close()
+
+
+def test_rsp_stt_array_tap_serves_two_clients_and_closes_a_third(rsp_stt_loader, capsys):
+    port = free_port()
+    M = rsp_stt_loader(env={"STT_ARRAY_TAP": f"127.0.0.1:{port}"})
+    block = M.ArrayTap.BLOCK
+    stalled = array_client(M, port, rcvbuf=4096)
+    r = Reader(array_client(M, port))
+    third = socket.create_connection(("127.0.0.1", port))
+    third.settimeout(2)
+    assert third.recv(1) == b"", "a third client is closed at once"
+    assert len(M.ARRAY_TAP.clients) == 2
+    for k in range(200):                         # 6 s of sound
+        M.ARRAY_TAP.put(array_block(M, k))
+        settle(lambda: len(r.got) == (k + 1) * block)
+    assert len(M.ARRAY_TAP.clients) == 1, "the stalled client was closed"
+    assert bytes(r.got) == array_stream(M, 200), "the other one got the unbroken stream"
+    out = capsys.readouterr().out
+    assert re.search(r"^array tap: client 127\.0\.0\.1:\d+ closed at once \(2 connected\)$", out, re.M)
+    assert out.count("array tap: client dropped (behind)") == 1
+    r.stop()
+    stalled.close()
+    third.close()
+
+
+@pytest.mark.parametrize("value", ["0.0.0.0:{port}", "localhost:{port}", "127.0.0.1", "127.0.0.1:70000"])
+def test_rsp_stt_array_tap_takes_only_a_loopback_address(rsp_stt_loader, capsys, value):
+    port, mic = free_port(), free_port()
+    M = rsp_stt_loader(env={"STT_ARRAY_TAP": value.format(port=port), "STT_TAP": f"127.0.0.1:{mic}",
+                            "STT_MIC_CHANNEL": "2"})
+    assert M.ARRAY_TAP is None
+    out = capsys.readouterr().out
+    assert [line for line in out.splitlines() if "array tap" in line] == [
+        "error: STT_ARRAY_TAP must be an address in 127.0.0.0/8 with a port; the array tap is off"]
+    assert value.split(":")[0] not in out.replace("127.0.0.0/8", "").replace(f"127.0.0.1:{mic}", "")
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    # the module runs on and the microphone tap works
+    frames = np.zeros((480, M.CHANNELS), "<i4")
+    frames[:, 2] = np.arange(480, dtype="<i4") << 16
+    c = socket.create_connection(("127.0.0.1", mic))
+    settle(lambda: bool(M.TAP.clients))
+    M.TAP.put(frames.tobytes())
+    got = b""
+    c.settimeout(2)
+    while len(got) < 960:
+        got += c.recv(4096)
+    assert np.array_equal(np.frombuffer(got, "<i2"), np.arange(480, dtype="<i2"))
+    c.close()
+
+
+class PacedBlocks:
+    """The canceller's output for tee_to_odas, one block per read, each only once the readers
+    named have taken everything before it (a client that keeps up)."""
+
+    def __init__(self, data, block, waits):
+        self.data, self.block, self.waits, self.at = data, block, waits, 0
+
+    def read(self, n):
+        assert n == self.block
+        for done in self.waits:
+            settle(lambda: done(self.at))
+        out, self.at = self.data[self.at:self.at + n], self.at + n
+        return out
+
+
+class Collect:
+    def __init__(self):
+        self.data = bytearray()
+
+    def write(self, b):
+        self.data += b
+
+
+def test_rsp_stt_array_tap_leaves_odas_and_the_microphone_tap_as_they_were(rsp_stt_loader):
+    """With the array tap on and a client reading it, ODAS and the assistant's microphone tap
+    get exactly what they get without it."""
+    def run(array):
+        mic, port = free_port(), free_port()
+        M = rsp_stt_loader(env={"STT_TAP": f"127.0.0.1:{mic}", "STT_MIC_CHANNEL": "3",
+                                "STT_ARRAY_TAP": f"127.0.0.1:{port}" if array else ""})
+        assert (M.ARRAY_TAP is not None) == array
+        data = array_stream(M, 100)
+        c = socket.create_connection(("127.0.0.1", mic))
+        settle(lambda: bool(M.TAP.clients))
+        m = Reader(c)
+        waits = [lambda at: len(m.got) == at // M.CHANNELS // 2]       # 16-bit mono of one channel
+        a = None
+        if array:
+            a = Reader(array_client(M, port))
+            waits.append(lambda at: len(a.got) == at)
+        odas = Collect()
+        M.tee_to_odas(PacedBlocks(data, M.ArrayTap.BLOCK, waits), odas)
+        settle(lambda: waits[0](len(data)))
+        mono = (np.frombuffer(data, "<i4").reshape(-1, M.CHANNELS)[:, 3] >> 16).astype("<i2").tobytes()
+        assert bytes(odas.data) == data and bytes(m.got) == mono and bytes(M.MIC.buf) == mono
+        if array:
+            settle(lambda: len(a.got) == len(data))
+            assert bytes(a.got) == data
+            a.stop()
+        m.stop()
+        return bytes(odas.data), bytes(m.got), bytes(M.MIC.buf)
+
+    assert run(array=True) == run(array=False)
+
+
 def test_later_replies_are_timed_from_the_sentence_they_answer(monkeypatch, tmp_path):
     """rsp-stt reports where speech ended 1.5 s late, often after the reply began: the wait
     is logged then, never measured from an earlier sentence."""

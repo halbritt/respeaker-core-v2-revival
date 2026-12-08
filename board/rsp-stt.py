@@ -15,7 +15,7 @@ Standard library only for the plain arecord source (runs on Python 3.5, the vend
 image); the ODAS source and Python 3.13+ need numpy. Settings come from the environment;
 see rsp-stt.env.
 """
-import array, collections, difflib, http.server, io, json, math, os, queue, re, socket
+import array, collections, difflib, http.server, io, ipaddress, json, math, os, queue, re, socket
 import socketserver, subprocess, sys, threading
 import time, uuid, wave
 import urllib.request
@@ -134,6 +134,8 @@ SAVE_DIR  = env("STT_SAVE_DIR", "")
 HTTP_ADDR = env("STT_HTTP", "")
 HTTP_TOKEN = env("STT_HTTP_TOKEN", "")       # if set, clients must send "Authorization: Bearer <token>"
 TAP_ADDR = env("STT_TAP", "")                # host:port: stream the microphone of mic mode to clients
+# host:port in 127.0.0.0/8: every channel after the canceller, as ODAS gets it, to local clients
+ARRAY_TAP_ADDR = env("STT_ARRAY_TAP", "")
 
 def ignored(az):
     return any(abs((az - c + 180) % 360 - 180) <= w for c, w in ODAS_IGNORE)
@@ -1141,11 +1143,107 @@ class AudioTap:
 
 TAP = AudioTap(TAP_ADDR) if TAP_ADDR and not OFFLINE else None
 
+class ArrayClient:
+    def __init__(self, conn):
+        self.conn, self.waiting = conn, bytearray()   # waiting: what its socket has not taken yet
+
+class ArrayTap:
+    """The whole array for a local program (earshot's coach) while this service runs: in mic
+    mode, the blocks tee_to_odas passes to ODAS, byte for byte (CHANNELS channels S32LE at RATE,
+    interleaved; the last two are the loopback), written to every connected TCP client.
+    Capture never waits: what a client's socket does not take is kept and goes out with the
+    next blocks, and a client with more than KEEP bytes waiting is closed. A connection starts
+    on a block boundary and no byte inside it is skipped. Nothing is done while no client is
+    connected, and at most MAX_CLIENTS are served."""
+    BLOCK = RATE * 30 // 1000 * CHANNELS * 4    # what tee_to_odas reads at a time
+    KEEP = RATE * CHANNELS * 4 * 2              # 2 s of sound
+    SNDBUF = 4 * BLOCK                          # fixed, so the kernel does not grow it
+    MAX_CLIENTS = 2
+
+    def __init__(self, srv):
+        self.clients, self.lock = [], threading.Lock()
+        threading.Thread(target=self.accept, args=(srv,), daemon=True).start()
+
+    def accept(self, srv):
+        while True:
+            try:
+                conn, peer = srv.accept()
+            except OSError as e:
+                log("array tap: accept failed (%s)" % e)
+                time.sleep(1)
+                continue
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, self.SNDBUF)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.setblocking(False)
+            with self.lock:
+                full = len(self.clients) >= self.MAX_CLIENTS
+                if not full:
+                    self.clients.append(ArrayClient(conn))
+            if full:
+                conn.close()
+                log("array tap: client %s:%d closed at once (%d connected)" % (peer[0], peer[1], self.MAX_CLIENTS))
+            else:
+                log("array tap: client %s:%d connected" % (peer[0], peer[1]))
+
+    def put(self, raw):
+        """raw: one block as it went to ODAS. Never waits for a client."""
+        if not self.clients:
+            return
+        with self.lock:
+            for c in list(self.clients):
+                c.waiting += raw
+                try:
+                    sent = c.conn.send(c.waiting)
+                except BlockingIOError:
+                    sent = 0
+                except OSError as e:
+                    self.drop(c, str(e))
+                    continue
+                del c.waiting[:sent]
+                if len(c.waiting) > self.KEEP:
+                    self.drop(c, "behind")
+
+    def drop(self, c, why):
+        self.clients.remove(c)
+        try:
+            c.conn.close()
+        except OSError:
+            pass                                # tee_to_odas must not end over a client
+        log("array tap: client dropped (%s)" % why)
+
+def array_tap(addr):
+    """The array tap on addr, or None, with one error line, when addr is not a numeric address
+    in 127.0.0.0/8 with a port or cannot be listened on: a slip in the settings must neither put
+    the room's sound on the network nor stop this service."""
+    try:
+        host, port = addr.rsplit(":", 1)
+        port = int(port)
+        local = ipaddress.ip_address(host) in ipaddress.ip_network("127.0.0.0/8") and 0 < port < 65536
+    except ValueError:
+        local = False
+    if not local:
+        log("error: STT_ARRAY_TAP must be an address in 127.0.0.0/8 with a port; the array tap is off")
+        return None
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((host, port))
+        srv.listen(4)
+    except OSError as e:
+        srv.close()
+        log("error: the array tap cannot listen on %s (%s); it is off" % (addr, e))
+        return None
+    log("rsp-stt: array tap on %s" % addr)
+    return ArrayTap(srv)
+
+ARRAY_TAP = array_tap(ARRAY_TAP_ADDR) if ARRAY_TAP_ADDR and not OFFLINE else None
+
 def mic_mode():
     return SOURCE == "odas" and ODAS_MODE == "mic" and native_aec() is not None
 
 def tee_to_odas(src, out):
-    """Pass the canceller's output on to ODAS and keep the chosen microphone from it."""
+    """Pass the canceller's output on to ODAS and keep the chosen microphone from it; the taps
+    get each block after ODAS, the array tap last."""
     block = RATE * 30 // 1000 * CHANNELS * 4
     try:
         while True:
@@ -1158,6 +1256,8 @@ def tee_to_odas(src, out):
             MIC.put(raw)
             if TAP is not None:
                 TAP.put(raw)
+            if ARRAY_TAP is not None:
+                ARRAY_TAP.put(raw)
     except (BrokenPipeError, OSError):
         pass
     finally:
