@@ -36,7 +36,7 @@ Status: works on one board. Not yet rebuilt from scratch end to end; see "Known 
 | `enclosure/` | Printed case for the board and a Dayton ND65 driver: CAD source, print files and an [assembly guide](enclosure/ASSEMBLY.md) |
 | `assistant/` | Voice assistant experiments: a real-time voice model (Gemini 4 Live or Qwen) in front, with a frontier model for reasoning ([test 1](assistant/README.md)) |
 | `tools/bin/rsp-serial` | Run a command on the vendor image's USB serial console |
-| `tests/` | Host test suite: `mise run test`, or `python3 -m pytest tests` (needs pytest and numpy; some tests skip without `dtc`, a static busybox or the upstream sources) |
+| `tests/` | Host test suite: `mise run test`, or `python3 -m pytest tests` (needs pytest and numpy; some tests skip without `dtc`, a static busybox or the upstream sources). Landing check: `RSP_LANDING=1 mise run test`, which fails instead of skipping when it finds no private term list (`local/private-terms.txt`, gitignored, in this checkout or the main checkout of a linked worktree; or `$RSP_PRIVATE_TERMS`) |
 
 Not in the repository (downloaded or generated): the Armbian build tree, Seeed's image, the
 Rockchip loader tools, kernel/rootfs output, a static busybox for the initramfs.

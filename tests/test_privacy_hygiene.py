@@ -186,15 +186,59 @@ def find_credentials(text: str) -> list[tuple[int, str]]:
 
 
 PRIVATE_TERMS_ENV = "RSP_PRIVATE_TERMS"
-PRIVATE_TERMS_DEFAULT = REPO_ROOT / "local" / "private-terms.txt"
+PRIVATE_TERMS_REL = Path("local") / "private-terms.txt"
+PRIVATE_TERMS_DEFAULT = REPO_ROOT / PRIVATE_TERMS_REL
+# Set by the landing command (RSP_LANDING=1 mise run test): a landing must check its files and
+# commits against the private list, so there a missing list fails instead of skipping.
+LANDING_ENV = "RSP_LANDING"
+
+# RESPEAKER-37: findings in old history that only a rewrite could remove, which is the owner's
+# decision. They are exceptions by full commit id; every other commit, and so every commit
+# being landed, is checked.
+KNOWN_PERSONAL_EMAIL_COMMITS = frozenset({
+    "05fee29bb960c9041f463013c9f63432d41706dd",
+    "5e21f9121f7c5f9945c3d474cac8a506e6120df8",
+})
+KNOWN_PRIVATE_TERM_COMMITS = frozenset({
+    "da6c7bf8b1c2233c0891306fd6c9712bfe5ac2d7",
+    "dbbbd30bb58030fe32c61e0b9bdb3cbd674bf24e",
+    "3f92a6099337ff80697a0181cb3e130339819109",
+})
 
 
-def private_terms_file() -> Path | None:
-    """The private denylist: $RSP_PRIVATE_TERMS, else local/private-terms.txt (gitignored).
-    Hostnames and user names that must not be published cannot be listed in this file."""
+def primary_worktree(repo: Path = REPO_ROOT) -> Path | None:
+    """The main working tree of the repository that `repo` belongs to: `repo` itself, or the
+    checkout a linked worktree was made from. None outside git and for a bare repository."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+    except OSError:
+        return None
+    first = res.stdout.split("\n\n", 1)[0].splitlines()
+    if res.returncode != 0 or not first or not first[0].startswith("worktree ") or "bare" in first:
+        return None
+    return Path(first[0][len("worktree "):])
+
+
+def private_terms_file(repo: Path = REPO_ROOT) -> Path | None:
+    """The private denylist: $RSP_PRIVATE_TERMS, else local/private-terms.txt (gitignored) in
+    this checkout, else the same file in the main checkout, so that a linked worktree, where
+    builders work and landings run, uses the main checkout's list. Hostnames and user names
+    that must not be published cannot be listed in this file."""
     named = os.environ.get(PRIVATE_TERMS_ENV)
-    path = Path(named) if named else PRIVATE_TERMS_DEFAULT
-    return path if path.is_file() else None
+    if named:
+        return Path(named) if Path(named).is_file() else None
+    candidates = [repo / PRIVATE_TERMS_REL]
+    primary = primary_worktree(repo)
+    if primary is not None:
+        candidates.append(primary / PRIVATE_TERMS_REL)
+    return next((path for path in candidates if path.is_file()), None)
+
+
+def landing() -> bool:
+    return os.environ.get(LANDING_ENV) == "1"
 
 
 def load_private_terms(path: Path) -> list[str]:
@@ -204,6 +248,25 @@ def load_private_terms(path: Path) -> list[str]:
         if term:
             terms.append(term)
     return terms
+
+
+def private_terms_or_skip(repo: Path = REPO_ROOT) -> list[str]:
+    """The denylisted terms. Without a list (or with an empty one) the term test skips, except
+    in a landing check, where that is a failure."""
+    terms_file = private_terms_file(repo)
+    terms = load_private_terms(terms_file) if terms_file else []
+    if terms:
+        return terms
+    if terms_file:
+        what = f"private denylist {terms_file} lists no terms"
+    else:
+        what = (
+            f"no private denylist: put one term per line in {PRIVATE_TERMS_REL} of the main checkout "
+            f"(gitignored) or name a file in ${PRIVATE_TERMS_ENV}"
+        )
+    if landing():
+        pytest.fail(f"landing check ({LANDING_ENV}=1): {what}")
+    pytest.skip(what)
 
 
 def find_private_terms(text: str, terms: list[str]) -> list[tuple[int, str]]:
@@ -272,35 +335,47 @@ def require_git_checkout(repo: Path = REPO_ROOT) -> None:
         pytest.skip(f"{repo} is not a git checkout (or git is not installed): no commit history to check")
 
 
-def commit_messages(repo: Path = REPO_ROOT) -> list[tuple[str, str]]:
-    """(short hash, full message) of every commit reachable from HEAD."""
+def commit_messages(repo: Path = REPO_ROOT) -> list[tuple[str, str, str]]:
+    """(full hash, short hash, full message) of every commit reachable from HEAD."""
     res = subprocess.run(
-        ["git", "-C", str(repo), "log", "--format=%h%x01%B%x00"],
+        ["git", "-C", str(repo), "log", "--format=%H %h%x01%B%x00"],
         capture_output=True, text=True, timeout=60, check=True,
     )
-    out: list[tuple[str, str]] = []
+    out: list[tuple[str, str, str]] = []
     for chunk in res.stdout.split("\x00"):
         if "\x01" in chunk:
-            sha, body = chunk.strip("\n").split("\x01", 1)
-            out.append((sha, body))
+            shas, body = chunk.strip("\n").split("\x01", 1)
+            full, sha = shas.split(" ", 1)
+            out.append((full, sha, body))
     return out
 
 
-def scan_commit_messages(repo: Path = REPO_ROOT, terms: list[str] | None = None, only_terms: bool = False) -> list[str]:
+def scan_commit_messages(
+    repo: Path = REPO_ROOT, terms: list[str] | None = None, only_terms: bool = False,
+    exempt: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Findings in commit messages; `exempt` names commits (by full id) that are not reported."""
     leaks: list[str] = []
-    for sha, body in commit_messages(repo):
+    for full, sha, body in commit_messages(repo):
+        if full in exempt:
+            continue
         found = find_private_terms(body, terms or []) if only_terms else scan_text(body, "", terms)
         leaks.extend(f"commit {sha}:{lineno}: {what}" for lineno, what in found)
     return leaks
 
 
-def personal_commit_emails(repo: Path = REPO_ROOT) -> list[str]:
-    """Author and committer addresses in the history that belong to a personal mail provider."""
+def personal_commit_emails(repo: Path = REPO_ROOT, exempt: frozenset[str] = KNOWN_PERSONAL_EMAIL_COMMITS) -> list[str]:
+    """Author and committer addresses in the history that belong to a personal mail provider,
+    as "short-hash address", except on the commits in `exempt` (full ids)."""
     res = subprocess.run(
-        ["git", "-C", str(repo), "log", "--format=%h %ae%n%h %ce"],
+        ["git", "-C", str(repo), "log", "--format=%H %h %ae%n%H %h %ce"],
         capture_output=True, text=True, timeout=60, check=True,
     )
-    bad = {line.strip() for line in res.stdout.splitlines() if PERSONAL_EMAIL_RE.fullmatch(line.split(" ", 1)[-1].strip())}
+    bad = set()
+    for line in res.stdout.splitlines():
+        full, sha, address = (line.split(" ", 2) + ["", ""])[:3]
+        if full not in exempt and PERSONAL_EMAIL_RE.fullmatch(address.strip()):
+            bad.add(f"{sha} {address.strip()}")
     return sorted(bad)
 
 
@@ -370,7 +445,8 @@ def test_f1_t1_no_owner_username_or_home_path_leaks() -> None:
 
 
 def test_f1_t1_no_personal_email_in_commit_authors() -> None:
-    """Any contributor identity is fine except a mailbox at a personal mail provider."""
+    """Any contributor identity is fine except a mailbox at a personal mail provider. The two
+    old commits of RESPEAKER-37 are exceptions by commit id."""
     require_git_checkout()
     assert personal_commit_emails() == []
 
@@ -404,19 +480,12 @@ def test_f1_t1_commit_messages_pass_the_same_privacy_rules() -> None:
 
 
 def test_f1_t1_private_denylist_terms_absent_from_files_and_commit_messages() -> None:
-    """Site-specific names (hosts, user names) come from a private, untracked list."""
-    terms_file = private_terms_file()
-    if terms_file is None:
-        pytest.skip(
-            f"no private denylist: put one term per line in {PRIVATE_TERMS_DEFAULT.relative_to(REPO_ROOT)} "
-            f"(gitignored) or name a file in ${PRIVATE_TERMS_ENV}"
-        )
-    terms = load_private_terms(terms_file)
-    if not terms:
-        pytest.skip(f"private denylist {terms_file} lists no terms")
+    """Site-specific names (hosts, user names) come from a private, untracked list. Every file
+    and every commit message is checked, except the old messages of RESPEAKER-37."""
+    terms = private_terms_or_skip()
     leaks = scan_repo_files(terms=terms, only_terms=True)
     if is_git_checkout():
-        leaks += scan_commit_messages(terms=terms, only_terms=True)
+        leaks += scan_commit_messages(terms=terms, only_terms=True, exempt=KNOWN_PRIVATE_TERM_COMMITS)
     assert not leaks, "Private terms found:\n" + "\n".join(leaks)
 
 
@@ -744,3 +813,99 @@ def test_f1_t2_scanners_find_planted_violations_in_files_and_commit_messages(tmp
     assert scan_repo_files(repo, terms=["boxname"], only_terms=True) == [
         "README.md:6: private term 'boxname': login on boxname"
     ]
+
+
+def _head(repo: Path) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30, check=True
+    ).stdout.strip()
+
+
+def test_f1_t2_a_linked_worktree_finds_the_main_checkouts_private_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(PRIVATE_TERMS_ENV, raising=False)
+    repo = _scratch_repo(tmp_path)
+    (repo / ".gitignore").write_text("local/\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "ignore local")
+    linked = tmp_path / "linked"
+    _git(repo, "worktree", "add", "-q", "-b", "wt/x", str(linked))
+    assert private_terms_file(linked) is None
+    assert private_terms_file(tmp_path) is None   # not a checkout
+
+    main_list = repo / "local" / "private-terms.txt"
+    main_list.parent.mkdir()
+    main_list.write_text("zorbel\n", encoding="utf-8")
+    assert private_terms_file(repo) == main_list
+    assert private_terms_file(linked) is not None and private_terms_file(linked).resolve() == main_list.resolve()
+    assert private_terms_or_skip(linked) == ["zorbel"]
+
+    own_list = linked / "local" / "private-terms.txt"
+    own_list.parent.mkdir()
+    own_list.write_text("quindle\n", encoding="utf-8")
+    assert private_terms_file(linked) == own_list
+
+
+def _terms_outcome(repo: Path) -> str:
+    """What private_terms_or_skip does, as text: a skip raised inside a test would make that
+    test skip, not fail, so both outcomes are caught here and compared."""
+    try:
+        return "terms " + " ".join(private_terms_or_skip(repo))
+    except pytest.skip.Exception as e:
+        return f"skip: {e}"
+    except pytest.fail.Exception as e:
+        return f"fail: {e}"
+
+
+def test_f1_t2_a_landing_without_a_private_list_fails_instead_of_skipping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(PRIVATE_TERMS_ENV, str(tmp_path / "missing.txt"))
+    monkeypatch.delenv(LANDING_ENV, raising=False)
+    assert _terms_outcome(tmp_path).startswith("skip: no private denylist")
+    monkeypatch.setenv(LANDING_ENV, "1")
+    assert _terms_outcome(tmp_path).startswith("fail: landing check (RSP_LANDING=1): no private denylist")
+
+    empty = tmp_path / "empty.txt"
+    empty.write_text("# nothing yet\n", encoding="utf-8")
+    monkeypatch.setenv(PRIVATE_TERMS_ENV, str(empty))
+    assert _terms_outcome(tmp_path) == f"fail: landing check (RSP_LANDING=1): private denylist {empty} lists no terms"
+    monkeypatch.setenv(LANDING_ENV, "0")
+    assert _terms_outcome(tmp_path) == f"skip: private denylist {empty} lists no terms"
+
+    listed = tmp_path / "listed.txt"
+    listed.write_text("zorbel\nquindle\n", encoding="utf-8")
+    monkeypatch.setenv(PRIVATE_TERMS_ENV, str(listed))
+    monkeypatch.setenv(LANDING_ENV, "1")
+    assert _terms_outcome(tmp_path) == "terms zorbel quindle"
+
+
+def test_f1_t2_exceptions_are_by_full_commit_id_and_hide_only_those_commits(tmp_path: Path) -> None:
+    repo = _scratch_repo(tmp_path)
+    mail = "some.body@" + "gmail" + ".com"
+    (repo / "f").write_text("1\n", encoding="utf-8")
+    _git(repo, "add", "f")
+    _git(repo, "commit", "-q", "-m", "old\n\nrun from zorbel", email=mail)
+    old = _head(repo)
+    (repo / "f").write_text("2\n", encoding="utf-8")
+    _git(repo, "commit", "-q", "-am", "new\n\nrun from zorbel", email=mail)
+    new = _head(repo)
+
+    def reported(lines: list[str]) -> set[str]:
+        return {line.split()[1].split(":")[0] if line.startswith("commit ") else line.split()[0] for line in lines}
+
+    terms = ["zorbel"]
+    assert reported(scan_commit_messages(repo, terms, only_terms=True)) == {old[:7], new[:7]}
+    assert reported(scan_commit_messages(repo, terms, only_terms=True, exempt=frozenset({old}))) == {new[:7]}
+    assert reported(scan_commit_messages(repo, terms, only_terms=True, exempt=frozenset({old[:7]}))) == {old[:7], new[:7]}
+    assert reported(personal_commit_emails(repo, exempt=frozenset())) == {old[:7], new[:7]}
+    assert reported(personal_commit_emails(repo, exempt=frozenset({old}))) == {new[:7]}
+    assert reported(personal_commit_emails(repo, exempt=frozenset({old[:7]}))) == {old[:7], new[:7]}
+
+
+def test_f1_t2_the_history_exceptions_are_the_old_commits_of_respeaker_37() -> None:
+    for ids in (KNOWN_PERSONAL_EMAIL_COMMITS, KNOWN_PRIVATE_TERM_COMMITS):
+        assert all(re.fullmatch(r"[0-9a-f]{40}", c) for c in ids), ids
+    assert {c[:7] for c in KNOWN_PERSONAL_EMAIL_COMMITS} == {"05fee29", "5e21f91"}
+    assert {c[:7] for c in KNOWN_PRIVATE_TERM_COMMITS} == {"da6c7bf", "dbbbd30", "3f92a60"}
