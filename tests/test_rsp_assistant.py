@@ -3903,10 +3903,11 @@ def test_a_wake_not_confirmed_runs_no_call_sent_with_not_for_me(monkeypatch, tmp
 
 def test_a_refused_call_holds_the_conversation_no_longer_than_its_wait_and_gets_no_slow_note(
         monkeypatch, tmp_path, capsys):
-    """The board's wait (2 s), ASSIST_IDLE=2, ASSIST_FRANK_SLOW_S=0.3. After a reply heard out, a
+    """The board's wait (2 s), ASSIST_IDLE=2.5, ASSIST_FRANK_SLOW_S=0.3. After a reply heard out, a
     sentence without the name and a frank call: no note that Frank is slow is said while it waits,
-    the error comes after 2 s, and neither the refused call nor its low note renews the idle time,
-    which ran out meanwhile: the conversation closes at once."""
+    the error comes after 2 s, and neither the refused call nor its low note renews the idle time
+    (the assistant's last act stays the end of reply 1), which ran out meanwhile: the conversation
+    closes once the note has played."""
     g, seen = ScriptedGemini(), {}
 
     async def script(A, hub, tap, sse):
@@ -3914,17 +3915,19 @@ def test_a_refused_call_holds_the_conversation_no_longer_than_its_wait_and_gets_
         await reply(g.ws, 0.4)
         await until(lambda: s.timed == 0 and not s.player.playing())
         await piece(g.ws, "and then we move it to friday")
-        seen["called"] = time.time()
+        seen["called"], seen["active"] = time.time(), s.active
         await call(g.ws, "f", "frank", NAMED_ARGS["frank"])
         await complete(g.ws)
         await until(lambda: closed(hub), timeout=8)
+        seen["active at the end"] = s.active
 
-    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_IDLE="2", ASSIST_FRANK_SLOW_S="0.3",
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_IDLE="2.5", ASSIST_FRANK_SLOW_S="0.3",
                                ASSIST_CHIME="1")
     ((at, r),) = g.conns[0]["responses"]
     assert has(played, pcm(A, A.LOW_NOTE))
     assert A.TOOL_NAME_WAIT == 2.0 and r["response"] == refused(A)
-    assert at - seen["called"] >= 2.0 and closed_at(hub) - at < 1.0
+    assert seen["active at the end"] == seen["active"]
+    assert at - seen["called"] >= 2.0 and closed_at(hub) - at < 1.8     # renewed, it would be 2.5 or more
     assert A.SLOW_NOTE not in [text for _, text in g.conns[0]["texts"]] and hub.of("frank") == []
     assert "frank: no answer" not in capsys.readouterr().err
 
@@ -3982,3 +3985,64 @@ def test_goodbye_cancels_a_call_that_waits_for_the_name(monkeypatch, tmp_path, c
     assert [r["name"] for _, r in g.conns[0]["responses"]] == ["end_conversation"]
     assert seen["asked"] == [] and not has(played, pcm(A, A.LOW_NOTE))
     assert "ask_model: cancelled, the conversation ended" in err and "not run" not in err
+
+
+def test_the_name_said_over_a_reply_counts_for_the_turn_after_it(monkeypatch, tmp_path):
+    """ASSIST_TOOLS_NAME=always. After reply 1 the room says a sentence without the name, which no
+    transcript of the model's own flushes; reply 2 begins and a person talks over it with the name
+    (Google's transcript). The turn Google heard begin over reply 2 is not taken for the one before
+    it: the frank call that follows runs at once, and the two sentences are two dialog lines."""
+    g, seen = ScriptedGemini(), {}
+
+    async def script(A, hub, tap, sse):
+        s = await wake(A, g, sse)
+        await reply(g.ws, 0.4)
+        await until(lambda: s.timed == 0 and not s.player.playing())
+        await piece(g.ws, "and then we move it to friday")
+        await speak(g.ws, 1.5)
+        await talk_over(s, g, sse)
+        await piece(g.ws, "computer ask frank when the ferry leaves")
+        await complete(g.ws)
+        seen["called"] = time.time()
+        await call(g.ws, "f", "frank", NAMED_ARGS["frank"])
+        await until(lambda: g.conns[0]["responses"], timeout=5)
+        seen["dialog"] = list(s.dialog)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_TOOL_NAME_WAIT_S="0.5")
+    ((at, r),) = g.conns[0]["responses"]
+    assert r["response"].get("result") == StartingHub.ANSWER and len(hub.of("frank")) == 1
+    assert at - seen["called"] < 1.5                     # the hub answers after 0.5 s; no wait first
+    assert ("person", "and then we move it to friday") in seen["dialog"]
+
+
+def test_the_models_sound_ends_the_low_notes_exemption_from_the_idle_time(monkeypatch, tmp_path):
+    """The low note of a refused call, played while the board is quiet, renews nothing; once the
+    model's sound comes as well, what plays counts as the assistant's act again."""
+    A = load(monkeypatch, tmp_path, ASSIST_CHIME="1")
+
+    class Player:
+        def __init__(self):
+            self.sound = []
+
+        def playing(self):
+            return bool(self.sound)
+
+        def add(self, pcm):
+            self.sound.append(pcm)
+
+        write = add
+
+        def stop(self):
+            self.sound.clear()
+
+    class Gemini(FakeWS):
+        async def __aiter__(self):
+            data = base64.b64encode(bytes(960)).decode()
+            yield json.dumps({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": data}}]}}})
+
+    s = A.Session("hi")
+    s.player, s.sent_at, s.closed_error = Player(), time.time(), ConnectionError
+    s.low_note()
+    assert s.note_only and s.player.sound == [A.chime_pcm(A.LOW_NOTE)]
+    asyncio.run(s.receive(Gemini()))
+    assert not s.note_only and len(s.player.sound) == 2

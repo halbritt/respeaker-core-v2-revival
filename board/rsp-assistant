@@ -1078,7 +1078,7 @@ class Session:
         self.heard_named = 0         # ...and how far into those pieces the name was found
         self.naming = {}             # calls that wait for the name: id -> {name, since}
         self.low_note_at = -math.inf  # when the low note of a refused call last played
-        self.note_until = 0.0        # ...and until when it plays (it is not an act of the assistant)
+        self.note_only = False       # ...and it alone plays now: no act of the assistant
 
     def touch(self):
         """The assistant acted (the wake's confirmation, a sound, a tool call that ran or ended, a
@@ -1191,10 +1191,9 @@ class Session:
                 or now - self.low_note_at < LOW_NOTE_GAP):
             return
         self.low_note_at = now
-        note = chime_pcm(LOW_NOTE)
         if not self.player.playing():
-            self.note_until = now + len(note) / (2 * PLAY_RATE) + Player.LEAD + 0.1 + TAIL
-        self.player.add(note)
+            self.note_only = True        # until the model's sound comes or the board is quiet again
+        self.player.add(chime_pcm(LOW_NOTE))
 
     def setup(self):
         return setup_message()
@@ -1569,9 +1568,10 @@ class Session:
             if self.waits and not self.holding():
                 await self.note_slow()
             if playing:
-                if now >= self.note_until:   # the low note of a refused call is no act of the assistant
+                if not self.note_only:       # the low note of a refused call is no act of the assistant
                     self.touch()
                 continue
+            self.note_only = False
             if (self.hub is not None and getattr(self.hub, "board_state", None) == "speaking"
                     and not self.ending and not self.done.is_set()):
                 self.report_state("listening")
@@ -1634,8 +1634,10 @@ class Session:
             mic.close()
             log("session: sent %.1f s of microphone" % (sent / (2 * IN_RATE)))
 
-    def flush(self):
-        for parts, role in ((self.heard, "person"), (self.said, "assistant")):
+    def flush(self, person_only=False):
+        """The person's and the assistant's words so far become dialog lines (person_only: the
+        person's alone, when Google hears a new turn begin)."""
+        for parts, role in ((self.heard, "person"), (self.said, "assistant"))[:1 if person_only else 2]:
             text = "".join(parts).strip()
             parts.clear()
             self.heard_named = 0
@@ -1688,6 +1690,7 @@ class Session:
                                 continue
                             self.first_sound()
                             self.confirm("its first sound")
+                            self.note_only = False
                             self.player.write(base64.b64decode(part["inlineData"].get("data", "")))
                             self.touch()
                     if "inputTranscription" in content and self.confirmed:
@@ -1724,6 +1727,9 @@ class Session:
                     kind = event["voiceActivity"].get("type")
                     if kind == "ACTIVITY_START":
                         self.talking = True
+                        # a new turn: its transcript, and when it began, start afresh (a turn talked
+                        # over a reply is not taken for the one before that reply)
+                        self.flush(person_only=True)
                         if now <= self.active + IDLE or self.pending:   # begun within the idle time: heard out
                             self.turn_from, self.turn_to = now, None
                         if (self.limit is None and (self.barge or BARGE == "1")
