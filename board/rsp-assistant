@@ -1081,18 +1081,18 @@ class Session:
         name_at and clears talked_over; a dismissal ends the session with the chime. Words said
         before the session's first sound do not count: they are the wake sentence (whose final
         transcript comes during the session), and a start that is still silent has said nothing
-        to dismiss. The text is never logged."""
+        to dismiss and counts its time from its first sound. The text is never logged."""
         text = (d.get("text") or "").replace("\n", " ").strip()
         if not text or self.stopped is not None:
             return
-        if find_name(text, NAMES, FUZZY) is not None:
-            self.name_at = time.monotonic()
-            self.talked_over = 0
         if self.first_sound_at is None:
             return
         end = d.get("end_at")
         if isinstance(end, (int, float)) and not isinstance(end, bool) and end <= self.first_sound_at:
             return
+        if find_name(text, NAMES, FUZZY) is not None:
+            self.name_at = time.monotonic()
+            self.talked_over = 0
         if is_dismissal(text):
             self.stop("dismissed")
 
@@ -1398,10 +1398,14 @@ class Session:
         the session, with the chime."""
         self.limit, self.limit_at = why, time.monotonic()
         log("session: %s; no new turn, closing" % why)
-        last = self.turn if self.player.playing() and self.timed == self.turn else self.turn - 1
-        self.last_turn = last if self.last_turn is None else min(self.last_turn, last)
+        self.last_reply(self.turn if self.player.playing() and self.timed == self.turn else self.turn - 1)
         self.ending = True
+        self.barge = self.barge_flush = False    # nothing cuts the reply that finishes
         self.end_waits()
+
+    def last_reply(self, turn):
+        """No reply after this turn is played: goodbye, a limit. Once set, it only comes earlier."""
+        self.last_turn = turn if self.last_turn is None else min(self.last_turn, turn)
 
     def idle_end(self):
         """When the idle time ends the session: IDLE after the assistant's own last act. A turn
@@ -1579,7 +1583,7 @@ class Session:
                         if self.heard:
                             self.flush()
                         self.said.append(content["outputTranscription"].get("text", ""))
-                    if content.get("interrupted"):
+                    if content.get("interrupted") and self.limit is None:   # after a limit, the reply finishes
                         cut = self.player.playing()
                         self.player.stop()
                         log("session: interrupted")
@@ -1603,14 +1607,15 @@ class Session:
                         self.talking = True
                         if now <= self.active + IDLE or self.pending:   # begun within the idle time: heard out
                             self.turn_from, self.turn_to = now, None
-                        if (self.barge or BARGE == "1") and self.stop_reply("the person is talking"):
+                        if (self.limit is None and (self.barge or BARGE == "1")
+                                and self.stop_reply("the person is talking")):
                             self.on_talked_over()
                     elif kind == "ACTIVITY_END":
                         self.talking, self.awaiting = False, now
                         self.gemini_end = time.time()
                         if self.turn_from is not None and self.turn_to is None:
                             self.turn_to = now
-                if "toolCall" in event and self.stopped is None:     # not once talked over too often
+                if "toolCall" in event and self.stopped is None and self.limit is None:   # no new turn
                     for call in event["toolCall"].get("functionCalls", []):
                         if call.get("name") == "not_for_me":
                             await self.not_for_me(ws, call)
@@ -1618,7 +1623,8 @@ class Session:
                         if self.start is None:
                             self.confirm("a call of %s" % call.get("name"))
                         if call.get("name") == "end_conversation":
-                            self.ending, self.last_turn = True, self.turn   # before any later reply arrives
+                            self.ending = True
+                            self.last_reply(self.turn)      # before any later reply arrives
                         if call.get("name") in WAITS:
                             self.waits[call.get("id")] = {"name": call["name"], "since": time.monotonic(),
                                                           "noted": False}
@@ -1702,7 +1708,7 @@ class Session:
                     result = {"error": "No model called %s. The models are: %s." % (model, ", ".join(MODELS))}
             elif name == "end_conversation":
                 self.ending = True
-                self.last_turn = self.turn
+                self.last_reply(self.turn)
                 result, scheduling = {"result": "ok"}, "SILENT"
             else:
                 result = {"error": "unknown tool %s" % name}
