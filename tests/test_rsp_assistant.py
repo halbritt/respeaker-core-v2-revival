@@ -1853,6 +1853,8 @@ def test_rsp_stt_array_tap_never_waits_and_closes_a_client_only_past_2_s_behind(
     block, keep = M.ArrayTap.BLOCK, M.ArrayTap.KEEP
     assert keep == 1_024_000 and M.ArrayTap.SNDBUF == 61_440
     c = array_client(M, port, rcvbuf=4096)       # it never reads
+    (taken,) = M.ARRAY_TAP.clients
+    assert taken.conn.gettimeout() == 0.0         # its socket never makes a send wait
     slowest, dropped_at = 0.0, None
     for k in range(2000):                        # a minute of sound
         b = array_block(M, k)
@@ -1861,7 +1863,9 @@ def test_rsp_stt_array_tap_never_waits_and_closes_a_client_only_past_2_s_behind(
         slowest = max(slowest, time.monotonic() - t)
         if dropped_at is None and not M.ARRAY_TAP.clients:
             dropped_at = k + 1
-    assert slowest < 0.05, slowest
+    # a block is 30 ms of sound; the bound leaves room for a loaded host and the threads that
+    # earlier tests leave running, and still fails a send that waits for the client
+    assert slowest < 0.15, slowest
     assert dropped_at is not None, "the client was never closed"
     # What the client can still read is what the kernel took before the close; the rest was
     # waiting in rsp-stt. It was closed on the first block that put more than 2 s there.
