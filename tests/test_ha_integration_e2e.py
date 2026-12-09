@@ -561,7 +561,7 @@ def test_e2e_script_announce_ffmpeg_playback_and_wake_guard(monkeypatch: pytest.
     assert len(chain.played) > 0
     assert np.abs(chain.played).max() <= int(32767 * 0.65) + 1
     assert np.abs(chain.played).max() > 10000
-    assert len(gemini.conns) == 1 and gemini.conns[0]["texts"][0][1] == "hello"
+    assert len(gemini.conns) == 1 and gemini.conns[0]["texts"][0][1] == chain.board_mod.wake_note("computer, hello")
 
 
 def test_e2e_start_conversation_quiet_hours_and_frank_isolation(

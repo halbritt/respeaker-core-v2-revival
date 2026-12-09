@@ -206,7 +206,21 @@ thanks, that's all                                  ends the conversation
   waiting for the 1.5 s that ends an utterance. A Gemini session is kept open and ready, so
   waking costs no connection time; Google closes a session that is sent nothing after 120 s, so it is
   renewed every `ASSIST_WARM_S` seconds (100). No sound is sent to Google before the name.
-- **Talking.** It gives the ready session the time of day and the rest of that sentence, then
+- **Confirming.** A sentence with the name in it is not always said to the board: people talk to
+  each other, and the transcriber mishears. The whole sentence, name included, goes to the ready
+  session quoted in a note from the board, which says that the model calls `not_for_me` and says
+  nothing if it was not said to it. Nothing else from the room goes to Google until the model takes
+  the wake: by its first sound, or by calling a tool other than `not_for_me`. Then the microphone
+  opens from where the wake sentence ended, and the sentence goes to the hub and the journal. After
+  `not_for_me`, or nothing for `ASSIST_WAKE_CONFIRM_S` seconds (8), the session closes without the
+  chime and the journal says `session: stopped (wake not confirmed)`, without the words. Later in a
+  conversation the model calls `not_for_me` for speech that is not for it; the conversation ends
+  with the chime (`session: stopped (not addressed)`). Each sentence with the name gives one
+  journal line, without its words: which transcript, which name, exact or how similar, where it
+  stood, the direction and what became of it, e.g. `wake: early transcript, name 1, exact, word 6
+  of 11, az 140; queued` or `wake: final transcript, name 1, similar 0.94, word 2 of 4; refused
+  (muted)`.
+- **Talking.** It gives the ready session the time of day and that sentence, then
   streams the microphone to it from `rsp-stt`'s tap (`STT_TAP`, the microphone of mic mode after
   the echo canceller, 16-bit mono on a local TCP port) and plays the replies on the speaker. The
   last 8 s of the tap are kept in memory, so the stream starts where the wake utterance ended

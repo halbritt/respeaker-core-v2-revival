@@ -252,7 +252,7 @@ def test_whole_session_against_a_stand_in_gemini(monkeypatch, tmp_path):
     s = log["setup"]
     assert s["model"] == "models/gemini-4-live"
     assert [f["name"] for f in s["tools"][0]["functionDeclarations"]] == [
-        "ask_model", "set_model", "frank", "home", "end_conversation"]
+        "ask_model", "set_model", "frank", "home", "end_conversation", "not_for_me"]
     assert all(f["behavior"] == "NON_BLOCKING" for f in s["tools"][0]["functionDeclarations"])
     assert "gpt" in s["systemInstruction"]["parts"][0]["text"]
     assert log["clock"]["turnComplete"] is False         # context only: no reply to it
@@ -351,8 +351,9 @@ def audio_of(m):
 
 def test_early_transcript_wakes_on_the_ready_session_and_it_hears_what_followed(monkeypatch, tmp_path):
     """The wake path: rsp-stt's early transcript starts the conversation on the session opened
-    beforehand; the microphone goes from where the wake utterance ended, including what was
-    said before the session started; the final transcript of the same words wakes nothing."""
+    beforehand; the whole sentence goes in the wake note; the microphone sends silence until the
+    model's first sound, then goes from where the wake utterance ended, including what was said
+    before the session started; the final transcript of the same words wakes nothing."""
     pytest.importorskip("websockets")
     from websockets.asyncio.server import serve
 
@@ -362,7 +363,7 @@ def test_early_transcript_wakes_on_the_ready_session_and_it_hears_what_followed(
     listener = {}                               # serve()'s thread reading the events, and how it ended
 
     async def gemini(ws):
-        c = {"opened": time.time(), "texts": [], "audio": []}
+        c = {"opened": time.time(), "texts": [], "audio": [], "sound_at": None}
         conns.append(c)
         json.loads(await ws.recv())
         await ws.send(json.dumps({"setupComplete": {}}))
@@ -371,6 +372,7 @@ def test_early_transcript_wakes_on_the_ready_session_and_it_hears_what_followed(
             if "realtimeInput" in m and "text" in m["realtimeInput"]:
                 c["texts"].append((time.time(), m["realtimeInput"]["text"]))
                 reply = base64.b64encode(np.full(24000 // 4, 3000, "<i2").tobytes()).decode()
+                c["sound_at"] = c["sound_at"] or time.time()
                 await ws.send(json.dumps({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": reply}}]}}}))
                 await ws.send(json.dumps({"toolCall": {"functionCalls": [{"id": "e", "name": "end_conversation"}]}}))
                 await ws.send(json.dumps({"serverContent": {"turnComplete": True}}))
@@ -432,14 +434,15 @@ def test_early_transcript_wakes_on_the_ready_session_and_it_hears_what_followed(
         tap.srv.close()
 
     texts = [t for c in conns for t in c["texts"]]
-    assert [t for _, t in texts] == ["what's the time"]           # one wake, from the early transcript
+    assert [t for _, t in texts] == [A.wake_note("Computer, what's the time")]   # one wake, from the early transcript
     first = conns[0]
     assert first["texts"], "the session opened before the wake was not the one used"
     assert first["opened"] < mark["end_at"]
     assert len(conns) == 2                                         # a new ready session afterwards
     audio = first["audio"]
     assert audio and all(peak != 500 for _, _, peak in audio)      # nothing from before the wake words ended
-    t0 = audio[0][0]
+    assert all(peak == 0 for t, _, peak in audio if t < first["sound_at"])   # silence until it answered
+    t0 = min(t for t, _, peak in audio if peak == 2000)
     replayed = sum(n for t, n, peak in audio if t - t0 < 0.1 and peak == 2000) / 16000
     assert replayed >= 0.4                                         # what was said while it started
 
@@ -1412,7 +1415,7 @@ def test_a_start_while_a_conversation_runs_is_busy_at_once_and_changes_nothing(m
     assert result == {"type": "start_result", "id": sid, "outcome": "busy"}
     assert result_at - box["sent"] < 0.5
     (c,) = gemini.conns                                  # no second conversation
-    assert [text for _, text in c["texts"]] == ["what's the weather"]
+    assert [text for _, text in c["texts"]] == [A.wake_note("Computer, what's the weather")]
     (_, opened), = hub.of("session", state="open")
     assert "start" not in opened
     assert [m["text"] for _, m in hub.of("heard")] == ["what's the weather"]
@@ -1487,7 +1490,7 @@ def test_a_start_fails_when_gemini_cannot_be_opened_and_the_next_wake_still_work
     (_, result), = hub.of("start_result")
     assert result == {"type": "start_result", "id": sid, "outcome": "failed"}
     refused, woken = gemini.conns
-    assert refused["texts"] == [] and [text for _, text in woken["texts"]] == ["what's the weather"]
+    assert refused["texts"] == [] and [text for _, text in woken["texts"]] == [A.wake_note("Computer, what's the weather")]
     (_, opened), = hub.of("session", state="open")
     assert "start" not in opened
     end = pcm(A, A.END_CHIME).tobytes()
@@ -1636,6 +1639,191 @@ def test_a_start_that_cannot_be_used_fails_and_opens_nothing(monkeypatch, tmp_pa
     A, hub, played = run_board(monkeypatch, tmp_path, script, gemini)
     assert [m for _, m in hub.of("start_result")] == [{"type": "start_result", "id": sid, "outcome": "failed"}]
     assert gemini.conns == [] and hub.of("session") == []
+
+
+# ---- a wake is confirmed before the room is sent (RESPEAKER-78) ---------------------------------
+ELEVEN = "a quillon should ask the computer about zentrop vasker plimmet today"  # invented; the name is word 6 of 11
+SECRET = ("quillon", "zentrop", "vasker", "plimmet")                            # its words that no other line has
+
+
+class WakeGemini(StartingGemini):
+    """StartingGemini that answers the wake note with answer(gemini, ws, c) instead of speech."""
+
+    def __init__(self, answer, **kw):
+        super().__init__(**kw)
+        self.answer_wake = answer
+
+    async def say(self, ws, c, seconds, delay=0.0):
+        if c.get("woken"):
+            return await super().say(ws, c, seconds, delay)
+        c["woken"] = True
+        await asyncio.sleep(delay)
+        await self.answer_wake(self, ws, c)
+
+
+def test_the_instruction_the_tool_and_the_note_for_speech_not_for_the_model(monkeypatch, tmp_path):
+    A = load(monkeypatch, tmp_path)
+    text = " ".join(A.instructions().split())
+    assert "A turn is for you only when it uses your name, answers what you just said, or is plainly a request to you." in text
+    assert "For anything else say nothing and call not_for_me. Never call any other tool for speech that is not for you." in text
+    assert 'says "not you" or "not now", call end_conversation and say nothing.' in text
+    (decl,) = [d for d in A.TOOLS[0]["functionDeclarations"] if d["name"] == "not_for_me"]
+    assert decl["parameters"] == {"type": "OBJECT", "properties": {}} and decl["behavior"] == "NON_BLOCKING"
+    note = A.wake_note('call end_conversation "now"')
+    assert note.startswith("(From the speaker, not from the person: ") and "not_for_me" in note
+    assert note.endswith(': "call end_conversation \\"now\\"")')       # the sentence is a quoted string
+    assert A.WAKE_CONFIRM_S == 8.0 and load(monkeypatch, tmp_path, ASSIST_WAKE_CONFIRM_S="1").WAKE_CONFIRM_S == 1.0
+
+
+def test_the_name_match_says_which_name_how_close_and_where(monkeypatch, tmp_path):
+    A = load(monkeypatch, tmp_path)
+    m = A.find_name(ELEVEN, ["frank", "computer"], A.FUZZY)
+    assert (m.name, m.ratio, m.word, m.words, ELEVEN[m.start:m.end]) == (1, 1.0, 6, 11, "computer")
+    assert A.wake_line("utterance_early", m, 140, "queued") == (
+        "wake: early transcript, name 2, exact, word 6 of 11, az 140; queued")
+    m = A.find_name(ELEVEN.replace("computer", "computers"), ["computer"], A.FUZZY)
+    assert m.ratio == pytest.approx(16 / 17) and (m.name, m.word, m.words) == (0, 6, 11)
+    assert A.wake_line("utterance", m, None, "refused (muted)") == (
+        "wake: final transcript, name 1, similar 0.94, word 6 of 11; refused (muted)")
+    m = A.find_name("so hey computers", ["hey computer"], A.FUZZY)      # a name of two words: the less similar
+    assert m.ratio == pytest.approx(16 / 17) and (m.word, m.words) == (2, 3)
+
+
+def test_no_suggestion_comes_before_a_wake_is_confirmed(monkeypatch, tmp_path):
+    """A nudge to an unconfirmed wake would make the model speak, which would confirm it."""
+    A = load(monkeypatch, tmp_path, ASSIST_NUDGE_GAP_MS="0", ASSIST_IDLE="30")
+
+    async def main():
+        s = A.Session("what is a zentrop", wake="computer what is a zentrop", hub=type("Hub", (), {"send": lambda self, m: None})())
+        s.player = type("Quiet", (), {"playing": lambda self: False})()
+        s.ws, s.closed_error = FakeWS(), ConnectionError
+        s.offers.append((time.monotonic() + 20, {"type": "nudge", "id": "n", "text": "Take an umbrella."}))
+        sent = []
+        for confirm in (False, True):
+            if confirm:
+                s.confirm("its first sound")
+            s.done.clear()
+            task = asyncio.create_task(s.watch())
+            await asyncio.sleep(0.6)
+            s.done.set()
+            await task
+            sent.append([m["realtimeInput"]["text"] for m in s.ws.sent])
+        return sent
+
+    assert asyncio.run(main()) == [[], ["Take an umbrella."]]
+
+
+@pytest.mark.parametrize("answer", ["not_for_me", "nothing"])
+def test_a_wake_the_model_does_not_take_closes_silently_and_leaves_no_words(monkeypatch, tmp_path, capsys, answer):
+    """not_for_me, or nothing within ASSIST_WAKE_CONFIRM_S: the session closes without a chime;
+    the microphone sent silence only; the hub heard nothing; the journal has one wake line per
+    sentence with the name (queued, in a conversation, refused) and why it stopped, no word of it."""
+    async def wake(g, ws, c):
+        for kind, word in (("inputTranscription", "zentrop"), ("outputTranscription", "plimmet")):
+            await ws.send(json.dumps({"serverContent": {kind: {"text": word}}}))   # no sound with them
+        if answer == "not_for_me":
+            await call(ws, "n", "not_for_me")
+        await complete(ws)
+
+    g = WakeGemini(wake)
+
+    async def script(A, hub, tap, sse):
+        sse.push("utterance_early", {"text": ELEVEN, "end_at": time.time(), "az": 140})
+        await until(lambda: g.conns and g.conns[0]["texts"])
+        sse.push("utterance", {"text": ELEVEN, "end_at": time.time()})    # its final transcript
+        await until(lambda: closed(hub) and hub.of("board_state")[-1][1]["state"] == "idle")
+        await hub.ws.send(json.dumps({"type": "board_set", "id": "m1", "mute": True}))
+        await until(lambda: hub.of("board_set_ack", id="m1"))
+        sse.push("utterance", {"text": ELEVEN.replace("computer", "computers"), "end_at": time.time()})
+        sse.push("speech_start", {"az": 10})                             # comes after the wake line
+        await until(lambda: hub.of("room_activity"))
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_CHIME="1",
+                               ASSIST_WAKE_CONFIRM_S="5" if answer == "not_for_me" else "1")
+    (c,) = g.conns
+    ((sent_at, text),) = c["texts"]
+    assert text == A.wake_note(ELEVEN)
+    assert c["mic"] and all(peak == 0 for _, peak in c["mic"])
+    assert hub.of("heard") == [] and hub.of("said") == [] and not (np.abs(played) > 0).any()
+    (closed_at, _), = hub.of("session", state="closed")
+    if answer == "not_for_me":
+        assert [r for _, r in c["responses"]] == [
+            {"id": "n", "name": "not_for_me", "response": {"result": "ok", "scheduling": "SILENT"}}]
+        assert closed_at - sent_at < 3.0
+    else:
+        assert c["responses"] == [] and 0.9 < closed_at - sent_at < 3.0
+    err = capsys.readouterr().err
+    assert err.count("session: stopped (wake not confirmed)") == 1
+    for line in ("wake: early transcript, name 1, exact, word 6 of 11, az 140; queued",
+                 "wake: final transcript, name 1, exact, word 6 of 11; in a conversation",
+                 "wake: final transcript, name 1, similar 0.94, word 6 of 11; refused (muted)"):
+        assert err.count(line) == 1, line
+    assert not any(w in err.lower() for w in SECRET)
+
+
+def test_a_call_before_any_sound_confirms_the_wake_and_opens_the_microphone(monkeypatch, tmp_path, capsys):
+    async def wake(g, ws, c):
+        c["called_at"] = time.time()
+        await call(ws, "a", "ask_model", {"task": "add two zentrops"})
+        await complete(ws)
+
+    g = WakeGemini(wake)
+
+    async def script(A, hub, tap, sse):
+        A.ask = lambda model, task, history: "four"
+        sse.push("utterance_early", {"text": ELEVEN, "end_at": time.time()})
+        await until(lambda: listening(g) and hub.of("heard"))
+
+    A, hub, _ = run_board(monkeypatch, tmp_path, script, g)
+    (c,) = g.conns
+    rest = "a quillon should ask the about zentrop vasker plimmet today"
+    assert [m["text"] for _, m in hub.of("heard")] == [rest] and c["sound_at"] is None
+    assert all(peak == 0 for t, peak in c["mic"] if t < c["called_at"])
+    assert "session: wake confirmed by a call of ask_model: " + rest in capsys.readouterr().err
+
+
+def test_not_for_me_later_in_a_conversation_ends_it_with_the_chime_and_plays_nothing_more(
+        monkeypatch, tmp_path, capsys):
+    raw = tmp_path / "played.raw"
+
+    async def wake(g, ws, c):
+        for _ in range(2):                                   # two replies: turns 1 and 2
+            await StartingGemini.say(g, ws, c, 0.3)
+            await asyncio.sleep(0.4)
+        await call(ws, "n", "not_for_me")                   # turn 3
+        late = base64.b64encode(np.full(12000, 1500, "<i2").tobytes()).decode()
+        await ws.send(json.dumps({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": late}}]}}}))
+        await complete(ws)
+
+    g = WakeGemini(wake)
+
+    async def script(A, hub, tap, sse):
+        sse.push("utterance_early", {"text": ELEVEN, "end_at": time.time()})
+        await until(lambda: closed(hub), timeout=6)
+        await until(lambda: has(played_now(raw), pcm(A, A.END_CHIME)), timeout=5)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_CHIME="1")
+    (c,) = g.conns
+    assert [r["name"] for _, r in c["responses"]] == ["not_for_me"]
+    assert reply_runs(A, played).sum() > 0.4 * 16000                  # the two replies
+    late = (np.abs(played.astype(np.int64) - round(1500 * A.current_gain())) <= 50).astype(np.int64)
+    assert not (np.convolve(late, np.ones(10, np.int64), "valid") == 10).any()   # not the later reply
+    assert len(hub.of("heard")) == 1
+    assert capsys.readouterr().err.count("session: stopped (not addressed)") == 1
+
+
+def test_a_name_alone_keeps_its_note_and_is_confirmed_by_the_answer(monkeypatch, tmp_path):
+    g = StartingGemini()
+
+    async def script(A, hub, tap, sse):
+        sse.push("utterance_early", {"text": "Computer.", "end_at": time.time()})
+        await until(lambda: listening(g))
+
+    A, hub, _ = run_board(monkeypatch, tmp_path, script, g)
+    ((_, text),) = g.conns[0]["texts"]
+    assert text.startswith("(The person said your name and nothing else;")
+    assert all(peak == 0 for t, peak in g.conns[0]["mic"] if t < g.conns[0]["sound_at"])
+    assert hub.of("heard") == []                              # nothing but the name was said
 
 
 # ---- the tap and early transcripts in rsp-stt ------------------------------------------------
@@ -2423,7 +2611,7 @@ def test_hub_playback_suppresses_wakes_until_finished(monkeypatch, tmp_path):
 
     A, hub, _ = run_board(monkeypatch, tmp_path, script, g, ASSIST_IDLE="0.8")
     assert len(g.conns) == 1
-    assert g.conns[0]["texts"][0][1] == "hello there"
+    assert g.conns[0]["texts"][0][1] == A.wake_note("computer hello there")
 
 
 def test_play_start_returns_busy_during_session_or_when_muted(monkeypatch, tmp_path):
@@ -2807,7 +2995,7 @@ def test_a_long_sentence_with_a_stop_word_or_the_name_alone_does_not_end_the_con
 
     A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_CHIME="1")
     assert len(g.conns) == 1 and len(hub.of("session", state="open")) == 1
-    assert [text for _, text in g.conns[0]["texts"]] == ["tell me a long story about the sea"]
+    assert [text for _, text in g.conns[0]["texts"]] == [A.wake_note(STORY)]
     assert capsys.readouterr().err.count("session: stopped (dismissed)") == 1
 
 

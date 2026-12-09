@@ -229,7 +229,7 @@ def test_a_start_and_the_reply_carry_re_through_the_whole_chain(first_case):
     assert (reply["data"]["mode"], reply["data"]["text"]) == ("tell", REPLY)
     assert [r["response"].get("result") for _, r in first["responses"]] == [ANSWER]
     assert "re" not in ask["data"] and (ask["data"]["mode"], ask["data"]["text"]) == ("ask", ASK)
-    assert later["texts"][0][1] == "ask Frank what is on tomorrow"
+    assert later["texts"][0][1] == chain.A.wake_note("Computer, ask Frank what is on tomorrow")
     assert "speak" in chain.dot.instructions and "re holds the id speak returned" in chain.dot.instructions
     assert [r["response"].get("result") for _, r in later["responses"]] == [ANSWER]
     assert [(rid, text) for rid, text, _ in chain.dot.calls] == [(reply["data"]["id"], ANSWER), (ask["data"]["id"], ANSWER)]
