@@ -237,8 +237,8 @@ thanks, that's all                                  ends the conversation
   them end the conversation with the chime (`ASSIST_TALKED_OVER_MAX`, 2; 0 turns it off); a reply
   that plays to its end, or the name heard in between, starts the count again. No new turn is
   taken `ASSIST_NAME_MAX_S` (180) after the name was last heard, or `ASSIST_MAX_SESSION` (600)
-  after the conversation began: the name is the wake, or `rsp-stt`'s transcript with the name
-  anywhere during the conversation, which renews the time and keeps the context; for a
+  after the conversation began: the name is the wake, or `rsp-stt`'s or Google's transcript with
+  the name anywhere during the conversation, which renews the time and keeps the context; for a
   conversation that Frank or Home Assistant starts the time counts from its first sound. From
   that moment the microphone sends Google silence, open calls are cancelled, a reply that is
   playing finishes and no later one is played, then the chime. These limits hold while the board
@@ -259,8 +259,24 @@ thanks, that's all                                  ends the conversation
   first sound, so the wake sentence never ends its own conversation; the transcript follows the
   words by one to three seconds, and talking over the board stops the reply sooner. The journal
   says `session: stopped (dismissed)` or `(muted)`, never what was said.
+- **The name before a request that leaves the house.** `ask_model` (a background model), `frank`
+  and `home` run only in a confirmed conversation and, with `ASSIST_TOOLS_NAME=always` (the
+  default), only when the name was heard in the turn that led to the call, that is since the reply
+  before it began, in `rsp-stt`'s transcript or in Google's transcript of the turn. A
+  conversation's first turn has it in the wake sentence; for a conversation that Frank or Home
+  Assistant starts, the person's answer to its message counts as named. So "and the fan too" after
+  "turn on the lamp" needs the name, and so does a follow-up that the voice hands to a background
+  model, or a second call the model makes itself after it has spoken; answers the voice gives
+  itself, Google Search, `set_model` and goodbye need none. `ASSIST_TOOLS_NAME=interrupted` asks
+  for the name only after a reply that someone stopped by talking over it. A call that needs the
+  name and does not have it waits `ASSIST_TOOL_NAME_WAIT_S` (2) for it, since `rsp-stt`'s
+  transcript follows the words by a second or more, and is then not run: no request goes out, the
+  model is told to say nothing, the board plays one low note (when chimes are on, at most once in
+  5 s) so a person who was talking to it knows to say the name, and the journal says e.g.
+  `session: frank not run (the name was not heard since reply 2 began)`, never the request.
 - **Background models.** The voice model hands a task to `ask_model` and keeps talking; the
-  answer comes back as the tool's result and is spoken when the voice is free. The models are
+  answer comes back as the tool's result and is spoken when the voice is free (after a first turn,
+  with the name; see above). The models are
   a list of spoken names in `ASSIST_MODELS`: Claude Sonnet, Opus, Fable and Haiku, GPT,
   Gemini, Grok, DeepSeek and Kimi through OpenRouter, and `qwen`, the local llama server on
   the workstation. The voice model also has Google Search, for news, weather and other current facts.

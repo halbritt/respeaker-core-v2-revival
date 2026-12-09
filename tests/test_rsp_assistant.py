@@ -1141,16 +1141,17 @@ async def until(cond, timeout=10.0):
 
 class StartingHub(StandInHub):
     """rsp-hub with starts: keeps the board's hello and every message after it with the clock time
-    it arrived, sends starts when the test asks, and answers frank requests after `delay` s."""
+    it arrived, sends starts when the test asks, and answers frank requests after `delay` s. With
+    `home` it also reaches Home Assistant and answers each home request at once."""
     ANSWER = "I will renew it."
 
-    def __init__(self, delay=0.5):
+    def __init__(self, delay=0.5, home=False):
         super().__init__(delay)
-        self.hello, self.ws, self.got = None, None, []
+        self.hello, self.ws, self.got, self.reach_home = None, None, [], home
 
     async def handler(self, ws):
         self.hello = json.loads(await ws.recv())
-        await ws.send(json.dumps({"type": "prefetch", "text": "", "frank": True}))
+        await ws.send(json.dumps({"type": "prefetch", "text": "", "frank": True, "home": self.reach_home}))
         self.ws = ws
         async for raw in ws:
             m = json.loads(raw)
@@ -1159,6 +1160,8 @@ class StartingHub(StandInHub):
                 self.requests.append((time.time(), m))
                 if self.delay is not None:
                     self.tasks.append(asyncio.create_task(self.reply(ws, m["id"])))
+            elif m.get("type") == "home" and self.reach_home:
+                await ws.send(json.dumps({"type": "home_reply", "id": m["id"], "text": "Done."}))
 
     async def reply(self, ws, rid):
         await asyncio.sleep(self.delay)
@@ -1184,11 +1187,12 @@ class StartingGemini:
     `note_delay` s to Frank's note, none when `silent`), the person's answer (the tap at PERSON) with a frank call, and Frank's answer
     with more speech; `bye` adds end_conversation to each reply. The first `refuse` connections
     are closed before setupComplete, which comes `setup_delay` s late. on_sound() runs 0.15 s before
-    the first sound of each connection."""
+    the first sound of each connection. `answer` is Google's transcript of the person's answer."""
 
     def __init__(self, silent=False, bye=False, refuse=0, setup_delay=0.0, on_sound=None, note_delay=0.3,
-                 reply=0.5):
+                 reply=0.5, answer=ANSWER):
         self.silent, self.bye, self.refuse, self.setup_delay = silent, bye, refuse, setup_delay
+        self.answer_text = answer
         self.reply = reply if isinstance(reply, list) else [reply]
         self.note_delay = note_delay
         self.on_sound = on_sound
@@ -1250,18 +1254,19 @@ class StartingGemini:
         await complete(ws)
 
     async def answer(self, ws):
-        await ws.send(json.dumps({"serverContent": {"inputTranscription": {"text": ANSWER}}}))
+        await ws.send(json.dumps({"serverContent": {"inputTranscription": {"text": self.answer_text}}}))
         await call(ws, "f", "frank", {"mode": "tell", "text": "renew it"})
         await complete(ws)
 
 
-def run_board(monkeypatch, tmp_path, script, gemini, hub_delay=0.5, level=ROOM, **env):
-    """serve() against the stand-in Gemini, a stand-in hub, rsp-stt's events and the fake tap and
-    aplay; script(A, hub, tap, sse) drives it. Returns the module, the hub and the sound played."""
+def run_board(monkeypatch, tmp_path, script, gemini, hub_delay=0.5, level=ROOM, home=False, **env):
+    """serve() against the stand-in Gemini, a stand-in hub (with `home`, one that reaches Home
+    Assistant), rsp-stt's events and the fake tap and aplay; script(A, hub, tap, sse) drives it.
+    Returns the module, the hub and the sound played."""
     pytest.importorskip("websockets")
     from websockets.asyncio.server import serve
 
-    tap, sse, hub = FakeTap(level), FakeEvents(), StartingHub(hub_delay)
+    tap, sse, hub = FakeTap(level), FakeEvents(), StartingHub(hub_delay, home=home)
 
     async def main(A):
         async with serve(hub.handler, "127.0.0.1", 0) as hs, serve(gemini.handler, "127.0.0.1", 0) as gs:
@@ -2418,7 +2423,8 @@ def converse_with_home(monkeypatch, tmp_path, on_text, on_response, hub, **env):
 
 def test_home_end_to_end_roundtrip_keeps_session_open_without_frank_note(monkeypatch, tmp_path):
     """toolCall -> HubLink home -> home_reply -> toolResponse(WHEN_IDLE); open call holds past
-    ASSIST_IDLE and does not emit Frank's SLOW_NOTE."""
+    ASSIST_IDLE and does not emit Frank's SLOW_NOTE. The act comes after the query's spoken reply,
+    so with ASSIST_TOOLS_NAME=always its turn has the name in Google's transcript."""
     hub = StandInHomeHub(delay=1.6, home_ready=True)
 
     async def on_text(ws, n, text):
@@ -2429,6 +2435,7 @@ def test_home_end_to_end_roundtrip_keeps_session_open_without_frank_note(monkeyp
 
     async def on_response(ws, r):
         if r["name"] == "home" and r["id"] == "h1":
+            await piece(ws, "computer and set them to half")
             await call(ws, "h2", "home", HOME_ACT)
             await complete(ws)
         elif r["name"] == "home" and r["id"] == "h2":
@@ -2917,7 +2924,7 @@ def test_mute_during_a_reply_stops_it_at_once_without_the_chime_and_wakes_nothin
 
 
 def test_mute_while_a_frank_call_is_open_ends_the_conversation_and_cancels_the_call(monkeypatch, tmp_path, capsys):
-    g = StartingGemini()
+    g = StartingGemini(answer="computer " + ANSWER)      # a follow-up that reaches Frank says the name
     seen = {}
 
     async def script(A, hub, tap, sse):
@@ -3660,3 +3667,318 @@ def test_the_idle_time_does_not_run_before_the_wake_is_confirmed(monkeypatch, tm
     assert not has(played, pcm(A, A.END_CHIME))
     err = capsys.readouterr().err
     assert "session: stopped (wake not confirmed)" in err and "without speech" not in err
+
+
+# ---- the name before a request that leaves the house or acts in it ---------------------------
+TASK = "how far is the lighthouse at quillmere"            # invented requests, one per tool
+NAMED_ARGS = {"ask_model": {"task": TASK},
+              "frank": {"mode": "ask", "text": "when does the ferry to brannock leave"},
+              "home": HOME_ACT}
+SECRET = {"ask_model": "quillmere", "frank": "brannock", "home": "kitchen"}   # a word of each
+RAN = re.compile(r"^(ask \w+|frank (ask|tell)|home (act|query)):", re.M)     # the lines of a call that ran
+
+
+def refused(A):
+    """The tool response of a call that was not run for want of the name."""
+    return {"error": A.NOT_NAMED, "scheduling": "SILENT"}
+
+
+def after_a_reply(monkeypatch, tmp_path, tool, before="heard out", name=None, again=False, **env):
+    """Wake the board with STORY. The stand-in plays reply 1 (to its end, or "talked over"), then
+    reports the room's next sentence in Google's transcript and calls `tool`. name: "google", the
+    name is in that transcript, split across two pieces; "rsp-stt first", rsp-stt's transcript with
+    the name arrives before the call; "rsp-stt late", it arrives 1 s after the call, for a sentence
+    that ended before it. again: the same call once more after the first is answered. Returns the
+    module, the hub, the sound played since reply 1 ended, and what was seen: what reached a
+    background model, the tool responses (clock time, response) and when the call was made."""
+    g, seen = ScriptedGemini(), {"asked": []}
+
+    async def script(A, hub, tap, sse):
+        A.ask = lambda model, task, history: seen["asked"].append(task) or "twelve miles"
+        s = await wake(A, g, sse)
+        if before == "talked over":
+            await reply(g.ws, 1.5)
+            await talk_over(s, g, sse)
+        else:
+            await reply(g.ws, 0.4)
+            await until(lambda: s.timed == 0)
+        await until(lambda: not s.player.playing())
+        seen["quiet"] = len(played_now(tmp_path / "played.raw"))
+        if name == "rsp-stt first":
+            sse.push("utterance", {"text": "computer how far is it now", "end_at": time.time()})
+            await until(lambda: s.name_said > s.began[0])
+        if name == "google":
+            await piece(g.ws, "and how far is it now comp")
+            await piece(g.ws, "uter")
+        else:
+            await piece(g.ws, "and then we move it to friday")
+        seen["called"] = time.time()
+        await call(g.ws, "c1", tool, NAMED_ARGS[tool])
+        await complete(g.ws)
+        if name == "rsp-stt late":
+            await asyncio.sleep(1.0)
+            seen["named"] = time.time()
+            sse.push("utterance", {"text": "computer how far is it now", "end_at": seen["called"] - 0.2})
+        responses = g.conns[0]["responses"]
+        await until(lambda: responses, timeout=6)
+        if again:
+            await call(g.ws, "c2", tool, NAMED_ARGS[tool])
+            await complete(g.ws)
+            await until(lambda: len(responses) == 2, timeout=6)
+        await asyncio.sleep(0.5)                         # a low note has played; a request has arrived
+        seen["responses"] = list(responses)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, home=True, **env)
+    return A, hub, played[seen["quiet"]:], seen
+
+
+def test_which_calls_need_the_name_and_since_when(monkeypatch, tmp_path):
+    """ASSIST_TOOLS_NAME is always unless set to interrupted; ASSIST_TOOL_NAME_WAIT_S is 2. A call
+    in a session's first turn needs no name. A later one needs it heard since the reply before the
+    call began: rsp-stt's transcript counts from the end of its sentence, so one said before that
+    reply began does not count, though it arrives after; Google's counts from the turn's first piece,
+    and a name split across pieces counts. interrupted asks for it only when that reply was talked
+    over. A session not confirmed is refused whatever is heard."""
+    A = load(monkeypatch, tmp_path)
+    assert (A.TOOLS_NAME, A.TOOL_NAME_WAIT, A.NAMED) == ("always", 2.0, ("ask_model", "frank", "home"))
+    settings = (BOARD_DIR / "rsp-assistant.env").read_text()
+    assert "\nASSIST_TOOLS_NAME=always\n" in settings and "\nASSIST_TOOL_NAME_WAIT_S=2\n" in settings
+    assert load(monkeypatch, tmp_path, ASSIST_TOOLS_NAME="sometimes").TOOLS_NAME == "always"
+    B = load(monkeypatch, tmp_path, ASSIST_TOOLS_NAME="Interrupted")
+    assert B.TOOLS_NAME == "interrupted"
+
+    s = A.Session("hi")                                  # started by hand: confirmed
+    s.name_said = 50.0                                   # ...with the name at 50
+    assert s.name_gate() is None
+    s.began, s.first_sound_at = {0: 100.0}, 100.0
+    assert s.name_gate() is None                         # in reply 1's own turn
+    s.turn = 1
+    assert s.name_gate()[:2] == (1, 100.0)
+    s.on_transcript({"text": "computer and the next one", "end_at": 100.5})
+    assert s.name_gate() is None
+    s.began[1], s.turn = 101.0, 2
+    assert s.name_gate()[:2] == (2, 101.0)
+    s.on_transcript({"text": "computer and the next one", "end_at": 100.9})   # ended before reply 2
+    assert s.name_gate()[:2] == (2, 101.0)
+    s.heard, s.heard_from = ["and the next one comp"], 101.5
+    s.name_in_turn()
+    assert s.name_gate()[:2] == (2, 101.0)
+    s.heard.append("uter")
+    s.name_in_turn()
+    assert s.name_gate() is None and s.name_said == 101.5
+    s.confirmed = False
+    assert s.name_gate()[:2] == (None, None)
+    assert asyncio.run(s.name_check((None, None, 0.0))) == "the conversation is not confirmed"
+
+    t = B.Session("hi")
+    t.began, t.turn, t.name_said = {0: 100.0, 1: 101.0}, 2, 50.0
+    assert t.name_gate() is None                         # reply 2 played to its end
+    t.talked_over_replies = {0}
+    assert t.name_gate() is None                         # only the reply before the call counts
+    t.talked_over_replies = {1}
+    assert t.name_gate()[:2] == (2, 101.0)
+
+
+@pytest.mark.parametrize("mode", ["always", "interrupted"])
+def test_a_call_in_the_first_turn_of_a_confirmed_wake_runs(monkeypatch, tmp_path, mode):
+    """The wake sentence holds the name: ask_model in the first turn reaches the background model
+    at once, in both modes."""
+    g, seen = ScriptedGemini(), {"asked": []}
+
+    async def script(A, hub, tap, sse):
+        A.ask = lambda model, task, history: seen["asked"].append(task) or "twelve miles"
+        await wake(A, g, sse)
+        seen["called"] = time.time()
+        await speak(g.ws, 0.3)
+        await call(g.ws, "a", "ask_model", NAMED_ARGS["ask_model"])
+        await complete(g.ws)
+        await until(lambda: g.conns[0]["responses"])
+
+    run_board(monkeypatch, tmp_path, script, g, ASSIST_TOOLS_NAME=mode)
+    ((at, r),) = g.conns[0]["responses"]
+    assert seen["asked"] == [TASK] and r["response"]["result"] == "twelve miles"
+    assert at - seen["called"] < 1.0                     # no wait for a name
+
+
+@pytest.mark.parametrize("tool", ["ask_model", "frank", "home"])
+def test_after_a_reply_heard_out_a_call_without_the_name_is_not_run(monkeypatch, tmp_path, capsys, tool):
+    """The incident's shape, ASSIST_TOOLS_NAME=always: reply 1 plays to its end, the room's next
+    sentence has no name, and the model calls ask_model, frank or home (act). Nothing reaches a
+    background model, Frank or the home; after the wait the model gets a silent error; the low note
+    plays once, also for a second refused call within 5 s; one line per call names the tool and
+    the reason, with none of the request's words."""
+    A, hub, played, seen = after_a_reply(monkeypatch, tmp_path, tool, again=True, ASSIST_CHIME="1",
+                                         ASSIST_TOOL_NAME_WAIT_S="0.6")
+    err = capsys.readouterr().err
+    assert A.TOOLS_NAME == "always"
+    assert seen["asked"] == [] and hub.of("frank") == [] and hub.of("home") == []
+    (t1, r1), (_, r2) = seen["responses"]
+    assert r1["response"] == r2["response"] == refused(A)
+    assert t1 - seen["called"] >= 0.6
+    assert played.tobytes().count(pcm(A, A.LOW_NOTE).tobytes()) == 1
+    assert err.count("session: %s not run (the name was not heard since reply 1 began)\n" % tool) == 2
+    assert SECRET[tool] not in err and not RAN.search(err)
+
+
+@pytest.mark.parametrize("name", ["google", "rsp-stt late"])
+def test_the_name_in_either_transcript_of_the_turn_lets_the_call_run(monkeypatch, tmp_path, capsys, name):
+    """ASSIST_TOOLS_NAME=always, after a reply heard out: the name in Google's transcript of the
+    turn, split across two pieces, lets the call run at once; the name only in rsp-stt's transcript,
+    which arrives 1 s after the call, lets it run once it has come (the wait is 2 s)."""
+    A, hub, played, seen = after_a_reply(monkeypatch, tmp_path, "ask_model", name=name)
+    ((at, r),) = seen["responses"]
+    assert seen["asked"] == [TASK] and r["response"]["result"] == "twelve miles"
+    if name == "google":
+        assert at - seen["called"] < 1.0
+    else:
+        assert at >= seen["named"]
+    assert "not run" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("tool,before,name,runs", [
+    ("ask_model", "talked over", None, False),
+    ("frank", "talked over", None, False),
+    ("home", "talked over", None, False),
+    ("ask_model", "talked over", "rsp-stt first", True),
+    ("home", "heard out", None, True),
+])
+def test_interrupted_asks_for_the_name_only_after_a_reply_talked_over(
+        monkeypatch, tmp_path, capsys, tool, before, name, runs):
+    """ASSIST_TOOLS_NAME=interrupted. After a reply talked over, ask_model, frank and home (act) are
+    not run: the model gets a silent error, nothing is played for it (chimes off), and the log names
+    the tool, none of the request's words. With the name heard after that reply, the call runs; after
+    a reply heard out, a follow-up without the name runs."""
+    A, hub, played, seen = after_a_reply(monkeypatch, tmp_path, tool, before=before, name=name,
+                                         ASSIST_TOOLS_NAME="interrupted", ASSIST_TOOL_NAME_WAIT_S="0.5")
+    err = capsys.readouterr().err
+    ((_, r),) = seen["responses"]
+    if runs:
+        assert "error" not in r["response"] and "not run" not in err
+        assert seen["asked"] == [TASK] if tool == "ask_model" else len(hub.of("home")) == 1
+        return
+    assert seen["asked"] == [] and hub.of("frank") == [] and hub.of("home") == []
+    assert r["response"] == refused(A)
+    assert not (np.abs(played) > 1000).any()
+    assert "session: %s not run (reply 1 was talked over and the name was not heard since)\n" % tool in err
+    assert SECRET[tool] not in err and not RAN.search(err)
+
+
+@pytest.mark.parametrize("first", ["ask_model", "not_for_me"])
+def test_a_wake_not_confirmed_runs_no_call_sent_with_not_for_me(monkeypatch, tmp_path, capsys, first):
+    """A wake not confirmed; the stand-in sends ask_model and not_for_me in one message, in either
+    order: nothing runs, only not_for_me is answered, and the session closes silently. The next
+    wake's background request carries no line of the one that was not confirmed."""
+    g, seen = ScriptedGemini(), {"asked": []}
+
+    async def script(A, hub, tap, sse):
+        A.ask = lambda model, task, history: seen["asked"].append(history) or "twelve miles"
+        s = await wake(A, g, sse)
+        await piece(g.ws, "zentrop")
+        await g.ws.send(json.dumps({"serverContent": {"outputTranscription": {"text": "plimmet"}}}))
+        calls = [{"id": "a", "name": "ask_model", "args": NAMED_ARGS["ask_model"]},
+                 {"id": "n", "name": "not_for_me", "args": {}}]
+        await g.ws.send(json.dumps({"toolCall": {"functionCalls": calls if first == "ask_model" else calls[::-1]}}))
+        await until(lambda: closed(hub))
+        await asyncio.sleep(0.4)                         # a call that ran would have reached the model
+        seen["stopped"], seen["asked first"] = s.stopped, list(seen["asked"])
+        seen["loud"] = bool((np.abs(played_now(tmp_path / "played.raw")) > 1000).any())
+        if first == "ask_model":
+            sse.push("utterance_early", {"text": STORY, "end_at": time.time()})
+            await until(lambda: len(g.conns) == 2 and g.conns[1]["texts"])
+            await speak(g.ws, 0.3)                       # confirmed
+            await piece(g.ws, "and the waves too")
+            await g.ws.send(json.dumps({"serverContent": {"outputTranscription": {"text": "the sea is wide"}}}))
+            await call(g.ws, "a2", "ask_model", NAMED_ARGS["ask_model"])    # still the first turn
+            await complete(g.ws)
+            await until(lambda: seen["asked"])
+
+    run_board(monkeypatch, tmp_path, script, g)
+    assert seen["stopped"] == "wake not confirmed" and seen["asked first"] == [] and not seen["loud"]
+    assert [r["name"] for _, r in g.conns[0]["responses"]] == ["not_for_me"]
+    assert "wake confirmed" not in capsys.readouterr().err.split("session: sent")[0]
+    if first == "ask_model":
+        (history,) = seen["asked"]
+        assert "and the waves too" in history and "zentrop" not in history and "plimmet" not in history
+
+
+def test_a_refused_call_holds_the_conversation_no_longer_than_its_wait_and_gets_no_slow_note(
+        monkeypatch, tmp_path, capsys):
+    """The board's wait (2 s), ASSIST_IDLE=2, ASSIST_FRANK_SLOW_S=0.3. After a reply heard out, a
+    sentence without the name and a frank call: no note that Frank is slow is said while it waits,
+    the error comes after 2 s, and neither the refused call nor its low note renews the idle time,
+    which ran out meanwhile: the conversation closes at once."""
+    g, seen = ScriptedGemini(), {}
+
+    async def script(A, hub, tap, sse):
+        s = await wake(A, g, sse)
+        await reply(g.ws, 0.4)
+        await until(lambda: s.timed == 0 and not s.player.playing())
+        await piece(g.ws, "and then we move it to friday")
+        seen["called"] = time.time()
+        await call(g.ws, "f", "frank", NAMED_ARGS["frank"])
+        await complete(g.ws)
+        await until(lambda: closed(hub), timeout=8)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_IDLE="2", ASSIST_FRANK_SLOW_S="0.3",
+                               ASSIST_CHIME="1")
+    ((at, r),) = g.conns[0]["responses"]
+    assert has(played, pcm(A, A.LOW_NOTE))
+    assert A.TOOL_NAME_WAIT == 2.0 and r["response"] == refused(A)
+    assert at - seen["called"] >= 2.0 and closed_at(hub) - at < 1.0
+    assert A.SLOW_NOTE not in [text for _, text in g.conns[0]["texts"]] and hub.of("frank") == []
+    assert "frank: no answer" not in capsys.readouterr().err
+
+
+def test_set_model_and_goodbye_after_a_reply_talked_over_need_no_name(monkeypatch, tmp_path, capsys):
+    """ASSIST_TOOLS_NAME=interrupted: after a reply talked over and a sentence without the name,
+    set_model changes the default model and end_conversation ends the conversation."""
+    g = ScriptedGemini()
+
+    async def script(A, hub, tap, sse):
+        s = await wake(A, g, sse)
+        await reply(g.ws, 1.5)
+        await talk_over(s, g, sse)
+        await until(lambda: not s.player.playing())
+        await piece(g.ws, "use the other one from now on")
+        await call(g.ws, "m", "set_model", {"model": "gpt"})
+        await complete(g.ws)
+        await until(lambda: g.conns[0]["responses"])
+        await call(g.ws, "e", "end_conversation")
+        await complete(g.ws)
+        await until(lambda: closed(hub), timeout=5)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_TOOLS_NAME="interrupted")
+    err = capsys.readouterr().err
+    assert [(r["name"], r["response"]) for _, r in g.conns[0]["responses"]] == [
+        ("set_model", {"result": "The default background model is now gpt.", "scheduling": "WHEN_IDLE"}),
+        ("end_conversation", {"result": "ok", "scheduling": "SILENT"})]
+    assert A.default_model() == "gpt" and "session: ended by request" in err and "not run" not in err
+
+
+def test_goodbye_cancels_a_call_that_waits_for_the_name(monkeypatch, tmp_path, capsys):
+    """After a reply heard out, the model sends ask_model without the name and end_conversation in
+    one message: goodbye cancels the call that waits for the name, as it does an awaited one. Nothing
+    reaches the background model, no error or low note follows, and the conversation ends by request
+    without waiting out ASSIST_TOOL_NAME_WAIT_S."""
+    g, seen = ScriptedGemini(), {"asked": []}
+
+    async def script(A, hub, tap, sse):
+        A.ask = lambda model, task, history: seen["asked"].append(task) or "twelve miles"
+        s = await wake(A, g, sse)
+        await reply(g.ws, 0.4)
+        await until(lambda: s.timed == 0 and not s.player.playing())
+        await piece(g.ws, "and then we move it to friday")
+        seen["called"] = time.time()
+        await g.ws.send(json.dumps({"toolCall": {"functionCalls": [
+            {"id": "a", "name": "ask_model", "args": NAMED_ARGS["ask_model"]},
+            {"id": "e", "name": "end_conversation", "args": {}}]}}))
+        await complete(g.ws)
+        await until(lambda: closed(hub), timeout=5)
+        await asyncio.sleep(0.3)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_CHIME="1")
+    err = capsys.readouterr().err
+    assert closed_at(hub) - seen["called"] < 1.5
+    assert [r["name"] for _, r in g.conns[0]["responses"]] == ["end_conversation"]
+    assert seen["asked"] == [] and not has(played, pcm(A, A.LOW_NOTE))
+    assert "ask_model: cancelled, the conversation ended" in err and "not run" not in err

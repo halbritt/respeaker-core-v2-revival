@@ -51,7 +51,9 @@ class Gemini:
     that as its transcript) when it gets the start note, says a short sentence for the slow-answer
     note, calls frank with the person's words when the person answers (the tap at PERSON; at most
     `replies` times a conversation, each after the last call's result), calls frank with ASK when
-    a wake's words reach it, and says each frank result."""
+    a wake's words reach it, and says each frank result. The person's first answer to Frank's
+    message needs no name; from the second on its transcript says the name, as the board asks of a
+    later turn that reaches Frank (ASSIST_TOOLS_NAME=always)."""
 
     def __init__(self, replies=1):
         self.replies, self.conns, self.tasks, self.calls = replies, [], [], 0
@@ -77,7 +79,8 @@ class Gemini:
                     level = int(np.abs(np.frombuffer(base64.b64decode(given["audio"]["data"]), "<i2")).max())
                     if level == PERSON and c["armed"] and c["replied"] < self.replies:
                         c["armed"], c["replied"] = False, c["replied"] + 1
-                        self.spawn(self.call_frank(ws, "tell", REPLY, heard=REPLY))
+                        heard = REPLY if c["replied"] == 1 else "computer " + REPLY
+                        self.spawn(self.call_frank(ws, "tell", REPLY, heard=heard))
                 elif "toolResponse" in m:
                     (r,) = m["toolResponse"]["functionResponses"]
                     c["responses"].append((now, r))
