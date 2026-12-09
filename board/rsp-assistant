@@ -47,7 +47,10 @@ while muted, nothing wakes it. During a conversation rsp-stt's transcripts are r
 dismissal ends it with the chime. A dismissal has at most four words with one of
 ASSIST_STOP_WORDS in it as whole words ("stop", "not now"), or the name and one of them at any
 length; it counts from the board's first sound on, so the wake sentence itself never ends its own
-conversation. The journal says that it was dismissed, never what was said.
+conversation. A stop phrase right after "don't", "do not" or "never" that open its clause, with
+nothing before them but "no", "please" or the name ("No, don't stop"), asks it to go on; any
+other one still stops. The journal says that it was dismissed, never what was said. A start that
+mute ends before its first sound, or that comes while muted, is answered busy, the board muted.
 
 The name before a request that leaves the house: ask_model, frank and home run only in a confirmed
 session and, with ASSIST_TOOLS_NAME=always, only when the name was heard in the turn that led to
@@ -236,11 +239,35 @@ def wake_line(kind, match, az, outcome):
 
 STOP_WORDS = [p for p in (tuple(WORD.findall(w.lower())) for w in STOP_WORDS_SPEC.split(",")) if p]
 
+# A stop phrase right after one of these, when it opens its clause, asks the assistant to go on
+NEGATIONS = (("don't",), ("dont",), ("do", "not"), ("never",))
+CLAUSE_END = re.compile(r"[.,;:!?\u2013\u2014]|\s-\s")
+
 def is_dismissal(text):
     """A transcript that tells the assistant to stop: one of STOP_WORDS (each a run of whole
-    words) in a sentence of at most four words, or together with the name at any length."""
-    words = [w.lower() for w in WORD.findall(text)]
-    if not any(list(p) == words[i:i + len(p)] for p in STOP_WORDS for i in range(len(words) - len(p) + 1)):
+    words) in a sentence of at most four words, or together with the name at any length. A stop
+    phrase right after "don't", "do not" or "never" that open its clause, with nothing before them
+    in it but "no", "please" or the name, asks it to go on and does not count ("No, don't stop",
+    "computer, never stop"); every other one does ("Don't, stop", "why don't you stop", "you
+    don't stop"), so a stop said in any other way still ends the conversation."""
+    text = text.replace("\u2019", "'")
+    found = [(m.group(0).lower(), m.start()) for m in WORD.finditer(text)]
+    words = [w for w, _ in found]
+    ends = [m.start() for m in CLAUSE_END.finditer(text)]
+    clause = [sum(e < at for e in ends) for _, at in found]       # the clause each word stands in
+    lead = {"no", "please"} | {w for n in NAMES for w in WORD.findall(n.lower())}
+
+    def go_on(i):
+        """The stop phrase at word i comes right after a negation that opens its clause."""
+        for n in NEGATIONS:
+            j = i - len(n)
+            if (j >= 0 and tuple(words[j:i]) == n and clause[j] == clause[i]
+                    and all(words[k] in lead for k in range(j) if clause[k] == clause[i])):
+                return True
+        return False
+
+    if not any(list(p) == words[i:i + len(p)] and not go_on(i)
+               for p in STOP_WORDS for i in range(len(words) - len(p) + 1)):
         return False
     return len(words) <= 4 or find_name(text, NAMES, FUZZY) is not None
 
@@ -570,6 +597,8 @@ class Warm:
         self.busy = False
 
 # ---- enrichment ---------------------------------------------------------------------------
+MUTED = "The board is muted."   # why a start is busy that mute refused or ended before its first sound
+
 class Start:
     """A conversation rsp-hub asks for, from Frank or Home Assistant: its id, text, wait limit,
     source, whether to listen afterward, and optional prompt guidance."""
@@ -581,14 +610,19 @@ class Start:
         self.deadline = self.arrived + wait
         self.outcome = None
 
-    def result(self, outcome):
-        """speaking, busy or failed; only the first call sends anything."""
+    def result(self, outcome, error=None):
+        """speaking, busy or failed; only the first call sends anything. error: why, in a sentence
+        that the hub passes on to Home Assistant (MUTED)."""
         if self.outcome is not None:
             return
         self.outcome = outcome
-        self.hub.send({"type": "start_result", "id": self.id, "outcome": outcome})
-        log("hub: %s start %s %s, %.1f s after it arrived"
-            % (self.source, self.id[:8], outcome, time.monotonic() - self.arrived))
+        msg = {"type": "start_result", "id": self.id, "outcome": outcome}
+        if error:
+            msg["error"] = error
+        self.hub.send(msg)
+        log("hub: %s start %s %s%s, %.1f s after it arrived" % (
+            self.source, self.id[:8], outcome, " (%s)" % error.rstrip(".").lower() if error else "",
+            time.monotonic() - self.arrived))
 
 
 class PlayStream:
@@ -734,6 +768,8 @@ class HubLink:
             save_state(st)
         if updates.get("mute") is True:             # mute ends what is running, before the answer
             if self.session is not None:
+                if self.session.holding():          # a start not yet heard: busy, muted (not failed)
+                    self.session.start.result("busy", MUTED)
                 self.session.stop("muted", chime=False)
             if self.playback is not None:
                 self.playback.stopped = True
@@ -1080,6 +1116,11 @@ class Session:
         self.low_note_at = -math.inf  # when the low note of a refused call last played
         self.note_only = False       # ...and it alone plays now: no act of the assistant
 
+    def over(self):
+        """The session has ended (stopped, idle, goodbye, a limit) and is only closing: it reads no
+        more transcripts, and a sentence with the name is not taken as said in it."""
+        return self.done.is_set()
+
     def touch(self):
         """The assistant acted (the wake's confirmation, a sound, a tool call that ran or ended, a
         text it sent): the idle time counts from now. Talk in the room does not touch."""
@@ -1185,9 +1226,10 @@ class Session:
 
     def low_note(self):
         """The sound of a refused call: one low note, only when chimes are on, not again within
-        LOW_NOTE_GAP s, and never before a start's first sound."""
+        LOW_NOTE_GAP s, and never before the session is confirmed (a wake taken by the model, a
+        start's first sound): an unconfirmed session makes no sound of the board's own."""
         now = time.monotonic()
-        if (not current_chime() or self.player is None or self.holding() or self.stopped is not None
+        if (not current_chime() or self.player is None or not self.confirmed or self.stopped is not None
                 or now - self.low_note_at < LOW_NOTE_GAP):
             return
         self.low_note_at = now
@@ -1242,9 +1284,11 @@ class Session:
                 self.start.result("failed")
             if self.warm is not None:
                 self.warm.release()
-            # A start that never spoke, a one-way announcement (listen=False) and a session stopped
-            # without the chime (mute) end without END_CHIME
-            chime = (current_chime() and self.end_chime and not self.holding()
+            # Only a session the model took ends with END_CHIME: never a wake or a start it did not
+            # confirm, however that ends (not_for_me, no answer, the connection closed or never
+            # opened, Google going away, a limit). Nor a one-way announcement (listen=False), nor a
+            # session stopped without the chime (mute).
+            chime = (current_chime() and self.end_chime and self.confirmed
                      and (self.start is None or self.start.listen))
             if chime:
                 self.player.add(chime_pcm(END_CHIME))
@@ -1316,14 +1360,15 @@ class Session:
             self.stop("wake not confirmed", chime=False)
 
     async def not_for_me(self, ws, call):
-        """The model's not_for_me: a silent answer, then the session ends at once: without any
-        sound while a wake is not confirmed, with the end chime once it is."""
-        await self.send(ws, {"toolResponse": {"functionResponses": [{
-            "id": call.get("id"), "name": "not_for_me", "response": {"result": "ok", "scheduling": "SILENT"}}]}})
+        """The model's not_for_me: the session ends at once, without any sound while a wake is not
+        confirmed, with the end chime once it is. The model's silent answer follows the stop: a send
+        that fails or hangs does not hold it. It is the one message to Google after a stop."""
         if self.confirmed:
             self.stop("not addressed")
         else:
             self.stop("wake not confirmed" if self.start is None else "start not confirmed", chime=False)
+        await ws.send(json.dumps({"toolResponse": {"functionResponses": [{
+            "id": call.get("id"), "name": "not_for_me", "response": {"result": "ok", "scheduling": "SILENT"}}]}}))
 
     async def talk(self, t0):
         ws, how = await self.opening()
@@ -1592,6 +1637,7 @@ class Session:
         since_wake = self.heard_at or time.time()
         q = mic.open(asyncio.get_running_loop(), since_wake)
         sent = 0
+        held = []        # an unconfirmed wake's sound, kept here: the tap keeps only Mic.KEEP s
 
         async def put(block):
             await self.send(ws, {"realtimeInput": {"audio": {
@@ -1602,10 +1648,11 @@ class Session:
                 block = await q.get()
                 if self.confirm_flush:             # confirmed: what was said since the wake sentence
                     self.confirm_flush = False
+                    held.append(block)
                     while not q.empty():           # all of this is in what is sent next
-                        q.get_nowait()
+                        held.append(q.get_nowait())
+                    back, held = b"".join(held), []
                     if self.limit is None:
-                        back = mic.recent(since_wake)
                         for i in range(0, len(back), 3200):
                             await put(back[i:i + 3200])
                         sent += len(back)
@@ -1625,6 +1672,8 @@ class Session:
                         continue
                 if (self.limit is not None or self.holding() or not self.confirmed
                         or (self.start is not None and not self.start.listen)):
+                    if self.wake is not None and not self.confirmed and self.limit is None:
+                        held.append(block)         # sent if the model takes the wake, however late
                     block = bytes(len(block))
                 elif self.player.playing() and not (BARGE == "1" or self.barge):
                     block = bytes(len(block))
@@ -2029,7 +2078,9 @@ async def serve():
 
     def take_start(start):
         """A start from the hub: busy while muted, active, or queued; otherwise queued cleanly."""
-        if current_mute() or current[0] is not None or not wakes.empty():
+        if current_mute():
+            start.result("busy", MUTED)
+        elif current[0] is not None or not wakes.empty():
             start.result("busy")
         else:
             wakes.put_nowait((None, start))
@@ -2061,7 +2112,7 @@ async def serve():
         if kind in WAKE_EVENTS:
             text = d.get("text", "").replace("\n", " ").strip()
             match = find_name(text, NAMES, FUZZY)
-            talking = current[0] is not None and hasattr(current[0], "on_transcript")
+            talking = current[0] is not None and hasattr(current[0], "on_transcript") and not current[0].over()
             if match is not None:
                 if talking:
                     outcome = "in a conversation"
@@ -2103,6 +2154,9 @@ async def serve():
         while True:
             text, d = await wakes.get()
             if isinstance(d, Start):
+                if current_mute():          # muted after it was queued: it opens nothing
+                    d.result("busy", MUTED)
+                    continue
                 await converse(None, mic=mic, warm=warm, current=current, hub=hub, start=d)
             elif isinstance(d, PlayStream):
                 await play_hub_pcm(d, current, hub)

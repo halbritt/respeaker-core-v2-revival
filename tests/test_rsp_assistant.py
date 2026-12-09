@@ -4046,3 +4046,214 @@ def test_the_models_sound_ends_the_low_notes_exemption_from_the_idle_time(monkey
     assert s.note_only and s.player.sound == [A.chime_pcm(A.LOW_NOTE)]
     asyncio.run(s.receive(Gemini()))
     assert not s.note_only and len(s.player.sound) == 2
+
+
+# ---- leftovers of the meeting repair (RESPEAKER-85) -------------------------------------------
+def ending(A):
+    """Keep every Session the board makes, with the clock time its run() returned as s.ended: by
+    then all it played has played and its stream is closed."""
+    made = []
+
+    class Ended(A.Session):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.ended = None
+            made.append(self)
+
+        async def run(self):
+            try:
+                await super().run()
+            finally:
+                self.ended = time.time()
+    A.Session = Ended
+    return made
+
+
+@pytest.mark.parametrize("how", ["closed", "never opened", "going away", "a limit"])
+def test_a_wake_not_confirmed_ends_without_any_sound_however_it_ends(monkeypatch, tmp_path, capsys, how):
+    """Before the model takes a wake the board plays nothing of its own, however the session ends:
+    the voice model's connection closes, or never opens, Google goes away, or a limit falls
+    (ASSIST_NAME_MAX_S below ASSIST_WAKE_CONFIRM_S). No end chime, no sound at all."""
+    async def answer(g, ws, c):
+        if how == "closed":
+            await ws.close()
+        elif how == "going away":
+            await ws.send(json.dumps({"goAway": {"timeLeft": "1s"}}))
+
+    g = WakeGemini(answer, refuse=2 if how == "never opened" else 0)
+
+    async def script(A, hub, tap, sse):
+        made = ending(A)
+        sse.push("utterance_early", {"text": STORY, "end_at": time.time()})
+        await until(lambda: made and made[0].ended is not None, timeout=8)
+        seen["confirmed"] = made[0].confirmed
+
+    seen = {}
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_CHIME="1", ASSIST_WAKE_CONFIRM_S="5",
+                               ASSIST_NAME_MAX_S="0.5" if how == "a limit" else "180")
+    assert seen["confirmed"] is False and not (np.abs(played) > 0).any()
+    err = capsys.readouterr().err
+    assert {"closed": "session: closed", "never opened": "session: failed",
+            "going away": "session: ended by request", "a limit": "no new turn, closing"}[how] in err
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+@pytest.mark.parametrize("send", ["raises", "never returns"])
+def test_not_for_me_stops_the_session_before_its_answer_is_sent(monkeypatch, tmp_path, send, confirmed):
+    """not_for_me stops the session at once, whatever becomes of its silent answer: a send that
+    raises or never returns does not hold the stop. The reply playing stops; an unconfirmed wake
+    loses its end chime, a confirmed one keeps it."""
+    A = load(monkeypatch, tmp_path)
+
+    class Link:
+        """Gemini's connection: one message, with not_for_me, then nothing; sending fails or hangs."""
+        def __init__(self):
+            self.sent = []
+
+        def __aiter__(self):
+            return self.messages()
+
+        async def messages(self):
+            yield json.dumps({"toolCall": {"functionCalls": [{"id": "n", "name": "not_for_me"}]}})
+            await asyncio.Event().wait()
+
+        async def send(self, data):
+            self.sent.append(json.loads(data))
+            if send == "raises":
+                raise ConnectionError("closed")
+            await asyncio.Event().wait()
+
+    class Playing:
+        stopped = False
+
+        def playing(self):
+            return not self.stopped
+
+        def stop(self):
+            self.stopped = True
+
+    async def main():
+        s = A.Session("what is a zentrop", wake="computer what is a zentrop")
+        if confirmed:
+            s.confirm("its first sound")
+        s.player, s.closed_error, link = Playing(), ConnectionError, Link()
+        task = asyncio.create_task(s.receive(link))
+        await until(lambda: s.done.is_set(), timeout=1)
+        state = (s.stopped, s.player.stopped, s.end_chime, [m["toolResponse"]["functionResponses"][0]["name"]
+                                                          for m in link.sent])
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return state
+
+    why = "not addressed" if confirmed else "wake not confirmed"
+    assert asyncio.run(main()) == (why, True, confirmed, ["not_for_me"])
+
+
+def test_a_late_confirmation_replays_all_that_followed_the_wake_whatever_the_tap_keeps(monkeypatch, tmp_path):
+    """The model takes the wake 2 s after it was sent, and the tap keeps only 1 s (Mic.KEEP; 8 s on
+    the board, while ASSIST_WAKE_CONFIRM_S may be longer): what is sent from the confirmation on
+    still begins where the wake sentence ended."""
+    first = ROOM + 411                                    # the room in the half second after the wake
+
+    async def answer(g, ws, c):
+        await asyncio.sleep(1.7)
+        c["confirming_at"] = time.time()                  # its first sound confirms the wake
+        await StartingGemini.say(g, ws, c, 0.3)
+
+    g = WakeGemini(answer)
+
+    async def script(A, hub, tap, sse):
+        A.Mic.KEEP = 1.0
+        tap.level = first
+        sse.push("utterance_early", {"text": STORY, "end_at": time.time()})
+        await asyncio.sleep(0.5)
+        tap.level = ROOM
+        await until(lambda: g.conns and "confirming_at" in g.conns[0] and any(
+            t > g.conns[0]["confirming_at"] and p == ROOM for t, p in g.conns[0]["mic"]), timeout=6)
+
+    A, hub, _ = run_board(monkeypatch, tmp_path, script, g, ASSIST_WAKE_CONFIRM_S="20")
+    c = g.conns[0]
+    before = [p for t, p in c["mic"] if t < c["confirming_at"]]
+    after = [p for t, p in c["mic"] if t >= c["confirming_at"] and p]
+    assert before and set(before) == {0}
+    assert after[0] == first and after.count(first) >= 4       # half a second of it, sent in 0.1 s pieces
+
+
+@pytest.mark.parametrize("end", ["dismissed", "idle"])
+def test_a_sentence_while_a_finished_session_closes_is_not_taken_into_it(monkeypatch, tmp_path, capsys, end):
+    """A session that is over (dismissed, or idle) but still closing (here its player is held open
+    after the end chime was queued) is not "in a conversation": a sentence with the name is
+    refused (busy), and a dismissal then stops nothing; the end chime plays whole."""
+    g = StartingGemini(reply=1.0)
+    raw = tmp_path / "played.raw"
+
+    async def script(A, hub, tap, sse):
+        made = recording(A)
+        hold, close = threading.Event(), A.Player.close
+
+        def held(self, timeout=60):
+            hold.wait(5)
+            return close(self, timeout)
+        A.Player.close = held
+        sse.push("utterance_early", {"text": STORY, "end_at": time.time()})
+        await until(lambda: g.conns and g.conns[0]["sound_at"])
+        if end == "dismissed":
+            await asyncio.sleep(0.3)
+            sse.push("utterance", {"text": "stop", "end_at": time.time()})
+        await until(lambda: closed(hub), timeout=6)       # over, and its player held open
+        sse.push("utterance", {"text": ELEVEN, "end_at": time.time()})
+        sse.push("utterance", {"text": "stop", "end_at": time.time()})
+        sse.push("speech_start", {"az": 10})              # comes after both
+        await until(lambda: hub.of("room_activity"))
+        seen["sessions"] = len(made)
+        hold.set()
+        await until(lambda: has(played_now(raw), pcm(A, A.END_CHIME)), timeout=5)
+
+    seen = {}
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_CHIME="1",
+                               ASSIST_IDLE="0.5" if end == "idle" else "20")
+    err = capsys.readouterr().err
+    assert err.count("wake: final transcript, name 1, exact, word 6 of 11; refused (busy)") == 1
+    assert "; in a conversation" not in err
+    assert err.count("session: stopped") == (end == "dismissed")
+    assert seen["sessions"] == 1 and len(g.conns) == 1
+
+
+def test_a_sentence_that_asks_it_not_to_stop_is_no_dismissal(monkeypatch, tmp_path):
+    """A stop phrase right after "don't", "do not" or "never" that open their clause (alone, or
+    after "no", "please" or the name) asks the board to go on; every other stop still stops."""
+    A = load(monkeypatch, tmp_path)
+    for text in ["Don't stop.", "No, don't stop!", "no don't stop", "Please don't stop", "Do not stop",
+                 "Never stop.", "Computer, don't stop.", "Don’t stop", "dont stop", "I said, don't stop",
+                 "Don't go away", "Don't cancel it"]:
+        assert not A.is_dismissal(text), text
+    for text in ["Stop.", "No, stop!", "Don't, stop.", "Don't. Stop.", "Don't - stop", "Don't stop. Stop!",
+                 "Why don't you stop", "You don't stop", "Just stop", "Stop, don't", "Never, stop",
+                 "computer stop and don't go on", "not now", "Don't stop, shut up", "please stop"]:
+        assert A.is_dismissal(text), text
+
+
+def test_mute_that_ends_or_refuses_a_start_reports_it_muted(monkeypatch, tmp_path, capsys):
+    """Mute ends a start that is still silent: the start is busy, muted (not failed). So is a start
+    that comes while muted, and one that comes with mute right behind it, whichever is first."""
+    g = StartingGemini(silent=True)
+
+    async def script(A, hub, tap, sse):
+        await hub.start("s1", expires_in=5)
+        await until(lambda: g.conns and g.conns[0]["texts"])
+        await hub.ws.send(json.dumps({"type": "board_set", "id": "m1", "mute": True}))
+        await until(lambda: hub.of("start_result", id="s1") and closed(hub))
+        await hub.start("s2")                                          # while muted
+        await hub.ws.send(json.dumps({"type": "board_set", "id": "u1", "mute": False}))
+        await until(lambda: hub.of("start_result", id="s2") and hub.of("board_set_ack", id="u1"))
+        await until(lambda: [m["state"] for _, m in hub.of("board_state")][-1:] == ["idle"])   # s1 closed
+        await hub.start("s3")                                          # and mute right behind it
+        await hub.ws.send(json.dumps({"type": "board_set", "id": "m2", "mute": True}))
+        await until(lambda: hub.of("start_result", id="s3"))
+        await until(lambda: [m["state"] for _, m in hub.of("board_state")][-1:] == ["idle"])
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g)
+    muted = {"outcome": "busy", "error": "The board is muted."}
+    assert [m for _, m in hub.of("start_result")] == [
+        {"type": "start_result", "id": sid, **muted} for sid in ("s1", "s2", "s3")]
+    assert capsys.readouterr().err.count("busy (the board is muted)") == 3

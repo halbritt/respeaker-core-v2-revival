@@ -211,9 +211,11 @@ thanks, that's all                                  ends the conversation
   session quoted in a note from the board, which says that the model calls `not_for_me` and says
   nothing if it was not said to it. Nothing else from the room goes to Google until the model takes
   the wake: by its first sound, or by calling a tool other than `not_for_me`. Then the microphone
-  opens from where the wake sentence ended, and the sentence goes to the hub and the journal. After
-  `not_for_me`, or nothing for `ASSIST_WAKE_CONFIRM_S` seconds (8), the session closes without the
-  chime and the journal says `session: stopped (wake not confirmed)`, without the words. Later in a
+  opens from where the wake sentence ended, however late the model takes it: the session keeps what
+  the room said meanwhile. After `not_for_me`, or nothing for `ASSIST_WAKE_CONFIRM_S` seconds (8),
+  the session closes without the chime and the journal says `session: stopped (wake not
+  confirmed)`, without the words. A wake the model has not taken makes no sound of the board's own
+  however it ends, also when the connection to the voice model closes or never opens. Later in a
   conversation the model calls `not_for_me` for speech that is not for it; the conversation ends
   with the chime (`session: stopped (not addressed)`). Each sentence with the name gives one
   journal line, without its words: which transcript, which name, exact or how similar, where it
@@ -252,13 +254,17 @@ thanks, that's all                                  ends the conversation
   Gemini hears them the reply stops (`ASSIST_BARGE=person`). `1` always sends the microphone,
   `0` never does while the board speaks.
 - **Stopping.** Mute (the hub's `board_set`, the Home Assistant switch) ends a running conversation
-  at once, without the chime, and stops a playback from the hub. During a conversation `rsp-stt`'s
-  transcripts are read too, and a dismissal ends it with the chime: at most four words with one of
-  `ASSIST_STOP_WORDS` in it ("stop", "quiet", "enough", "shut up", "not now", "not you", "go away",
-  "cancel"), or the name and one of them in a sentence of any length. It counts from the board's
-  first sound, so the wake sentence never ends its own conversation; the transcript follows the
-  words by one to three seconds, and talking over the board stops the reply sooner. The journal
-  says `session: stopped (dismissed)` or `(muted)`, never what was said.
+  at once, without the chime, and stops a playback from the hub; a start that has not spoken yet,
+  or that comes while muted, is answered busy with the reason "The board is muted.". During a
+  conversation `rsp-stt`'s transcripts are read too, and a dismissal ends it with the chime: at
+  most four words with one of `ASSIST_STOP_WORDS` in it ("stop", "quiet", "enough", "shut up", "not
+  now", "not you", "go away", "cancel"), or the name and one of them in a sentence of any length.
+  One right after "don't", "do not" or "never" that open its clause, with nothing before them but
+  "no", "please" or the name ("No, don't stop"), asks it to go on; a stop said any other way still
+  stops. It counts from the board's first sound, so the wake sentence never ends its own
+  conversation; the transcript follows the words by one to three seconds, and talking over the
+  board stops the reply sooner. The journal says `session: stopped (dismissed)` or `(muted)`, never
+  what was said.
 - **The name before a request that leaves the house.** `ask_model` (a background model), `frank`
   and `home` run only in a confirmed conversation and, with `ASSIST_TOOLS_NAME=always` (the
   default), only when the name was heard in the turn that led to the call, that is since the reply
