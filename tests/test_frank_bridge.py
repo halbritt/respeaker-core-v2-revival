@@ -114,7 +114,7 @@ def test_none_expired_and_late_answers(tmp_path):
         dot.reply = lambda mode, text: ""
         r = request(WORDS)
         assert [m["type"] for m in await exchange(dot.socket, r)] == ["accepted", "none"]
-        assert "answered with nothing" in dot.log and "empty answers so far: 1" in dot.log
+        assert await dot.wait_log("answered with nothing") and await dot.wait_log("empty answers so far: 1")
         dot.reply = lambda mode, text: None                # Frank never answers
         r = request(WORDS, ttl_s=5)
         started = time.monotonic()
@@ -144,7 +144,7 @@ def test_a_refused_text_leaves_the_request_open(tmp_path):
         assert await hub.read() == {"type": "answer", "id": r["id"], "text": "A fine answer."}
         assert await hub.read() is None
         hub.close()
-        assert "answer refused" in dot.log and "x" * 50 not in dot.log
+        assert await dot.wait_log("answer refused") and "x" * 50 not in dot.log
         res = await dot.rpc("tools/call", {"name": "answer", "arguments": {"id": aid, "text": "x", "extra": 1}})
         assert res["result"]["isError"]
         res = await dot.rpc("tools/call", {"name": "other", "arguments": {}})
@@ -166,7 +166,7 @@ def test_cancel_by_closing_the_connection(tmp_path):
             await asyncio.sleep(0.05)
         (call,) = dot.calls
         assert call[2]["isError"] and call[2]["content"][0]["text"] == "no such request"
-        assert "cancelled by the hub" in dot.log and (await status(dot))["in_flight"] == 0
+        assert await dot.wait_log("cancelled by the hub") and (await status(dot))["in_flight"] == 0
     with_dot(tmp_path, body)
 
 
@@ -243,7 +243,7 @@ def test_a_callback_that_never_answers_is_refused_within_12_s(tmp_path):
         assert await exchange(dot.socket, r) == [{"type": "refused", "id": r["id"], "reason": "callback_failed"}]
         assert time.monotonic() - started < 12
         assert len(dot.events) == 2 and dot.events[0]["eventId"] == dot.events[1]["eventId"]   # one retry
-        assert "timeout, trying once more" in dot.log
+        assert await dot.wait_log("timeout, trying once more")
         late = await dot.answer(dot.events[0]["data"]["id"], ANSWER)
         assert late["content"][0]["text"] == "no such request" and (await status(dot))["in_flight"] == 0
     with_dot(tmp_path, body)
@@ -314,7 +314,7 @@ def test_subscribing_is_refused_unless_the_callback_checks_out(tmp_path, case):
             assert res["error"] == {"code": -32015, "message": "callback verification failed", "data": {"reason": "challenge_failed"}}
             assert len(dot.posts) == (0 if case in ("private", "mixed") else 1)     # no redirect followed
         assert (await status(dot))["subscribed"] is False
-        assert "refused" in dot.log or case in ("bad url", "bad secret")
+        assert case in ("bad url", "bad secret") or await dot.wait_log("refused")
         dot.check()
     with_dot(tmp_path, body, subscribe=False, addresses=addresses)
 
@@ -326,7 +326,7 @@ def test_a_callback_that_does_not_answer_the_challenge_is_a_timeout(tmp_path):
         res = await dot.subscribe()
         assert res["error"] == {"code": -32015, "message": "callback verification failed", "data": {"reason": "timeout"}}
         assert 4.5 < time.monotonic() - started < 7 and dot.verifications == 1
-        assert "failed verification (timeout)" in dot.log and (await status(dot))["subscribed"] is False
+        assert await dot.wait_log("failed verification (timeout)") and (await status(dot))["subscribed"] is False
         assert not (tmp_path / "bridge-state" / "subscriptions.json").exists()
         dot.check()
     with_dot(tmp_path, body, subscribe=False)
@@ -354,7 +354,7 @@ def test_refresh_keeps_the_id_and_extends_the_expiry_and_ttl_rules(tmp_path):
         assert first["result"]["id"] == again["result"]["id"] == dot.sub_id and dot.sub_id.startswith("sub_")
         assert until(again) - until(first) >= 59
         assert dot.verifications == 1                    # a verified callback is reused for 5 minutes
-        assert "refreshed until" in dot.log
+        assert await dot.wait_log("refreshed until")
         now = time.time()
         assert abs(until(await dot.subscribe()) - (now + 7200)) < 5                      # absent: the default
         assert abs(until(await dot.subscribe(ttl_ms=None)) - (now + 7200)) < 5           # null: the default
@@ -373,7 +373,7 @@ def test_refresh_keeps_the_id_and_extends_the_expiry_and_ttl_rules(tmp_path):
 def test_a_new_secret_signs_with_both_for_a_while(tmp_path):
     async def body(dot):
         res = await dot.rotate()
-        assert "result" in res and "new signing secret" in dot.log
+        assert "result" in res and await dot.wait_log("new signing secret")
         assert [m["type"] for m in await exchange(dot.socket, request(WORDS))] == ["accepted", "answer"]
         signatures = dot.posts[-1]["webhook-signature"].split(" ")
         assert len(signatures) == 2 and all(s.startswith("v1,") for s in signatures)
@@ -398,7 +398,7 @@ def test_unsubscribe_stops_delivery_and_is_idempotent(tmp_path):
     async def body(dot):
         assert (await dot.unsubscribe())["result"] == {}
         assert (await dot.unsubscribe())["result"] == {}
-        assert "stopped; no active subscription" in dot.log
+        assert await dot.wait_log("stopped; no active subscription")
         assert (await exchange(dot.socket, request(WORDS)))[0]["reason"] == "no_subscription"
     with_dot(tmp_path, body)
 
@@ -422,7 +422,7 @@ def test_state_survives_a_restart(tmp_path):
     async def body(dot):
         await dot.stop()
         assert await dot.start(), dot.log
-        assert "1 active subscription, until" in dot.log
+        assert await dot.wait_log("1 active subscription, until")
         assert (await status(dot))["subscribed"] is True
         assert [m["type"] for m in await exchange(dot.socket, request(WORDS))] == ["accepted", "answer"]
         assert dot.verifications == 1
@@ -434,7 +434,7 @@ def test_410_drops_the_subscription(tmp_path):
     async def body(dot):
         dot.event_status = [410]
         assert (await exchange(dot.socket, request(WORDS)))[0]["reason"] == "callback_failed"
-        assert len(dot.events) == 1 and "dropped" in dot.log
+        assert len(dot.events) == 1 and await dot.wait_log("dropped")
         assert (await status(dot))["subscribed"] is False
         saved = json.loads((tmp_path / "bridge-state" / "subscriptions.json").read_text())
         assert saved == {"subscriptions": []}
@@ -457,7 +457,7 @@ def test_an_unsafe_directory_stops_the_start(tmp_path, which, how):
             d.symlink_to(tmp_path / "elsewhere")
         try:
             assert not await dot.start()
-            assert dot.returncode == 2 and "not starting" in dot.log and "mode 700" in dot.log
+            assert dot.returncode == 2 and await dot.wait_log("not starting") and "mode 700" in dot.log
             assert "Traceback" not in dot.log
         finally:
             await dot.close()
@@ -530,7 +530,7 @@ def test_whatever_the_state_file_holds_the_start_is_clean(tmp_path, case):
         try:
             started = await dot.start()
             if case == "valid":
-                assert started and "1 active subscription, until" in dot.log
+                assert started and await dot.wait_log("1 active subscription, until")
                 assert (await status(dot))["subscribed"] is True
                 log = await dot.stop()
             else:
@@ -661,7 +661,7 @@ def test_malformed_and_oversized_messages_do_not_stop_the_bridge(tmp_path):
         tool, _ = modern["result"]["tools"]
         assert tool["name"] == "answer" and tool["inputSchema"]["required"] == ["id", "text"] and tool["inputSchema"]["additionalProperties"] is False
         assert tool["annotations"] == {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
-        assert "message over" in dot.log
+        assert await dot.wait_log("message over")
         assert [m["type"] for m in await exchange(dot.socket, request(WORDS))] == ["accepted", "answer"]
         dot.check()                                      # every stdout line was JSON-RPC
     with_dot(tmp_path, body)
@@ -773,7 +773,7 @@ def test_speak_hands_one_start_to_the_attending_hub(tmp_path):
         text = res["content"][0]["text"]
         assert text.startswith("speaking; id %s." % start["id"]) and "voice.requested" in text and "re.id" in text
         assert await hub.quiet()                         # one start and nothing else
-        assert "start %s, 8 words: speaking after" % start["id"][:8] in dot.log
+        assert await dot.wait_log("start %s, 8 words: speaking after" % start["id"][:8])
         boundary = asyncio.ensure_future(dot.speak("y" * 600))         # 600 characters still go
         again = await hub.read(5)
         assert again["id"] != start["id"] and again["text"] == "y" * 600
@@ -829,7 +829,7 @@ def test_with_no_hub_attending_speak_is_refused_at_once(tmp_path):
         assert await dot.speak(SAID) == error(CANNOT_REACH)
         assert time.monotonic() - started < 1
         assert await bystander.quiet()                   # no line went anywhere
-        assert "words: no hub attending" in dot.log
+        assert await dot.wait_log("words: no hub attending")
         bystander.close()
         return await dot.stop()
     log = with_dot(tmp_path, body, subscribe=False)
@@ -841,7 +841,7 @@ def test_unusable_speak_texts_never_reach_the_hub(tmp_path):
         hub = await attending_hub(dot)
         for n, text in enumerate(["", " \n\t ", "x" * 601, "a bell \x07 for the walrus"], 1):
             assert await dot.speak(text) == error(UNUSABLE), repr(text[:20])
-            assert "nothing went to the hub (%d so far)" % n in dot.log
+            assert await dot.wait_log("nothing went to the hub (%d so far)" % n)
         for args in ({"text": 5}, {"words": SAID}, {"text": SAID, "loud": True}, None):
             res = await dot.rpc("tools/call", {"name": "speak", "arguments": args})
             assert res["result"] == error("speak needs exactly a string text"), args
@@ -865,7 +865,7 @@ def test_a_second_speak_while_one_waits_is_refused_and_the_first_completes(tmp_p
         await hub.result(start["id"], "speaking")
         res = await asyncio.wait_for(first, 5)
         assert res["isError"] is False and start["id"] in res["content"][0]["text"]
-        assert "words: refused: another start is waiting" in dot.log
+        assert await dot.wait_log("words: refused: another start is waiting")
         hub.close()
         return await dot.stop()
     log = with_dot(tmp_path, body, subscribe=False)
@@ -881,7 +881,7 @@ def test_a_hub_that_never_answers_gets_did_not_say_it_after_ttl_and_grace(tmp_pa
         assert start["ttl_s"] == 1                       # the test's shorter START_TTL_S
         assert await asyncio.wait_for(call, 10) == error(DID_NOT_SAY)
         assert 3.0 <= time.monotonic() - started < 4.5   # ttl_s + 2 s
-        assert "start %s, 8 words: no result from the hub after 3." % start["id"][:8] in dot.log
+        assert await dot.wait_log("start %s, 8 words: no result from the hub after 3." % start["id"][:8])
         await hub.result(start["id"], "speaking")        # late: ignored
         assert await dot.wait_log("a result for no start waiting was ignored", 3)
         call = asyncio.ensure_future(dot.speak(SAID))    # and the next start works
@@ -903,7 +903,7 @@ def test_the_attending_connection_dropping_ends_a_waiting_start_at_once(tmp_path
         hub.close()
         assert await asyncio.wait_for(call, 5) == error(DID_NOT_SAY)
         assert time.monotonic() - started < 1
-        assert "start %s, 8 words: the attending connection closed after" % start["id"][:8] in dot.log
+        assert await dot.wait_log("start %s, 8 words: the attending connection closed after" % start["id"][:8])
         assert await dot.wait_log("the hub stopped attending", 2)
         await attended(dot, False)
         assert await dot.speak(SAID) == error(CANNOT_REACH)
@@ -932,7 +932,7 @@ def test_a_newer_attending_connection_replaces_the_older(tmp_path):
         assert (await asyncio.wait_for(call, 5))["isError"] is False
         second.close()
         await attended(dot, False)
-        assert dot.log.count("the hub stopped attending") == 1
+        assert await dot.wait_log("the hub stopped attending") and dot.log.count("the hub stopped attending") == 1
         first.close()
         return await dot.stop()
     log = with_dot(tmp_path, body, subscribe=False)
@@ -967,7 +967,7 @@ def test_a_request_with_re_carries_it_into_the_event(tmp_path):
         assert event["data"]["re"] == {"id": start_id, "text": SAID}
         assert fits(dot.payload_schema, event["data"])
         assert not fits(dot.payload_schema, dict(event["data"], re=dict(event["data"]["re"], x=1)))
-        assert "request %s ask, 5 words, reply to %s: accepted in" % (r["id"][:8], start_id[:8]) in dot.log
+        assert await dot.wait_log("request %s ask, 5 words, reply to %s: accepted in" % (r["id"][:8], start_id[:8]))
         dot.check()                                      # signatures, shape and payloadSchema
 
         plain = request(WORDS)                           # without re: today's event, byte for byte

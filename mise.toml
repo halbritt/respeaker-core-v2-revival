@@ -1,11 +1,18 @@
 [tasks.test]
 description = "Host verification suite (privacy, syntax, board runtime, patches, boot safety net)"
 run = '''sh -eu -c '
-# host:exec is an optional private wrapper task (resource-limited runner). Use it when this
-# machine defines it; every other clone runs pytest directly.
-[ "$#" -gt 0 ] || set -- tests
-if mise tasks info host:exec >/dev/null 2>&1; then
-  exec mise run host:exec --timeout 10m --weight 1 -- python3 -B -m pytest -q -p no:cacheprovider "$@"
+# With no arguments: the whole suite, side by side (tests/run_suite.py: RSP_TEST_JOBS pytest
+# processes, 4 by default, and a check that every collected test ran). With arguments: pytest
+# on them, one process. host:exec is an optional private wrapper task (resource-limited runner).
+# Use it when this machine defines it; every other clone runs the command directly. The side by
+# side run keeps weight 1: its processes mostly wait (about a quarter of a CPU each).
+if [ "$#" -gt 0 ]; then
+  set -- python3 -B -m pytest -q -p no:cacheprovider "$@"
+else
+  set -- python3 -B tests/run_suite.py
 fi
-exec python3 -B -m pytest -q -p no:cacheprovider "$@"
+if mise tasks info host:exec >/dev/null 2>&1; then
+  exec mise run host:exec --timeout 10m --weight 1 -- "$@"
+fi
+exec "$@"
 ' sh'''

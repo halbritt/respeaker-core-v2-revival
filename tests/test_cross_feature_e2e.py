@@ -298,17 +298,20 @@ def test_tier4_e2e_full_stt_pipeline_odas_vad_whisper_sse_to_rsp_listen(
         "ss = socket.create_connection(('127.0.0.1', sp), timeout=5)\n"
         "sa = socket.create_connection(('127.0.0.1', ap), timeout=5)\n"
         "st.sendall((json.dumps({'src': [{'id': 1, 'x': 0.0, 'y': 1.0, 'z': 0.0, 'activity': 0.9}]}) + '\\n').encode())\n"
-        f"while not os.path.exists({str(go_file)!r}):\n"
-        "    time.sleep(0.02)\n"
         "hi = np.zeros((480, 4), dtype='<i2'); hi[::2, 0] = 1400; hi[1::2, 0] = -1400\n"
         "lo = np.zeros((480, 4), dtype='<i2'); lo[::2, 0] = 400; lo[1::2, 0] = -400\n"
         "qu = np.zeros((480, 4), dtype='<i2'); qu[::2, 0] = 10; qu[1::2, 0] = -10\n"
-        "for idx in range(36):\n"
-        "    blk = (hi if idx % 2 == 0 else lo).tobytes()\n"
-        "    ss.sendall(blk); sa.sendall(blk)\n"
-        "for _ in range(16):\n"
-        "    blk = qu.tobytes()\n"
-        "    ss.sendall(blk); sa.sendall(blk)\n"
+        "# one utterance each time the test writes the go file, which this removes\n"
+        "for _ in range(8):\n"
+        f"    while not os.path.exists({str(go_file)!r}):\n"
+        "        time.sleep(0.02)\n"
+        f"    os.remove({str(go_file)!r})\n"
+        "    for idx in range(36):\n"
+        "        blk = (hi if idx % 2 == 0 else lo).tobytes()\n"
+        "        ss.sendall(blk); sa.sendall(blk)\n"
+        "    for _ in range(16):\n"
+        "        blk = qu.tobytes()\n"
+        "        ss.sendall(blk); sa.sendall(blk)\n"
         "time.sleep(8)\n",
         encoding="utf-8",
     )
@@ -388,13 +391,17 @@ def test_tier4_e2e_full_stt_pipeline_odas_vad_whisper_sse_to_rsp_listen(
             text=True,
             start_new_session=True,
         )
-        time.sleep(0.3)
-        go_file.write_text("go\n", encoding="utf-8")
-
-        end_wait = time.time() + 8.0
+        # rsp-stt's events are not replayed: an utterance published before rsp-listen has
+        # subscribed is lost to it, and on a loaded host its start can take longer than any
+        # fixed wait (RESPEAKER-84: lost once with two suites side by side). So the fake ODAS
+        # says the sentence again every 1.5 s until rsp-listen hears it, within the deadline.
+        end_wait, again = time.time() + 10.0, 0.0
         while time.time() < end_wait:
             if hits.exists() and hits.read_text(encoding="utf-8").strip():
                 break
+            if time.time() >= again:
+                go_file.write_text("go\n", encoding="utf-8")
+                again = time.time() + 1.5
             time.sleep(0.05)
 
         assert hits.exists() and hits.read_text(encoding="utf-8").strip(), (

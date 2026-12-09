@@ -130,13 +130,17 @@ class StandInDot:
         return await self.wait_log("waiting for ChatGPT", timeout)
 
     async def wait_log(self, text, timeout=10):
-        """True once the bridge has logged text; False if it exited first."""
+        """True once the bridge has logged text; False if it exited without it, or after timeout s.
+        Its log comes through a pipe, so a line can arrive after an answer the bridge sent later
+        on its socket: check what it logged with this, not by reading self.log at once."""
         end = time.monotonic() + timeout
         while text.encode() not in self.stderr:
-            if self.proc.returncode is not None or time.monotonic() > end:
-                await asyncio.sleep(0.05)
+            if self.proc.returncode is not None:      # all it wrote is read once the readers end
+                await asyncio.wait(self.readers, timeout=max(0.05, end - time.monotonic()))
                 self.returncode = self.proc.returncode
                 return text.encode() in self.stderr
+            if time.monotonic() > end:
+                return False
             await asyncio.sleep(0.02)
         return True
 
