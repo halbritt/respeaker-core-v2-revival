@@ -225,7 +225,26 @@ thanks, that's all                                  ends the conversation
   the echo canceller, 16-bit mono on a local TCP port) and plays the replies on the speaker. The
   last 8 s of the tap are kept in memory, so the stream starts where the wake utterance ended
   and nothing said while the session started is lost. A falling two-note chime marks the end:
-  after `ASSIST_IDLE` seconds (20) with nobody speaking, or when the person says goodbye.
+  when the person says goodbye, or after `ASSIST_IDLE` seconds (20) idle. The idle time counts
+  from the assistant's own last act (its last sound, a tool call that ran or ended, a suggestion
+  or note it sent), not from talk in the room: speech it does not answer does not hold the
+  microphone. A turn that Google heard begin within the idle time is heard out, for at most
+  `ASSIST_TURN_MAX_S` (30) from its beginning, and its reply is awaited for 8 s after its end; so
+  after its last sound the assistant gives the room 20 s to begin one turn, and if it does not
+  answer that turn, the conversation ends. The journal line gives the figures (`20 s idle and a
+  turn of 6.2 s not answered`), never the words.
+- **Limits that do not need quiet.** Two replies in a row that someone stopped by talking over
+  them end the conversation with the chime (`ASSIST_TALKED_OVER_MAX`, 2; 0 turns it off); a reply
+  that plays to its end, or the name heard in between, starts the count again. No new turn is
+  taken `ASSIST_NAME_MAX_S` (180) after the name was last heard, or `ASSIST_MAX_SESSION` (600)
+  after the conversation began: the name is the wake, or `rsp-stt`'s transcript with the name
+  anywhere during the conversation, which renews the time and keeps the context; for a
+  conversation that Frank or Home Assistant starts the time counts from its first sound. From
+  that moment the microphone sends Google silence, open calls are cancelled, a reply that is
+  playing finishes and no later one is played, then the chime. These limits hold while the board
+  speaks and while a tool call is open too; an open call holds a conversation only against the
+  idle time. The journal says `session: stopped (talked over twice)` or `session: 180 s since the
+  name was heard, … s in all; no new turn, closing`.
 - **Interrupting.** The canceller takes only about 13 dB off this speaker, so while the board
   speaks (and 0.4 s after) the microphone is replaced by silence, or the assistant would hear
   itself. When `rsp-stt` hears a person besides the board (its `speech_start` event, which the

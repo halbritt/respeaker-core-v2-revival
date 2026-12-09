@@ -23,8 +23,20 @@ always sends the microphone, 0 never while the board speaks). The voice model ha
   set_model(model)         change the default background model; kept across restarts
   end_conversation()       stop listening after the reply
 
-and Google Search. The session ends after ASSIST_IDLE seconds with nobody speaking, or when the
-person says goodbye; a falling two-note chime marks the end.
+and Google Search. A falling two-note chime marks the end of a conversation: the person says
+goodbye, or it has been idle for ASSIST_IDLE seconds. The idle time counts from the assistant's
+own last act (its last sound, a tool call that ran or ended, a suggestion or note it sent); talk
+in the room that it does not answer renews nothing. A turn that Google heard begin within the
+idle time is heard out, for at most ASSIST_TURN_MAX_S from its beginning, and the reply it is due
+for at most 8 s after its end.
+
+Limits that do not need quiet: a conversation also ends when two replies in a row were stopped by
+someone talking over them (ASSIST_TALKED_OVER_MAX), and it takes no new turn ASSIST_NAME_MAX_S
+after the name was last heard (the wake, or rsp-stt's transcript during it; for a conversation
+that Frank or Home Assistant starts, its first sound) or ASSIST_MAX_SESSION after it began: from
+then on the microphone sends silence, open calls are cancelled, a reply that is playing finishes
+and no later one is played, then the chime. These are checked while the board plays and while a
+tool call is open too.
 
 Stopping at once: mute (rsp-hub's board_set, the Home Assistant switch) ends a running
 conversation without the chime and stops a playback from the hub, before the board answers;
@@ -37,8 +49,8 @@ conversation. The journal says that it was dismissed, never what was said.
 Started by Frank: rsp-hub may ask the board to begin a conversation with a message from Frank,
 the person's own agent. When no conversation is running or about to begin, the board plays a
 rising two-note chime, Gemini says the message, and from its first sound on the board listens
-as after any reply: the microphone goes to Gemini until ASSIST_IDLE seconds of quiet, goodbye or
-ASSIST_MAX_SESSION end the conversation. Before that first sound nothing from the room is sent,
+as after any reply: the microphone goes to Gemini until the idle time, goodbye or a limit ends
+the conversation. Before that first sound nothing from the room is sent,
 and a start that has made no sound in the time the hub gives it is dropped. This is the one way
 the room's sound reaches Google without the name, and the hub decides when it may happen: it is
 off unless the hub turns it on, and the hub refuses during quiet hours, when the person is away
@@ -72,9 +84,14 @@ FUZZY = env("ASSIST_FUZZY", 0.9, float)    # 0.8 lets "counter" wake "computer"
 EVENTS = env("ASSIST_EVENTS", "http://127.0.0.1:8911/events")
 EVENTS_TOKEN = env("ASSIST_EVENTS_TOKEN", "")
 TAP = env("ASSIST_TAP", "127.0.0.1:8912")
-IDLE = env("ASSIST_IDLE", 20.0, float)          # seconds of quiet that end a session
+IDLE = env("ASSIST_IDLE", 20.0, float)          # seconds after the assistant's own last act that end a session
+TURN_MAX = env("ASSIST_TURN_MAX_S", 30.0, float)  # a turn begun within the idle time is heard out this long at most
+REPLY_DUE = 8.0                                 # ...and its reply awaited this long after its end
 WAKE_CONFIRM_S = env("ASSIST_WAKE_CONFIRM_S", 8.0, float)   # a wake the model has not answered by then closes silently
-MAX_SESSION = env("ASSIST_MAX_SESSION", 600.0, float)
+NAME_MAX = env("ASSIST_NAME_MAX_S", 180.0, float) # no new turn this long after the name was last heard (0 = off)
+MAX_SESSION = env("ASSIST_MAX_SESSION", 600.0, float)   # ...nor this long after the session began
+TALKED_OVER_MAX = env("ASSIST_TALKED_OVER_MAX", 2, int)  # replies in a row talked over that end a session (0 = off)
+LAST_REPLY_MAX = 30.0                           # a reply playing when a limit falls finishes, within this time
 # a short transcript during a session with one of these ends it (or the name and one of these)
 STOP_WORDS_SPEC = env("ASSIST_STOP_WORDS", "stop, quiet, enough, shut up, not now, not you, go away, cancel")
 BARGE = env("ASSIST_BARGE", "person")          # while the board speaks: person / 1 (always) / 0 (never)
@@ -997,7 +1014,10 @@ class Session:
         self.awaiting = 0.0          # clock time a reply became due (person finished, text sent); 0 = none
         self.talking = False         # Gemini hears the person speaking now
         self.player = None
-        self.active = time.monotonic()
+        self.active = time.monotonic()   # the assistant's own last act: the idle time counts from it
+        self.room_at = 0.0           # when Google last heard the room (a transcript piece, voice activity)
+        self.turn_from = None        # the turn heard out (begun within the idle time): when it began
+        self.turn_to = None          # ...and when Google heard it end; None while it goes on
         self.started = time.monotonic()
         self.ending = False
         self.turn = 0                # replies completed
@@ -1020,8 +1040,16 @@ class Session:
         self.name_at = time.monotonic() if start is None else None   # when the name was last heard
         self.stopped = None          # why stop() ended it: nothing is played or sent to Google after
         self.end_chime = True        # ...and whether the end chime still plays
+        self.talked_over = 0         # replies in a row that a person stopped by talking over them
+        self.cut_reply = -1          # the last reply (by its turn) stopped before its end
+        self.over_reply = -1         # ...the last one counted as talked over
+        self.ended_reply = -1        # ...and the last one that played to its end
+        self.limit = None            # a limit that fell (time since the name, ASSIST_MAX_SESSION): no new turn
+        self.limit_at = None
 
     def touch(self):
+        """The assistant acted (a sound, a tool call that ran or ended, a text it sent): the idle
+        time counts from now. Talk in the room does not touch."""
         self.active = time.monotonic()
 
     async def send(self, ws, msg):
@@ -1050,15 +1078,16 @@ class Session:
 
     def on_transcript(self, d):
         """rsp-stt's utterance or utterance_early while this session runs. The name renews
-        name_at; a dismissal ends the session with the chime. Words said before the session's
-        first sound do not count: they are the wake sentence (whose final transcript comes during
-        the session), and a start that is still silent has said nothing to dismiss. The text is
-        never logged."""
+        name_at and clears talked_over; a dismissal ends the session with the chime. Words said
+        before the session's first sound do not count: they are the wake sentence (whose final
+        transcript comes during the session), and a start that is still silent has said nothing
+        to dismiss. The text is never logged."""
         text = (d.get("text") or "").replace("\n", " ").strip()
         if not text or self.stopped is not None:
             return
         if find_name(text, NAMES, FUZZY) is not None:
             self.name_at = time.monotonic()
+            self.talked_over = 0
         if self.first_sound_at is None:
             return
         end = d.get("end_at")
@@ -1237,12 +1266,14 @@ class Session:
 
     def quiet(self, calls=False):
         """Nothing is being said or awaited: the moment for a nudge. calls: open tool calls do not
-        count (for the note that Frank is slow)."""
-        due = self.awaiting and time.monotonic() - self.awaiting < 8.0     # Gemini may let a noise pass
+        count (for the note that Frank is slow). The room heard lately counts here, though it does
+        not renew the idle time."""
+        now = time.monotonic()
+        due = self.awaiting and now - self.awaiting < REPLY_DUE     # Gemini may let a noise pass
         if self.wake is not None and not self.confirmed:
             return False                 # a nudge would make the model speak, and so confirm the wake
         return not (self.player.playing() or due or self.talking or (self.pending and not calls)
-                    or self.barge or self.ending) and time.monotonic() - self.active >= NUDGE_GAP
+                    or self.barge or self.ending) and now - max(self.active, self.room_at) >= NUDGE_GAP
 
     async def nudge(self):
         now = time.monotonic()
@@ -1324,7 +1355,8 @@ class Session:
                 self.barge_end = time.monotonic()
             return
         if (kind != "speech_start" or self.player is None or not self.player.playing()
-                or self.holding() or (self.start is not None and not self.start.listen)):
+                or self.holding() or (self.start is not None and not self.start.listen)
+                or self.limit is not None):
             return
         if BARGE == "person" and not self.barge:
             self.barge, self.barge_flush, self.barge_end = True, True, None
@@ -1333,45 +1365,112 @@ class Session:
             log("session: someone talked while the board spoke; not heard (ASSIST_BARGE=0)")
 
     def stop_reply(self, why):
+        """Stop the reply that is playing; True if one was."""
         if self.player.playing():
             self.player.stop()
+            self.cut_reply = self.timed
             log("session: reply stopped (%s)" % why)
+            return True
+        return False
+
+    def on_talked_over(self):
+        """The reply playing now was stopped by a person talking over it: one more in a row. At
+        ASSIST_TALKED_OVER_MAX the session yields, with the chime."""
+        if self.over_reply == self.timed:    # the barge path and Google's interrupted, for one reply
+            return
+        self.over_reply = self.timed
+        self.talked_over += 1
+        if 0 < TALKED_OVER_MAX <= self.talked_over:
+            n = self.talked_over
+            self.stop("talked over %s" % {1: "once", 2: "twice"}.get(n, "%d times in a row" % n))
+
+    def over_limit(self, now):
+        """Why no new turn may begin now, or None."""
+        if NAME_MAX > 0 and self.name_at is not None and now - self.name_at > NAME_MAX:
+            return "%.0f s since the name was heard, %.0f s in all" % (NAME_MAX, now - self.started)
+        if now - self.started > MAX_SESSION:
+            return "longer than %.0f s" % MAX_SESSION
+        return None
+
+    def no_new_turn(self, why):
+        """A limit fell. From now on the microphone sends silence and open calls are cancelled, as
+        at goodbye; a reply that is playing finishes and no later one is played; then watch() ends
+        the session, with the chime."""
+        self.limit, self.limit_at = why, time.monotonic()
+        log("session: %s; no new turn, closing" % why)
+        last = self.turn if self.player.playing() and self.timed == self.turn else self.turn - 1
+        self.last_turn = last if self.last_turn is None else min(self.last_turn, last)
+        self.ending = True
+        self.end_waits()
+
+    def idle_end(self):
+        """When the idle time ends the session: IDLE after the assistant's own last act. A turn
+        that Google heard begin within that time is heard out, for at most TURN_MAX from its
+        beginning, and the reply it is due for at most REPLY_DUE after its end."""
+        end = self.active + IDLE
+        if self.turn_from is not None:
+            if self.turn_to is None:
+                end = max(end, self.turn_from + TURN_MAX)
+            elif self.awaiting:
+                end = max(end, min(self.turn_to, self.turn_from + TURN_MAX) + REPLY_DUE)
+        return end
+
+    def idle_line(self):
+        if self.turn_from is not None and self.turn_to is None:
+            return "session: %.0f s idle and a turn still going on after %.0f s, closing" % (IDLE, TURN_MAX)
+        if self.turn_from is not None and self.turn_to > self.active:
+            return "session: %.0f s idle and a turn of %.1f s not answered, closing" % (
+                IDLE, self.turn_to - self.turn_from)
+        return "session: %.0f s without speech, closing" % IDLE
 
     async def watch(self):
-        """End the session when nobody has spoken for IDLE seconds."""
+        """End the session: once a limit has fallen, when the reply playing then has finished; after
+        goodbye; or at idle_end(). An open call holds it against the idle time, not the limits."""
         while not self.done.is_set():
             await asyncio.sleep(0.25)
             now = time.monotonic()
-            if self.barge and not self.player.playing():
+            playing = self.player.playing()
+            if self.barge and not playing:
                 self.barge = False
             elif self.barge and self.barge_end is not None and now - self.barge_end > 1.5:
                 log("session: Gemini did not hear a person over the board; microphone silent again")
                 self.barge = False
+            if (not playing and 0 <= self.timed < self.turn
+                    and self.timed not in (self.cut_reply, self.ended_reply)):
+                self.ended_reply, self.talked_over = self.timed, 0     # a reply played to its end
+            if self.limit is None:
+                why = self.over_limit(now)
+                if why is not None:
+                    self.no_new_turn(why)
+            if self.limit is not None:
+                if playing and now - self.limit_at > LAST_REPLY_MAX:
+                    self.player.stop()
+                    playing = False
+                if not playing:
+                    self.done.set()
+                continue
             if self.offers and not self.holding():
                 await self.nudge()
             if self.waits and not self.holding():
                 await self.note_slow()
-            if self.player.playing():
+            if playing:
                 self.touch()
                 continue
             if (self.hub is not None and getattr(self.hub, "board_state", None) == "speaking"
                     and not self.ending and not self.done.is_set()):
                 self.report_state("listening")
-            if self.pending:                 # an open call keeps the conversation open, however long
+            if self.pending:                 # an open call holds the conversation against the idle time
                 continue
             if self.ending and now - self.active > 0.5:
                 log("session: ended by request")
                 self.done.set()
-            elif now - self.active > IDLE:
-                log("session: %.0f s without speech, closing" % IDLE)
-                self.done.set()
-            elif now - self.started > MAX_SESSION:
-                log("session: longer than %.0f s, closing" % MAX_SESSION)
+            elif now > self.idle_end():
+                log(self.idle_line())
                 self.done.set()
 
     async def microphone(self, ws):
         """Stream the microphone to Gemini, from where the wake utterance ended; silence while
-        the board speaks, unless a person is talking over it."""
+        the board speaks, unless a person is talking over it, and from the moment a limit fell."""
         own = self.mic is None
         mic = Mic(TAP) if own else self.mic
         since_wake = self.heard_at or time.time()
@@ -1398,15 +1497,17 @@ class Session:
                     self.barge_flush = False
                     while not q.empty():           # all of this is in what is sent next
                         q.get_nowait()
-                    since = time.time() - BARGE_BACK
-                    if self.start is not None:     # nothing from before Frank's message began
-                        since = max(since, self.spoke_at)
-                    back = mic.recent(since)
-                    for i in range(0, len(back), 3200):
-                        await put(back[i:i + 3200])
-                    sent += len(back)
-                    continue
-                if self.holding() or not self.confirmed or (self.start is not None and not self.start.listen):
+                    if self.limit is None:
+                        since = time.time() - BARGE_BACK
+                        if self.start is not None:     # nothing from before Frank's message began
+                            since = max(since, self.spoke_at)
+                        back = mic.recent(since)
+                        for i in range(0, len(back), 3200):
+                            await put(back[i:i + 3200])
+                        sent += len(back)
+                        continue
+                if (self.limit is not None or self.holding() or not self.confirmed
+                        or (self.start is not None and not self.start.listen)):
                     block = bytes(len(block))
                 elif self.player.playing() and not (BARGE == "1" or self.barge):
                     block = bytes(len(block))
@@ -1432,6 +1533,8 @@ class Session:
         now = time.time()
         if self.first_sound_at is None:
             self.first_sound_at = now
+            if self.start is not None:       # a start's time since the name runs from its first sound
+                self.name_at = time.monotonic()
         self.prev_sound_at, self.sound_at = self.sound_at, now
         if self.turn == 0:
             parts = ["%.2f s after the text was sent" % (now - self.sent_at)]
@@ -1471,14 +1574,19 @@ class Session:
                         self.heard.append(content["inputTranscription"].get("text", ""))
                         if self.hub is not None:
                             self.hub.send({"type": "heard", "text": content["inputTranscription"].get("text", "")})
-                        self.touch()
+                        self.room_at = time.monotonic()      # not the idle time: that is the assistant's
                     if "outputTranscription" in content and not after_goodbye:
                         if self.heard:
                             self.flush()
                         self.said.append(content["outputTranscription"].get("text", ""))
                     if content.get("interrupted"):
+                        cut = self.player.playing()
                         self.player.stop()
                         log("session: interrupted")
+                        if cut:
+                            self.cut_reply = self.timed
+                            if self.barge:           # a person over the board stopped it
+                                self.on_talked_over()
                     if content.get("turnComplete"):
                         self.awaiting = 0.0
                         if self.hub is not None and self.said and self.confirmed:
@@ -1489,16 +1597,20 @@ class Session:
                             self.last_turn = self.turn
                         self.turn += 1
                 if "voiceActivity" in event:
-                    self.touch()
+                    now = self.room_at = time.monotonic()
                     kind = event["voiceActivity"].get("type")
                     if kind == "ACTIVITY_START":
                         self.talking = True
-                        if self.barge or BARGE == "1":
-                            self.stop_reply("the person is talking")
+                        if now <= self.active + IDLE or self.pending:   # begun within the idle time: heard out
+                            self.turn_from, self.turn_to = now, None
+                        if (self.barge or BARGE == "1") and self.stop_reply("the person is talking"):
+                            self.on_talked_over()
                     elif kind == "ACTIVITY_END":
-                        self.talking, self.awaiting = False, time.monotonic()
+                        self.talking, self.awaiting = False, now
                         self.gemini_end = time.time()
-                if "toolCall" in event:
+                        if self.turn_from is not None and self.turn_to is None:
+                            self.turn_to = now
+                if "toolCall" in event and self.stopped is None:     # not once talked over too often
                     for call in event["toolCall"].get("functionCalls", []):
                         if call.get("name") == "not_for_me":
                             await self.not_for_me(ws, call)

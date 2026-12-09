@@ -3150,3 +3150,436 @@ def test_mute_while_the_session_opens_sends_nothing_and_opens_nothing(monkeypatc
     assert c["texts"] == [] and c["context"] == [] and c["mic"] == []
     assert hub.of("session") == [] and hub.of("heard") == []
     assert not (np.abs(played) > 1000).any()
+
+
+# ---- limits that do not need quiet (RESPEAKER-79) -----------------------------------------
+class ScriptedGemini:
+    """Gemini Live that the test drives: it sends through `ws` (the latest connection). Per
+    connection it keeps the texts, the microphone blocks (clock time, peak), the tool responses
+    and when the connection closed."""
+
+    def __init__(self):
+        self.conns, self.tasks, self.ws = [], [], None
+
+    async def handler(self, ws):
+        import websockets
+        c = {"opened": time.time(), "texts": [], "mic": [], "responses": [], "closed_at": None}
+        self.conns.append(c)
+        json.loads(await ws.recv())
+        await ws.send(json.dumps({"setupComplete": {}}))
+        self.ws = ws
+        try:
+            async for message in ws:
+                m, now = json.loads(message), time.time()
+                given = m.get("realtimeInput", {})
+                if "text" in given:
+                    c["texts"].append((now, given["text"]))
+                elif "audio" in given:
+                    c["mic"].append((now, int(np.abs(audio_of(m)).max())))
+                elif "toolResponse" in m:
+                    c["responses"].append((now, m["toolResponse"]["functionResponses"][0]))
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            c["closed_at"] = time.time()
+
+
+async def reply(ws, seconds):
+    """A whole reply: `seconds` of speech, then the end of the model's turn."""
+    await speak(ws, seconds)
+    await complete(ws)
+
+
+async def activity(ws, kind):
+    """Gemini's voice detection: ACTIVITY_START or ACTIVITY_END of a person's turn."""
+    await ws.send(json.dumps({"voiceActivity": {"type": kind}}))
+
+
+async def piece(ws, text="and then the other one"):
+    """A piece of Gemini's transcript of the room (an invented sentence)."""
+    await ws.send(json.dumps({"serverContent": {"inputTranscription": {"text": text}}}))
+
+
+async def wake(A, g, sse):
+    """Wake the board with STORY; its Session, once the wake's text has reached Gemini."""
+    made = recording(A)
+    sse.push("utterance_early", {"text": STORY, "end_at": time.time()})
+    await until(lambda: g.conns and g.conns[0]["texts"])
+    return made[0]
+
+
+async def talk_over(s, g, sse):
+    """A person talks over the reply that is playing: rsp-stt hears them, the board opens the
+    microphone, Gemini hears them, and the reply stops."""
+    await until(lambda: s.player.playing())
+    await asyncio.sleep(0.3)
+    sse.push("speech_start", {"at": time.time()})
+    await until(lambda: s.barge)
+    await activity(g.ws, "ACTIVITY_START")
+    await asyncio.sleep(0.2)
+    try:
+        await activity(g.ws, "ACTIVITY_END")
+    except Exception:
+        pass                                             # the board has closed the connection
+
+
+def closed_at(hub):
+    return hub.of("session", state="closed")[0][0]
+
+
+def test_the_idle_time_counts_from_the_assistants_last_act_and_hears_one_turn_out(monkeypatch, tmp_path):
+    """With the board's settings (ASSIST_IDLE 20, ASSIST_TURN_MAX_S 30, a reply awaited 8 s): the
+    end falls 20 s after the assistant's last act; a turn begun within that time holds it to 30 s
+    from the turn's beginning, and once it has ended to 8 s after, while a reply is due. Google's
+    transcript pieces and voice activity renew nothing, and a turn begun after the idle time ran
+    out, with no call open, is not heard out."""
+    A = load(monkeypatch, tmp_path)
+    assert (A.IDLE, A.TURN_MAX, A.REPLY_DUE, A.NAME_MAX, A.TALKED_OVER_MAX) == (20.0, 30.0, 8.0, 180.0, 2)
+    s = A.Session("hi")
+    s.active = 100.0
+    assert s.idle_end() == 120.0
+    s.turn_from = 119.0                                  # begun just in time, still going on
+    assert s.idle_end() == 149.0
+    s.turn_to, s.awaiting = 125.0, 125.0                 # ended: its reply is awaited
+    assert s.idle_end() == 133.0
+    s.awaiting = 0.0                                     # Gemini ended its turn without a reply
+    assert s.idle_end() == 120.0
+    s.turn_to, s.awaiting = 160.0, 160.0                 # went on past 30 s: awaited from the 30th s
+    assert s.idle_end() == 157.0
+
+    class Gemini(FakeWS):
+        def __init__(self, stale):
+            super().__init__()
+            self.stale = stale
+
+        async def __aiter__(self):
+            s.active = time.monotonic() - self.stale
+            for kind in ("ACTIVITY_START", "ACTIVITY_END"):
+                yield json.dumps({"voiceActivity": {"type": kind}})
+                yield json.dumps({"serverContent": {"inputTranscription": {"text": "and then"}}})
+
+    seen = []
+    for stale in (25.0, 10.0):                           # the idle time ran out 5 s ago; 10 s are left
+        s = A.Session("hi")
+        s.player = type("Quiet", (), {"playing": lambda self: False, "stop": lambda self: None})()
+        s.closed_error = ConnectionError
+        asyncio.run(s.receive(Gemini(stale)))
+        seen.append((round(time.monotonic() - s.active), s.turn_from is not None, s.turn_to is not None))
+    assert seen == [(25, False, False), (10, True, True)]
+
+
+@pytest.mark.parametrize("between", ["nothing", "a reply heard out", "the name"])
+def test_two_replies_in_a_row_talked_over_end_the_conversation(monkeypatch, tmp_path, capsys, between):
+    """Reply 1 is talked over, then reply 2: the session closes with the chime at once, and the
+    reply Gemini sends next is not played. A reply that plays to its end in between, or the name
+    in a transcript in between, starts the count again: then the session stays open."""
+    g, seen = ScriptedGemini(), {}
+
+    async def script(A, hub, tap, sse):
+        s = await wake(A, g, sse)
+        await reply(g.ws, 3.0)
+        await talk_over(s, g, sse)
+        await until(lambda: not s.player.playing())
+        seen["after one"] = s.talked_over
+        if between == "a reply heard out":
+            await reply(g.ws, 0.5)
+            await until(lambda: s.timed == 1)
+            await until(lambda: not s.player.playing())
+            await asyncio.sleep(0.3)
+        elif between == "the name":
+            sse.push("utterance", {"text": "computer what happened to the ship", "end_at": time.time()})
+            await until(lambda: s.talked_over == 0)
+        await reply(g.ws, 3.0)
+        await talk_over(s, g, sse)
+        seen["talked over at"] = time.time()
+        try:
+            await reply(g.ws, 1.0)                       # Gemini answers what was said over it
+        except Exception:
+            pass                                         # ...or the board has closed already
+        await asyncio.sleep(0.6)
+        seen["talked_over"], seen["stopped"], seen["replies"] = s.talked_over, s.stopped, s.timed + 1
+        seen["closed"] = closed(hub)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_CHIME="1")
+    err = capsys.readouterr().err
+    assert seen["after one"] == 1
+    if between == "nothing":
+        assert seen["stopped"] == "talked over twice" and seen["replies"] == 2
+        assert closed_at(hub) - seen["talked over at"] < 0.5
+        assert err.count("session: stopped (talked over twice)") == 1 and "reply 3:" not in err
+        assert has(played, pcm(A, A.END_CHIME))
+        assert reply_runs(A, played).sum() / 16000 < 2.5     # two cut replies, not the third
+    else:
+        assert seen["stopped"] is None and not seen["closed"] and seen["talked_over"] == 1
+        assert "talked over" not in err
+
+
+def test_the_room_talking_does_not_keep_a_conversation_past_the_time_since_the_name(monkeypatch, tmp_path, capsys):
+    """ASSIST_NAME_MAX_S=3. The stand-in keeps the room talking, a turn and a short reply every
+    second, so the board is never idle; rsp-stt hears the name 2 s after the wake. The session takes
+    no new turn 3 s after that and closes between 5 and 7 s after the wake, with the chime."""
+    g, seen = ScriptedGemini(), {}
+
+    async def script(A, hub, tap, sse):
+        seen["woke"] = time.time()
+        s = await wake(A, g, sse)
+        named = None
+        while not closed(hub):
+            assert time.time() - seen["woke"] < 10, "the conversation did not end"
+            if named is None and time.time() - seen["woke"] >= 2.0:
+                sse.push("utterance", {"text": "computer and what came next", "end_at": time.time()})
+                named = s.name_at
+            try:
+                await activity(g.ws, "ACTIVITY_START")
+                await piece(g.ws)
+                await activity(g.ws, "ACTIVITY_END")
+                await reply(g.ws, 0.3)
+            except Exception:
+                break                                    # the board closed the connection
+            await asyncio.sleep(1.0)
+        await until(lambda: closed(hub))
+        seen["renewed"] = s.name_at > named
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_NAME_MAX_S="3", ASSIST_CHIME="1")
+    assert seen["renewed"]
+    assert 5.0 < closed_at(hub) - seen["woke"] < 7.0
+    assert has(played, pcm(A, A.END_CHIME))
+    err = capsys.readouterr().err
+    (line,) = [ln for ln in err.splitlines() if "no new turn" in ln]
+    assert re.fullmatch(r"session: 3 s since the name was heard, \d+ s in all; no new turn, closing", line)
+
+
+def test_a_limit_during_a_reply_lets_it_finish_sends_silence_and_plays_nothing_later(monkeypatch, tmp_path, capsys):
+    """ASSIST_NAME_MAX_S=2 falls while a 3 s reply plays: from then on Gemini gets only silence,
+    though a person talks over the board (rsp-stt hears them, and Google reports voice activity
+    from what it had before); the reply plays to its end, then the chime; the reply Gemini sends
+    after the limit is not played."""
+    g, seen = ScriptedGemini(), {}
+
+    async def script(A, hub, tap, sse):
+        s = await wake(A, g, sse)
+        await reply(g.ws, 0.3)
+        await asyncio.sleep(1.2)                         # the board quiet: it sends the room
+        await reply(g.ws, 3.0)
+        await until(lambda: s.limit is not None)
+        seen["limit"] = time.time()
+        sse.push("speech_start", {"at": time.time()})    # a person over the board: not heard now
+        await asyncio.sleep(0.3)
+        await activity(g.ws, "ACTIVITY_START")
+        await asyncio.sleep(0.2)
+        await activity(g.ws, "ACTIVITY_END")
+        await reply(g.ws, 1.0)
+        await until(lambda: closed(hub), 8)
+        await asyncio.sleep(0.6)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_NAME_MAX_S="2", ASSIST_CHIME="1")
+    (c,) = g.conns
+    assert any(p == ROOM for t, p in c["mic"] if t < seen["limit"])
+    assert {p for t, p in c["mic"] if t > seen["limit"] + 0.1} == {0}
+    assert 3.0 < reply_runs(A, played).sum() / 16000 < 3.6      # 0.3 s and 3 s; not the last 1 s
+    assert closed_at(hub) - seen["limit"] > 1.0                 # the 3 s reply had more to play
+    chime = played.tobytes().find(pcm(A, A.END_CHIME).tobytes())
+    assert chime > 2 * 16000 * 3.3                              # after the replies
+    err = capsys.readouterr().err
+    assert "talking over the board" not in err and "reply stopped" not in err
+
+
+def test_a_limit_while_a_frank_call_is_open_cancels_it_and_closes_at_once(monkeypatch, tmp_path, capsys):
+    """ASSIST_NAME_MAX_S=2 falls while a frank call is open and nothing plays: the call is
+    cancelled and the session closes within 1 s, with the chime (an open call used to hold it
+    however long)."""
+    g, seen = ScriptedGemini(), {}
+
+    async def script(A, hub, tap, sse):
+        s = await wake(A, g, sse)
+        await speak(g.ws, 0.3)
+        await call(g.ws, "f", "frank", REQUEST)
+        await complete(g.ws)
+        await until(lambda: hub.requests)
+        await until(lambda: closed(hub), 5)
+        seen["limit"] = s.limit_at + time.time() - time.monotonic()
+        await asyncio.sleep(0.6)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, hub_delay=None, ASSIST_NAME_MAX_S="2",
+                               ASSIST_CHIME="1")
+    assert closed_at(hub) - seen["limit"] < 1.0
+    assert len(hub.requests) == 1 and g.conns[0]["responses"] == []
+    assert has(played, pcm(A, A.END_CHIME))
+    assert "frank: cancelled, the conversation ended (" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("model", ["reply after reply", "one reply that never ends"])
+def test_the_longest_session_ends_a_model_that_never_stops_playing(monkeypatch, tmp_path, capsys, model):
+    """ASSIST_MAX_SESSION=2. The stand-in sends a new 0.8 s reply as each ends, or one reply whose
+    sound never ends: the session ends all the same, the playing reply finishing (the endless one
+    within LAST_REPLY_MAX, 1 s here), then the chime."""
+    g, seen = ScriptedGemini(), {}
+
+    async def script(A, hub, tap, sse):
+        A.LAST_REPLY_MAX = 1.0
+        seen["woke"] = time.time()
+        await wake(A, g, sse)
+        while not closed(hub):
+            assert time.time() - seen["woke"] < 8, "the conversation did not end"
+            try:
+                await (reply(g.ws, 0.8) if model == "reply after reply" else speak(g.ws, 0.8))
+            except Exception:
+                break
+            await asyncio.sleep(0.8)
+        await asyncio.sleep(0.6)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_MAX_SESSION="2", ASSIST_CHIME="1")
+    assert 2.0 < closed_at(hub) - seen["woke"] < 4.0
+    assert has(played, pcm(A, A.END_CHIME))
+    assert "session: longer than 2 s; no new turn, closing" in capsys.readouterr().err
+
+
+def test_a_started_conversations_time_since_the_name_runs_from_its_first_sound(monkeypatch, tmp_path):
+    """A conversation that Frank starts has no name: ASSIST_NAME_MAX_S (1.5) counts from its first
+    sound, which comes 1.5 s after the note; the 0.5 s message plays, and no new turn after."""
+    gemini, seen = StartingGemini(note_delay=1.5), {}
+
+    async def script(A, hub, tap, sse):
+        seen["sent"] = await hub.start(uuid.uuid4().hex, expires_in=5)
+        await until(lambda: closed(hub), 8)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, gemini, ASSIST_NAME_MAX_S="1.5",
+                               ASSIST_IDLE="10")
+    (c,) = gemini.conns
+    assert c["sound_at"] - seen["sent"] > 1.5
+    assert 1.5 < closed_at(hub) - c["sound_at"] < 2.3
+
+
+def test_talk_the_assistant_does_not_answer_does_not_keep_the_microphone(monkeypatch, tmp_path, capsys):
+    """After a reply ends, the stand-in hears a turn every 2.5 s (activity start, a transcript
+    piece, activity end 1 s later) and never answers, with ASSIST_IDLE=2 (and the reply awaited
+    3 s, 8 s on the board). The first turn began within the idle time and is heard out and its
+    reply awaited; the later ones renew nothing: the session closes with the chime 3 s after the
+    first turn ended, within the idle time + one turn + 3 s of the reply's end."""
+    g, seen = ScriptedGemini(), {"turns": []}
+
+    async def script(A, hub, tap, sse):
+        A.REPLY_DUE = 3.0
+        s = await wake(A, g, sse)
+        await reply(g.ws, 0.5)
+        await until(lambda: s.timed == 0)
+        await until(lambda: not s.player.playing())
+        seen["ended"] = time.time()
+        while not closed(hub):
+            assert time.time() - seen["ended"] < 12, "the talk kept the conversation open"
+            await asyncio.sleep(0.5)
+            began = time.time()
+            try:
+                await activity(g.ws, "ACTIVITY_START")
+                await piece(g.ws)
+                await asyncio.sleep(1.0)
+                await activity(g.ws, "ACTIVITY_END")
+            except Exception:
+                break
+            seen["turns"].append((began, time.time()))
+            await asyncio.sleep(1.0)
+        await asyncio.sleep(0.6)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_IDLE="2", ASSIST_CHIME="1")
+    first_end = seen["turns"][0][1]
+    assert first_end + 3.0 - 0.1 < closed_at(hub) < seen["ended"] + 2.0 + 1.0 + 3.0 + 0.4
+    assert len(seen["turns"]) >= 2                       # a turn that began too late held nothing
+    assert has(played, pcm(A, A.END_CHIME))
+    assert re.search(r"session: 2 s idle and a turn of 1\.\d s not answered, closing", capsys.readouterr().err)
+
+
+def test_unbroken_talk_holds_the_conversation_for_one_turn_at_most(monkeypatch, tmp_path, capsys):
+    """A turn begins 0.2 s after the reply and never ends (transcript pieces go on), with
+    ASSIST_IDLE=1 and ASSIST_TURN_MAX_S=3: the session closes about 3 s after that turn began."""
+    g, seen = ScriptedGemini(), {}
+
+    async def script(A, hub, tap, sse):
+        s = await wake(A, g, sse)
+        await reply(g.ws, 0.5)
+        await until(lambda: s.timed == 0)
+        await until(lambda: not s.player.playing())
+        await asyncio.sleep(0.2)
+        seen["began"] = time.time()
+        await activity(g.ws, "ACTIVITY_START")
+        while not closed(hub):
+            assert time.time() - seen["began"] < 8, "the talk kept the conversation open"
+            try:
+                await piece(g.ws)
+            except Exception:
+                break
+            await asyncio.sleep(0.4)
+        await asyncio.sleep(0.6)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_IDLE="1", ASSIST_TURN_MAX_S="3",
+                               ASSIST_CHIME="1")
+    assert 2.9 < closed_at(hub) - seen["began"] < 3.6
+    assert has(played, pcm(A, A.END_CHIME))
+    assert "session: 1 s idle and a turn still going on after 3 s, closing" in capsys.readouterr().err
+
+
+def test_a_follow_up_begun_before_the_idle_time_ran_out_is_heard_and_answered(monkeypatch, tmp_path):
+    """ASSIST_IDLE=2: a follow-up begins about 1.5 s before the idle time runs out and lasts 3 s;
+    Gemini answers 0.3 s after its end. The answer is played and the session goes on."""
+    g, seen = ScriptedGemini(), {}
+
+    async def script(A, hub, tap, sse):
+        s = await wake(A, g, sse)
+        await reply(g.ws, 0.5)
+        await until(lambda: s.timed == 0)
+        await until(lambda: not s.player.playing())
+        await asyncio.sleep(0.3)
+        await activity(g.ws, "ACTIVITY_START")
+        for _ in range(6):
+            await piece(g.ws)
+            await asyncio.sleep(0.5)
+        await activity(g.ws, "ACTIVITY_END")
+        await asyncio.sleep(0.3)
+        await reply(g.ws, 0.5)
+        await until(lambda: s.timed == 1)
+        await until(lambda: not s.player.playing())
+        await asyncio.sleep(0.6)
+        seen["open"] = not closed(hub) and s.stopped is None
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_IDLE="2")
+    assert seen["open"]
+    assert 0.9 < reply_runs(A, played).sum() / 16000 < 1.1        # both replies played
+
+
+def test_a_suggestion_waits_while_the_room_is_heard_though_the_idle_time_does_not_renew(monkeypatch, tmp_path):
+    """Google sends transcript pieces of the room every 0.3 s for 1.5 s with no voice-activity
+    event: a nudge from the hub waits until the room has been quiet ASSIST_NUDGE_GAP_MS (500 ms),
+    and the pieces do not renew the idle time."""
+    A = load(monkeypatch, tmp_path, ASSIST_NUDGE_GAP_MS="500", ASSIST_IDLE="30")
+    box = {}
+
+    class Hub:
+        def send(self, m):
+            pass
+
+    class Gemini(FakeWS):
+        async def __aiter__(self):
+            s = box["session"]
+            for _ in range(6):
+                yield json.dumps({"serverContent": {"inputTranscription": {"text": "and then"}}})
+                await asyncio.sleep(0.3)
+            box["talk ended"], box["sent during"] = time.monotonic(), list(self.sent)
+            box["active"] = s.active
+            await asyncio.sleep(1.0)
+
+    async def main():
+        s = box["session"] = A.Session("hi", hub=Hub())
+        s.player = type("Quiet", (), {"playing": lambda self: False})()
+        s.ws, s.closed_error = Gemini(), ConnectionError
+        s.active = time.monotonic() - 5.0                # the assistant's last act was 5 s ago
+        box["was"] = s.active
+        s.offers.append((time.monotonic() + 20, {"type": "nudge", "id": "n", "text": "Take an umbrella."}))
+        watch = asyncio.create_task(s.watch())
+        await s.receive(s.ws)                            # sets done when Gemini's stream ends
+        await watch
+        return s
+
+    s = asyncio.run(main())
+    assert box["sent during"] == []
+    assert box["active"] == box["was"]
+    (nudge,) = [m for m in s.ws.sent if "realtimeInput" in m]
+    assert nudge["realtimeInput"]["text"] == "Take an umbrella."
