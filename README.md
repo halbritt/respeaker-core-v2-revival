@@ -218,6 +218,14 @@ thanks, that's all                                  ends the conversation
   board's own voice does not raise), the microphone opens again from 0.8 s before, and once
   Gemini hears them the reply stops (`ASSIST_BARGE=person`). `1` always sends the microphone,
   `0` never does while the board speaks.
+- **Stopping.** Mute (the hub's `board_set`, the Home Assistant switch) ends a running conversation
+  at once, without the chime, and stops a playback from the hub. During a conversation `rsp-stt`'s
+  transcripts are read too, and a dismissal ends it with the chime: at most four words with one of
+  `ASSIST_STOP_WORDS` in it ("stop", "quiet", "enough", "shut up", "not now", "not you", "go away",
+  "cancel"), or the name and one of them in a sentence of any length. It counts from the board's
+  first sound, so the wake sentence never ends its own conversation; the transcript follows the
+  words by one to three seconds, and talking over the board stops the reply sooner. The journal
+  says `session: stopped (dismissed)` or `(muted)`, never what was said.
 - **Background models.** The voice model hands a task to `ask_model` and keeps talking; the
   answer comes back as the tool's result and is spoken when the voice is free. The models are
   a list of spoken names in `ASSIST_MODELS`: Claude Sonnet, Opus, Fable and Haiku, GPT,
@@ -454,7 +462,8 @@ the local model) takes 2.7 s and is repeated every 5 minutes, so sessions never 
     turn. Home Assistant starts bypass Frank's `re` tracking and rate limits, and obey
     `HUB_HA_START_QUIET`.
   - *Controls, battery-board offline state and privacy.* `select` changes the default background
-    model, `switch` toggles mute (`DND`, blocking wakes, playback and starts) and chimes, and
+    model, `switch` toggles mute (`DND`: ends a running conversation or playback at once, then
+    blocks wakes, playback and starts) and chimes, and
     speaker volume scales within `0..0.65`. When the board disconnects, its `_online` sensor reports
     `off` (staying available) while control, speaker and room entities become `unavailable`. When
     `HUB_HA_ROOM_SENSORS=1`, `room_activity` forwards only boolean speech and azimuth (`0..359`),

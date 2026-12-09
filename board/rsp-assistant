@@ -26,6 +26,14 @@ always sends the microphone, 0 never while the board speaks). The voice model ha
 and Google Search. The session ends after ASSIST_IDLE seconds with nobody speaking, or when the
 person says goodbye; a falling two-note chime marks the end.
 
+Stopping at once: mute (rsp-hub's board_set, the Home Assistant switch) ends a running
+conversation without the chime and stops a playback from the hub, before the board answers;
+while muted, nothing wakes it. During a conversation rsp-stt's transcripts are read too: a
+dismissal ends it with the chime. A dismissal has at most four words with one of
+ASSIST_STOP_WORDS in it as whole words ("stop", "not now"), or the name and one of them at any
+length; it counts from the board's first sound on, so the wake sentence itself never ends its own
+conversation. The journal says that it was dismissed, never what was said.
+
 Started by Frank: rsp-hub may ask the board to begin a conversation with a message from Frank,
 the person's own agent. When no conversation is running or about to begin, the board plays a
 rising two-note chime, Gemini says the message, and from its first sound on the board listens
@@ -66,6 +74,8 @@ EVENTS_TOKEN = env("ASSIST_EVENTS_TOKEN", "")
 TAP = env("ASSIST_TAP", "127.0.0.1:8912")
 IDLE = env("ASSIST_IDLE", 20.0, float)          # seconds of quiet that end a session
 MAX_SESSION = env("ASSIST_MAX_SESSION", 600.0, float)
+# a short transcript during a session with one of these ends it (or the name and one of these)
+STOP_WORDS_SPEC = env("ASSIST_STOP_WORDS", "stop, quiet, enough, shut up, not now, not you, go away, cancel")
 BARGE = env("ASSIST_BARGE", "person")          # while the board speaks: person / 1 (always) / 0 (never)
 BARGE_BACK = env("ASSIST_BARGE_BACK_MS", 800, int) / 1000.0   # sound sent from before rsp-stt heard them
 TAIL = env("ASSIST_TAIL_MS", 400, int) / 1000.0  # the microphone stays silent this long after the board stops
@@ -169,6 +179,16 @@ def find_name(text, names, fuzzy):
             if all(same(w, want) for (w, _, _), want in zip(run, parts)):
                 return run[0][1], run[-1][2]
     return None
+
+STOP_WORDS = [p for p in (tuple(WORD.findall(w.lower())) for w in STOP_WORDS_SPEC.split(",")) if p]
+
+def is_dismissal(text):
+    """A transcript that tells the assistant to stop: one of STOP_WORDS (each a run of whole
+    words) in a sentence of at most four words, or together with the name at any length."""
+    words = [w.lower() for w in WORD.findall(text)]
+    if not any(list(p) == words[i:i + len(p)] for p in STOP_WORDS for i in range(len(words) - len(p) + 1)):
+        return False
+    return len(words) <= 4 or find_name(text, NAMES, FUZZY) is not None
 
 def strip_name(text, span):
     rest = text[:span[0]] + text[span[1]:]
@@ -658,6 +678,12 @@ class HubLink:
             st = load_state()
             st.update(updates)
             save_state(st)
+        if updates.get("mute") is True:             # mute ends what is running, before the answer
+            if self.session is not None:
+                self.session.stop("muted", chime=False)
+            if self.playback is not None:
+                self.playback.stopped = True
+                self.playback.queue.put_nowait(("stop", None))
         self.send({"type": "board_set_ack", "id": rid, "ok": True})
         self.report_state()
 
@@ -944,12 +970,56 @@ class Session:
         self.sound_at = 0.0          # clock time of the last reply's first sound
         self.prev_sound_at = 0.0     # ...and of the one before: the person spoke between them
         self.untimed = False         # the last reply waits for rsp-stt's (late) speech_end
+        self.first_sound_at = None   # clock time of the session's first sound
+        self.name_at = time.monotonic() if start is None else None   # when the name was last heard
+        self.stopped = None          # why stop() ended it: nothing is played or sent to Google after
+        self.end_chime = True        # ...and whether the end chime still plays
 
     def touch(self):
         self.active = time.monotonic()
 
     async def send(self, ws, msg):
+        if self.stopped is not None:     # stopped: nothing more goes to Google
+            return
         await ws.send(json.dumps(msg))
+
+    def stop(self, why, chime=True):
+        """End the session at once, while the board plays or a tool call is open too: what is
+        still to play is dropped, open calls are cancelled, nothing more is sent to Google and no
+        later sound of the model is played; the microphone closes as the session's tasks end.
+        One log line, with why. chime: the end chime plays (not after mute)."""
+        if self.stopped is None:
+            self.stopped = why
+            calls = [t for t in self.pending.values() if not t.done()]
+            log("session: stopped (%s)%s" % (why, "; %d open call%s cancelled" % (
+                len(calls), "" if len(calls) == 1 else "s") if calls else ""))
+            for t in calls:
+                t.cancel()
+            self.waits.clear()
+        if not chime:
+            self.end_chime = False
+        if self.player is not None:
+            self.player.stop()
+        self.done.set()
+
+    def on_transcript(self, d):
+        """rsp-stt's utterance or utterance_early while this session runs. The name renews
+        name_at; a dismissal ends the session with the chime. Words said before the session's
+        first sound do not count: they are the wake sentence (whose final transcript comes during
+        the session), and a start that is still silent has said nothing to dismiss. The text is
+        never logged."""
+        text = (d.get("text") or "").replace("\n", " ").strip()
+        if not text or self.stopped is not None:
+            return
+        if find_name(text, NAMES, FUZZY) is not None:
+            self.name_at = time.monotonic()
+        if self.first_sound_at is None:
+            return
+        end = d.get("end_at")
+        if isinstance(end, (int, float)) and not isinstance(end, bool) and end <= self.first_sound_at:
+            return
+        if is_dismissal(text):
+            self.stop("dismissed")
 
     def setup(self):
         return setup_message()
@@ -998,10 +1068,14 @@ class Session:
                 self.start.result("failed")
             if self.warm is not None:
                 self.warm.release()
-            # A start that never spoke or a one-way announcement (listen=False) ends without END_CHIME
-            if current_chime() and not self.holding() and (self.start is None or self.start.listen):
+            # A start that never spoke, a one-way announcement (listen=False) and a session stopped
+            # without the chime (mute) end without END_CHIME
+            chime = (current_chime() and self.end_chime and not self.holding()
+                     and (self.start is None or self.start.listen))
+            if chime:
                 self.player.add(chime_pcm(END_CHIME))
-            await asyncio.to_thread(self.player.close)
+            # stopped with nothing left to play: the stream closes at once
+            await asyncio.to_thread(self.player.close, 0 if self.stopped is not None and not chime else 60)
             self.flush()
 
     async def opening(self):
@@ -1019,6 +1093,9 @@ class Session:
             context = "(It is now %s.)" % now.strftime("%H:%M on %A %d %B %Y")
             if self.hub is not None and self.hub.prefetch:
                 context += " " + self.hub.prefetch
+            if self.stopped is not None:     # stopped (muted) while it opened: nothing is sent
+                await close_quietly(ws)
+                return None, how
             if self.start is not None and self.done.is_set():    # its time ran out while it opened
                 await close_quietly(ws)
                 raise RuntimeError("Frank's start ran out of time while the session opened")
@@ -1043,6 +1120,8 @@ class Session:
 
     async def talk(self, t0):
         ws, how = await self.opening()
+        if ws is None:
+            return
         self.ws = ws
         self.sent_at = time.time()
         try:
@@ -1256,6 +1335,8 @@ class Session:
             return
         self.timed = self.turn
         now = time.time()
+        if self.first_sound_at is None:
+            self.first_sound_at = now
         self.prev_sound_at, self.sound_at = self.sound_at, now
         if self.turn == 0:
             parts = ["%.2f s after the text was sent" % (now - self.sent_at)]
@@ -1275,6 +1356,8 @@ class Session:
     async def receive(self, ws):
         try:
             async for message in ws:
+                if self.stopped is not None:     # stopped: nothing more from Google is handled
+                    break
                 event = json.loads(message)
                 content = event.get("serverContent")
                 if content:
@@ -1547,8 +1630,8 @@ async def play_hub_pcm(ps, current, hub):
         log("hub: play %s failed: %s" % (ps.id[:8], e))
         player.stop()
         outcome = "failed"
-    finally:
-        await asyncio.to_thread(player.close)
+    finally:                                # stopped or failed: nothing is left to play
+        await asyncio.to_thread(player.close, 60 if outcome == "played" else 0)
         if hub.playback is ps:
             hub.playback = None
         current[0] = None
@@ -1607,6 +1690,9 @@ async def serve():
 
     def route(kind, d):
         if kind in WAKE_EVENTS:
+            if current[0] is not None and hasattr(current[0], "on_transcript"):
+                current[0].on_transcript(d)      # read by the running session; it wakes nothing
+                return
             text = d.get("text", "").replace("\n", " ").strip()
             span = find_name(text, NAMES, FUZZY)
             if (span is not None and current[0] is None and not current_mute()
