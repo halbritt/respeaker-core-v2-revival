@@ -577,6 +577,11 @@ def test_a_person_talking_over_the_board_is_heard_and_stops_the_reply(monkeypatc
 
 
 def test_without_barge_the_board_does_not_listen_while_it_speaks(monkeypatch, tmp_path):
+    """ASSIST_BARGE=0: someone talks while the board speaks (the tap goes from the room's 700 to
+    900, and rsp-stt reports speech_start); nothing of it reaches Gemini, which gets silence. The
+    stand-in reads the microphone as it comes; blocks the board sent before the reply began can
+    still reach it late on a loaded host, and they carry the room's level, not the person's
+    (RESPEAKER-79: the test failed once so, and read only blocks queued before speech_start)."""
     pytest.importorskip("websockets")
     from websockets.asyncio.server import serve
 
@@ -584,20 +589,25 @@ def test_without_barge_the_board_does_not_listen_while_it_speaks(monkeypatch, tm
     current = [None]
     during = []
 
+    async def answer(ws):
+        reply = base64.b64encode(np.full(24000, 3000, "<i2").tobytes()).decode()    # 1 s
+        await ws.send(json.dumps({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": reply}}]},
+                                                    "turnComplete": True}}))
+        await ws.send(json.dumps({"toolCall": {"functionCalls": [{"id": "e", "name": "end_conversation"}]}}))
+        await asyncio.sleep(0.3)
+        tap.level = 900                                   # someone talks over the board
+        current[0].on_event("speech_start", {})
+        await asyncio.sleep(0.3)
+        during.append(True)
+
     async def gemini(ws):
         json.loads(await ws.recv())
         await ws.send(json.dumps({"setupComplete": {}}))
-        async for message in ws:
+        answering = []
+        async for message in ws:                          # read as it comes, also while answering
             m = json.loads(message)
             if "realtimeInput" in m and "text" in m["realtimeInput"]:
-                reply = base64.b64encode(np.full(24000, 3000, "<i2").tobytes()).decode()    # 1 s
-                await ws.send(json.dumps({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": reply}}]},
-                                                            "turnComplete": True}}))
-                await ws.send(json.dumps({"toolCall": {"functionCalls": [{"id": "e", "name": "end_conversation"}]}}))
-                await asyncio.sleep(0.3)
-                current[0].on_event("speech_start", {})
-                await asyncio.sleep(0.3)
-                during.append(True)
+                answering.append(asyncio.create_task(answer(ws)))
             elif "realtimeInput" in m and during and len(during) < 10:
                 during.append(int(audio_of(m).max()))
 
@@ -611,7 +621,7 @@ def test_without_barge_the_board_does_not_listen_while_it_speaks(monkeypatch, tm
              ASSIST_SEARCH="0", ASSIST_BARGE="0")
     asyncio.run(main(A))
     tap.srv.close()
-    assert len(during) > 3 and set(during[1:]) == {0}
+    assert during[1:].count(0) >= 3 and 900 not in during
 
 
 def test_a_ready_session_that_google_closed_is_replaced(monkeypatch, tmp_path):
@@ -3630,3 +3640,23 @@ def test_after_a_limit_nothing_cuts_the_reply_that_finishes(monkeypatch, tmp_pat
     s.no_new_turn("a limit")
     asyncio.run(s.receive(Gemini()))
     assert s.player.stops == 0 and s.talked_over == 0 and s.stopped is None
+
+
+def test_the_idle_time_does_not_run_before_the_wake_is_confirmed(monkeypatch, tmp_path, capsys):
+    """ASSIST_IDLE=1 and ASSIST_WAKE_CONFIRM_S=2; the model never answers the wake. The idle time
+    counts from the confirmation, which never comes: the session closes at 2 s as not confirmed,
+    without the chime, not at 1 s as idle."""
+    g, seen = ScriptedGemini(), {}
+
+    async def script(A, hub, tap, sse):
+        seen["woke"] = time.time()
+        await wake(A, g, sse)
+        await until(lambda: closed(hub), 5)
+        await asyncio.sleep(0.5)
+
+    A, hub, played = run_board(monkeypatch, tmp_path, script, g, ASSIST_IDLE="1", ASSIST_WAKE_CONFIRM_S="2",
+                               ASSIST_CHIME="1")
+    assert 1.9 < closed_at(hub) - seen["woke"] < 2.6
+    assert not has(played, pcm(A, A.END_CHIME))
+    err = capsys.readouterr().err
+    assert "session: stopped (wake not confirmed)" in err and "without speech" not in err

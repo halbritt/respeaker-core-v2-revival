@@ -226,8 +226,8 @@ thanks, that's all                                  ends the conversation
   last 8 s of the tap are kept in memory, so the stream starts where the wake utterance ended
   and nothing said while the session started is lost. A falling two-note chime marks the end:
   when the person says goodbye, or after `ASSIST_IDLE` seconds (20) idle. The idle time counts
-  from the assistant's own last act (its last sound, a tool call that ran or ended, a suggestion
-  or note it sent), not from talk in the room: speech it does not answer does not hold the
+  from the assistant's own last act (the wake's confirmation, its last sound, a tool call that ran
+  or ended, a suggestion or note it sent), not from talk in the room: speech it does not answer does not hold the
   microphone. A turn that Google heard begin within the idle time is heard out, for at most
   `ASSIST_TURN_MAX_S` (30) from its beginning, and its reply is awaited for 8 s after its end; so
   after its last sound the assistant gives the room 20 s to begin one turn, and if it does not

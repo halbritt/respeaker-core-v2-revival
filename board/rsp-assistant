@@ -25,10 +25,10 @@ always sends the microphone, 0 never while the board speaks). The voice model ha
 
 and Google Search. A falling two-note chime marks the end of a conversation: the person says
 goodbye, or it has been idle for ASSIST_IDLE seconds. The idle time counts from the assistant's
-own last act (its last sound, a tool call that ran or ended, a suggestion or note it sent); talk
-in the room that it does not answer renews nothing. A turn that Google heard begin within the
-idle time is heard out, for at most ASSIST_TURN_MAX_S from its beginning, and the reply it is due
-for at most 8 s after its end.
+own last act (the wake's confirmation, its last sound, a tool call that ran or ended, a suggestion
+or note it sent); talk in the room that it does not answer renews nothing. A turn that Google
+heard begin within the idle time is heard out, for at most ASSIST_TURN_MAX_S from its beginning,
+and the reply it is due for at most 8 s after its end.
 
 Limits that do not need quiet: a conversation also ends when two replies in a row were stopped by
 someone talking over them (ASSIST_TALKED_OVER_MAX), and it takes no new turn ASSIST_NAME_MAX_S
@@ -1048,8 +1048,8 @@ class Session:
         self.limit_at = None
 
     def touch(self):
-        """The assistant acted (a sound, a tool call that ran or ended, a text it sent): the idle
-        time counts from now. Talk in the room does not touch."""
+        """The assistant acted (the wake's confirmation, a sound, a tool call that ran or ended, a
+        text it sent): the idle time counts from now. Talk in the room does not touch."""
         self.active = time.monotonic()
 
     async def send(self, ws, msg):
@@ -1203,6 +1203,7 @@ class Session:
         if self.confirmed:
             return
         self.confirmed = True
+        self.touch()                         # the idle time counts from the confirmation
         if self.wake is None:
             return
         self.confirm_flush = True
@@ -1410,7 +1411,11 @@ class Session:
     def idle_end(self):
         """When the idle time ends the session: IDLE after the assistant's own last act. A turn
         that Google heard begin within that time is heard out, for at most TURN_MAX from its
-        beginning, and the reply it is due for at most REPLY_DUE after its end."""
+        beginning, and the reply it is due for at most REPLY_DUE after its end. Before the model
+        has confirmed a wake or a start, only ASSIST_WAKE_CONFIRM_S or the start's own time end
+        it, without a sound."""
+        if not self.confirmed:
+            return math.inf
         end = self.active + IDLE
         if self.turn_from is not None:
             if self.turn_to is None:
@@ -1492,11 +1497,12 @@ class Session:
                     self.confirm_flush = False
                     while not q.empty():           # all of this is in what is sent next
                         q.get_nowait()
-                    back = mic.recent(since_wake)
-                    for i in range(0, len(back), 3200):
-                        await put(back[i:i + 3200])
-                    sent += len(back)
-                    continue
+                    if self.limit is None:
+                        back = mic.recent(since_wake)
+                        for i in range(0, len(back), 3200):
+                            await put(back[i:i + 3200])
+                        sent += len(back)
+                        continue
                 if self.barge_flush:
                     self.barge_flush = False
                     while not q.empty():           # all of this is in what is sent next
